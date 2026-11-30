@@ -13,6 +13,7 @@
 - **ADB Sideload**：刷入 ROM 主系統與 Magisk / KernelSU，附即時進度條
 - **payload.bin 提取**：從 ROM 包直接抽出 boot 或 init_boot（自動下載 payload-dumper-go）
 - **Root 修補流程**：推送鏡像到手機 → 用 Magisk / KernelSU / APatch App 修補 → 自動拉回並刷入
+- **自動更新**：開啟時檢查 GitHub 新版，驗證 SHA-256 後自動替換 EXE 並重新啟動
 - **內建命令列**：可直接輸入 `adb`、`fastboot` 或系統指令，支援歷史紀錄、互動式 `adb shell`、常用指令選單
 
 ## 執行
@@ -45,6 +46,7 @@ python evo_flasher.py
 | `flash <分割區> <鏡像>` | 等同 `fastboot flash` |
 | `sideload <zip>` | 等同 `adb sideload`（帶進度條） |
 | `stop` | 中斷執行中的程序（Ctrl+C） |
+| `version` / `update` | 顯示目前版本 / 檢查更新 |
 
 ↑ / ↓ 翻歷史指令，Esc 清空輸入框。
 

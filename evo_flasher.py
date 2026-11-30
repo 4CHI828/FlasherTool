@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 import locale
 import os
 import platform
@@ -12,6 +14,7 @@ import tarfile
 import threading
 import time
 import urllib.request
+import webbrowser
 import zipfile
 from tkinter import filedialog, messagebox
 
@@ -21,6 +24,10 @@ ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 APP_TITLE = "刷機小幫手-奇奇828"
+APP_VERSION = "1.1.0"  # 發新版時要跟 GitHub 標籤 (v1.1.0) 一致
+GITHUB_REPO = "4CHI828/FlasherTool"
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
 IS_WIN = os.name == "nt"
 EXE_SUFFIX = ".exe" if IS_WIN else ""
 # Windows 的 cmd.exe 內建指令 (dir、ipconfig…) 輸出為系統編碼 (繁中通常是 cp950)
@@ -85,6 +92,12 @@ DIRECT_TOOLS = ("adb", "fastboot", "payload-dumper-go")
 HISTORY_LIMIT = 300
 
 
+def parse_version(text):
+    """'v1.2.3' → (1, 2, 3)"""
+    nums = [int(n) for n in re.findall(r"\d+", text or "")][:3]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+
 def get_exe_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
@@ -122,7 +135,7 @@ class FlasherApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title(APP_TITLE)
+        self.title(f"{APP_TITLE}  v{APP_VERSION}")
         screen_h = self.winfo_screenheight()
         self.geometry(f"860x{min(920, screen_h - 100)}")
         self.minsize(740, 640)
@@ -148,6 +161,8 @@ class FlasherApp(ctk.CTk):
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.after(500, self.check_tools_on_startup)
+        self.after(3000, lambda: self.check_for_update(silent=True))
+        self.cleanup_old_exe()
 
     # ------------------------------------------------------------------ 共用小工具
     def ui(self, func, *args):
@@ -227,6 +242,17 @@ class FlasherApp(ctk.CTk):
             text="通用 A/B 機型 · ADB 自動更新 · Sideload 進度條 · payload.bin 提取 · Magisk / KSU / APatch 修補刷入 · 內建命令列",
             text_color="#2A9D8F",
         ).grid(row=1, column=0, padx=20, pady=(0, 6), sticky="ew")
+
+        # 版本號與檢查更新按鈕放在標題右上角
+        ver_box = ctk.CTkFrame(top, fg_color="transparent")
+        ver_box.place(relx=1.0, x=-22, y=12, anchor="ne")
+        ctk.CTkLabel(ver_box, text=f"v{APP_VERSION}", text_color="#9CA3AF").pack(side="left", padx=(0, 6))
+        self.btn_update = ctk.CTkButton(
+            ver_box, text="🔄 檢查更新", width=96, height=26,
+            fg_color="#374151", hover_color="#4B5563",
+            command=lambda: self.check_for_update(silent=False),
+        )
+        self.btn_update.pack(side="left")
 
         # 1. 檔案與環境設定
         file_frame = ctk.CTkFrame(top)
@@ -1012,6 +1038,12 @@ class FlasherApp(ctk.CTk):
         if name == "history":
             self.log("\n".join(f"{i + 1:>4}  {c}" for i, c in enumerate(self.history[-50:])) or "(沒有歷史紀錄)")
             return
+        if name == "version":
+            self.log(f"{APP_TITLE} v{APP_VERSION}")
+            return
+        if name == "update":
+            self.check_for_update(silent=False)
+            return
         if name in ("tools", "where"):
             pd = os.path.join(self.get_target_bin_dir(), PAYLOAD_DUMPER_EXE)
             self.log(
@@ -1176,6 +1208,7 @@ class FlasherApp(ctk.CTk):
             "  flash <分割區> <鏡像>       = fastboot flash，例如 flash init_boot magisk_patched.img\n"
             "  sideload <zip>              = adb sideload，帶進度條\n"
             "  stop                        中斷所有執行中的程序 (也可按「停止」或 Ctrl+C)\n"
+            "  version / update            顯示目前版本 / 檢查 GitHub 上的新版\n"
             "\n"
             "小技巧：\n"
             "  ↑ / ↓ 翻歷史指令 (會保存在 .flasher_history)，Esc 清空輸入框\n"
@@ -1319,6 +1352,136 @@ class FlasherApp(ctk.CTk):
             [self.get_tool_cmd("adb"), "reboot"],
             "已發送重啟系統指令！刷新 ROM 後首次開機約需 5~10 分鐘，請耐心等候。",
         )
+
+    # ------------------------------------------------------------------ 自動更新
+    def cleanup_old_exe(self):
+        """刪除上次更新留下的舊版 .old 檔"""
+        if getattr(sys, "frozen", False):
+            old = sys.executable + ".old"
+            try:
+                if os.path.exists(old):
+                    os.remove(old)
+            except Exception:
+                pass
+
+    def check_for_update(self, silent=True):
+        if getattr(self, "_update_busy", False):
+            return
+        self._update_busy = True
+        self.btn_update.configure(state="disabled", text="⏳ 檢查中...")
+
+        def task():
+            try:
+                req = urllib.request.Request(
+                    RELEASES_API,
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "FlasherTool"},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.load(resp)
+                tag = data.get("tag_name", "")
+                if parse_version(tag) > parse_version(APP_VERSION):
+                    self.ui(self.prompt_update, data)
+                elif not silent:
+                    self.tlog(f"✅ 目前已是最新版 v{APP_VERSION}")
+                    self.ui(messagebox.showinfo, "檢查更新", f"目前已是最新版 v{APP_VERSION}")
+            except Exception as e:
+                if not silent:
+                    self.tlog(f"⚠️ 檢查更新失敗: {e}")
+                    self.ui(messagebox.showwarning, "檢查更新", f"無法連線到 GitHub 檢查更新：\n{e}")
+            finally:
+                self._update_busy = False
+                self.ui(lambda: self.btn_update.configure(state="normal", text="🔄 檢查更新"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def prompt_update(self, release):
+        tag = release.get("tag_name", "")
+        notes = (release.get("body") or "").strip()
+        # 對話框是純文字：去掉圖片、標題 #、粗體 **、程式碼 ` 等 Markdown 符號
+        notes = notes.replace("\r", "")
+        notes = re.sub(r"!\[[^\]]*\]\([^)]*\)\s*", "", notes)
+        notes = re.sub(r"^#+\s*", "", notes, flags=re.M)
+        notes = notes.replace("**", "").replace("`", "")
+        if len(notes) > 700:
+            notes = notes[:700].rstrip() + "\n…"
+        self.log(f"\n🆕 發現新版本 {tag}（目前 v{APP_VERSION}）")
+        if not messagebox.askyesno(
+            f"發現新版本 {tag}",
+            f"目前版本：v{APP_VERSION}\n最新版本：{tag}\n\n{notes}\n\n要立即下載並更新嗎？",
+        ):
+            self.log("ℹ️ 已略過本次更新，可隨時按右上角「🔄 檢查更新」")
+            return
+
+        asset = next(
+            (a for a in release.get("assets", []) if a.get("name", "").lower().endswith(".exe")), None
+        )
+        if not getattr(sys, "frozen", False) or asset is None:
+            # 以 .py 原始碼執行時無法自我替換，改開下載頁
+            self.log(f"🌐 已開啟下載頁面：{release.get('html_url', RELEASES_PAGE)}")
+            webbrowser.open(release.get("html_url", RELEASES_PAGE))
+            return
+        self.download_and_apply_update(tag, asset)
+
+    def download_and_apply_update(self, tag, asset):
+        cur_exe = sys.executable
+        new_exe = cur_exe + ".new"
+        old_exe = cur_exe + ".old"
+        url = asset["browser_download_url"]
+        expected = (asset.get("digest") or "").removeprefix("sha256:").lower()
+        self.btn_update.configure(state="disabled", text="⏳ 下載中...")
+        self.update_progress_ui(0, f"下載更新 {tag}")
+
+        def task():
+            try:
+                self.tlog(f"⬇️ 正在下載 {asset['name']} ({asset.get('size', 0) / 1024**2:.1f} MB)...")
+                urllib.request.urlretrieve(url, new_exe, reporthook=self._make_reporthook(f"下載更新 {tag}"))
+
+                if expected:
+                    h = hashlib.sha256()
+                    with open(new_exe, "rb") as f:
+                        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                            h.update(chunk)
+                    if h.hexdigest() != expected:
+                        os.remove(new_exe)
+                        raise RuntimeError("SHA-256 校驗不符，檔案可能損毀，已取消更新")
+                    self.tlog("🔒 SHA-256 校驗通過")
+
+                # Windows 允許改名執行中的 exe：舊檔改成 .old，新檔放到原位置
+                if os.path.exists(old_exe):
+                    os.remove(old_exe)
+                os.replace(cur_exe, old_exe)
+                try:
+                    os.replace(new_exe, cur_exe)
+                except Exception:
+                    os.replace(old_exe, cur_exe)  # 還原
+                    raise
+
+                self.tprogress(100, f"✅ 已更新至 {tag}")
+                self.tlog(f"🎉 已更新至 {tag}，即將重新啟動...")
+                self.ui(self.restart_after_update, tag)
+            except Exception as e:
+                self.tlog(f"❌ 更新失敗: {e}")
+                try:
+                    if os.path.exists(new_exe):
+                        os.remove(new_exe)
+                except Exception:
+                    pass
+                self.ui(lambda: self.btn_update.configure(state="normal", text="🔄 檢查更新"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def restart_after_update(self, tag):
+        messagebox.showinfo("更新完成", f"已更新至 {tag}！\n按確定後會自動重新啟動。")
+        env = os.environ.copy()
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # 讓新程序使用自己的暫存目錄
+        for k in list(env):
+            if k.startswith("_PYI") or k == "_MEIPASS2":
+                env.pop(k, None)
+        try:
+            subprocess.Popen([sys.executable], env=env, close_fds=True, cwd=get_exe_dir())
+        except Exception as e:
+            messagebox.showwarning("重新啟動失敗", f"請手動重新開啟程式。\n{e}")
+        self.on_closing()
 
     def on_closing(self):
         for p in list(self.running_procs):
