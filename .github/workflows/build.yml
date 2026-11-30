@@ -84,6 +84,13 @@ jobs:
           $body += "`n`n---`n**SHA-256**：``${{ steps.hash.outputs.sha256 }}```n`n⚠️ 刷機有風險，請先備份資料，並確認 Bootloader 已解鎖、鏡像檔符合你的機型。`n"
           Set-Content -Path release_body.md -Value $body -Encoding utf8
 
+      - name: 標籤指向本次打包的提交 (重新發佈同版本時會覆蓋)
+        if: steps.ver.outputs.release == 'true' && !startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          git tag -f "${{ steps.ver.outputs.tag }}" "$GITHUB_SHA"
+          git push -f origin "refs/tags/${{ steps.ver.outputs.tag }}"
+
       - name: 建立 Release 並附上 EXE
         if: steps.ver.outputs.release == 'true'
         uses: softprops/action-gh-release@v2
