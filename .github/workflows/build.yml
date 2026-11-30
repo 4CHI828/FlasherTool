@@ -10,6 +10,11 @@ on:
       - ".github/workflows/build.yml"
   # 也可以在 GitHub 網頁 Actions 分頁手動執行
   workflow_dispatch:
+    inputs:
+      release:
+        description: "打包後依 APP_VERSION 建立標籤與 Release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,14 +29,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 檢查版本號與標籤一致
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: 決定版本標籤
+        id: ver
         shell: pwsh
         run: |
           $m = Select-String -Path evo_flasher.py -Pattern '^APP_VERSION = "([^"]+)"'
           $ver = $m.Matches[0].Groups[1].Value
-          $tag = "${{ github.ref_name }}".TrimStart("v")
-          if ($ver -ne $tag) { throw "evo_flasher.py 的 APP_VERSION ($ver) 與標籤 ($tag) 不一致" }
+          $isTag = "${{ github.ref }}".StartsWith("refs/tags/")
+          if ($isTag) {
+            $tag = "${{ github.ref_name }}"
+            if ($tag.TrimStart("v") -ne $ver) { throw "evo_flasher.py 的 APP_VERSION ($ver) 與標籤 ($tag) 不一致" }
+          } else { $tag = "v$ver" }
+          $doRelease = $isTag -or ("${{ inputs.release }}" -eq "true")
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "release=$($doRelease.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          Write-Host "版本 $tag，建立 Release：$doRelease"
 
       - name: 安裝套件
         run: python -m pip install --upgrade pip pyinstaller customtkinter
@@ -58,14 +70,14 @@ jobs:
       - name: 上傳打包結果 (Actions 頁面可下載)
         uses: actions/upload-artifact@v4
         with:
-          name: FlasherTool-${{ github.ref_name }}
+          name: FlasherTool-${{ steps.ver.outputs.tag }}
           path: dist/FlasherTool.exe
 
       - name: 準備版本說明
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.ver.outputs.release == 'true'
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
           $notes = "release-notes/$tag.md"
           if (Test-Path $notes) { $body = Get-Content $notes -Raw -Encoding utf8 }
           else { $body = "## 刷機小幫手-奇奇828 $tag`n" }
@@ -73,9 +85,12 @@ jobs:
           Set-Content -Path release_body.md -Value $body -Encoding utf8
 
       - name: 建立 Release 並附上 EXE
-        if: startsWith(github.ref, 'refs/tags/')
+        if: steps.ver.outputs.release == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.ver.outputs.tag }}
+          make_latest: true
           body_path: release_body.md
           files: dist/FlasherTool.exe
