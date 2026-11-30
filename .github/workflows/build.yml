@@ -93,4 +93,6 @@ jobs:
           name: ${{ steps.ver.outputs.tag }}
           make_latest: true
           body_path: release_body.md
-          files: dist/FlasherTool.exe
+          files: |
+            dist/FlasherTool.exe
+            evo_flasher.py
