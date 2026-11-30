@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+*.exe
+*.img
+*.zip
+*.apk
+*.bin
+bin/
+extracted_images/
+.flasher_history

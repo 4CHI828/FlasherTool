@@ -1,0 +1,45 @@
+# 刷機小幫手-奇奇828（FlasherTool）
+
+通用 Android 刷機與 Root 圖形化工具（Python + customtkinter），適用 A/B 分區機型。
+
+## 功能
+
+- **ADB / Fastboot 自動部署**：一鍵下載 Google 官方最新 Platform-Tools（支援 Windows / macOS / Linux）
+- **前置鏡像刷入**：boot / init_boot / vendor_boot / dtbo / recovery，選了哪些就刷哪些，刷入前會確認
+- **ADB Sideload**：刷入 ROM 主系統與 Magisk / KernelSU，附即時進度條
+- **payload.bin 提取**：從 ROM 包直接抽出 boot 或 init_boot（自動下載 payload-dumper-go）
+- **Root 修補流程**：推送鏡像到手機 → 用 Magisk / KernelSU / APatch App 修補 → 自動拉回並刷入
+- **內建命令列**：可直接輸入 `adb`、`fastboot` 或系統指令，支援歷史紀錄、互動式 `adb shell`、常用指令選單
+
+## 執行
+
+```bash
+pip install customtkinter
+python evo_flasher.py
+```
+
+## 打包成 EXE（Windows）
+
+把 `build_exe.bat` 和 `evo_flasher.py` 放在同一個資料夾，雙擊執行，完成後會產生 `FlasherTool.exe`。
+
+- 資料夾裡有 `icon.ico`：自動套用為 EXE 圖示
+- 資料夾裡有 `bin\adb.exe`：一併打包進 EXE
+
+## 命令列內建指令
+
+| 指令 | 說明 |
+|---|---|
+| `help` | 顯示說明 |
+| `clear` / `cls` | 清空日誌（Ctrl+L） |
+| `cd <資料夾>` | 切換工作目錄 |
+| `tools` | 顯示 adb / fastboot 路徑 |
+| `history` | 最近 50 筆指令 |
+| `flash <分割區> <鏡像>` | 等同 `fastboot flash` |
+| `sideload <zip>` | 等同 `adb sideload`（帶進度條） |
+| `stop` | 中斷執行中的程序（Ctrl+C） |
+
+↑ / ↓ 翻歷史指令，Esc 清空輸入框。
+
+## 注意
+
+刷機有風險，請先備份資料，並確認 Bootloader 已解鎖、鏡像檔符合你的機型。
