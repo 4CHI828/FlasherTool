@@ -33,7 +33,7 @@ if errorlevel 1 (
 )
 
 set "EXTRA="
-if exist "icon.ico" set "EXTRA=%EXTRA% --icon icon.ico"
+if exist "icon.ico" set "EXTRA=%EXTRA% --icon icon.ico --add-data icon.ico;."
 if exist "bin\adb.exe" (
     echo [資訊] 偵測到 bin\adb.exe，將一併打包 ADB 工具
     set "EXTRA=%EXTRA% --add-data bin;bin"

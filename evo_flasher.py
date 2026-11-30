@@ -98,6 +98,12 @@ def parse_version(text):
     return tuple(nums + [0] * (3 - len(nums)))
 
 
+def resource_path(name):
+    """打包後的資源在 _MEIPASS，原始碼執行時在程式旁邊"""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
 def get_exe_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
@@ -136,6 +142,7 @@ class FlasherApp(ctk.CTk):
         super().__init__()
 
         self.title(f"{APP_TITLE}  v{APP_VERSION}")
+        self.set_window_icon()
         screen_h = self.winfo_screenheight()
         self.geometry(f"860x{min(920, screen_h - 100)}")
         self.minsize(740, 640)
@@ -163,6 +170,22 @@ class FlasherApp(ctk.CTk):
         self.after(500, self.check_tools_on_startup)
         self.after(3000, lambda: self.check_for_update(silent=True))
         self.cleanup_old_exe()
+
+    def set_window_icon(self):
+        icon = resource_path("icon.ico")
+        if not os.path.isfile(icon):
+            return
+        try:
+            if IS_WIN:
+                self.iconbitmap(icon)
+                # customtkinter 啟動後會把圖示改回預設，延遲再設一次
+                self.after(250, lambda: self.iconbitmap(icon))
+            else:
+                from PIL import Image, ImageTk
+                self._icon_img = ImageTk.PhotoImage(Image.open(icon))
+                self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ 共用小工具
     def ui(self, func, *args):

@@ -52,7 +52,7 @@ jobs:
         shell: pwsh
         run: |
           $extra = @()
-          if (Test-Path "icon.ico") { $extra += @("--icon", "icon.ico") }
+          if (Test-Path "icon.ico") { $extra += @("--icon", "icon.ico", "--add-data", "icon.ico;.") }
           python -m PyInstaller --noconfirm --clean --onefile --windowed `
             --name FlasherTool `
             --collect-data customtkinter `
