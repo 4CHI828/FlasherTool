@@ -24,6 +24,10 @@ python evo_flasher.py
 
 ## 打包成 EXE（Windows）
 
+**自動打包**：推送 `v*` 版本標籤後，GitHub Actions 會在 Windows 上自動打包並建立 Release（版本說明放在 `release-notes/<標籤>.md`）。
+
+**手動打包**：
+
 把 `build_exe.bat` 和 `evo_flasher.py` 放在同一個資料夾，雙擊執行，完成後會產生 `FlasherTool.exe`。
 
 - 資料夾裡有 `icon.ico`：自動套用為 EXE 圖示

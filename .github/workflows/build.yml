@@ -1,0 +1,72 @@
+name: 打包 EXE
+
+on:
+  # 推送版本標籤 (例如 v1.1.0) → 打包並自動建立 Release
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths:
+      - "evo_flasher.py"
+      - ".github/workflows/build.yml"
+  # 也可以在 GitHub 網頁 Actions 分頁手動執行
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安裝套件
+        run: python -m pip install --upgrade pip pyinstaller customtkinter
+
+      - name: 打包 FlasherTool.exe
+        shell: pwsh
+        run: |
+          $extra = @()
+          if (Test-Path "icon.ico") { $extra += @("--icon", "icon.ico") }
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name FlasherTool `
+            --collect-data customtkinter `
+            @extra evo_flasher.py
+          if (!(Test-Path "dist/FlasherTool.exe")) { throw "打包失敗：找不到 dist/FlasherTool.exe" }
+
+      - name: 計算 SHA-256
+        id: hash
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist/FlasherTool.exe -Algorithm SHA256).Hash.ToLower()
+          "sha256=$h" >> $env:GITHUB_OUTPUT
+          Write-Host "SHA-256: $h"
+
+      - name: 上傳打包結果 (Actions 頁面可下載)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlasherTool-${{ github.ref_name }}
+          path: dist/FlasherTool.exe
+
+      - name: 準備版本說明
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = "release-notes/$tag.md"
+          if (Test-Path $notes) { $body = Get-Content $notes -Raw -Encoding utf8 }
+          else { $body = "## 刷機小幫手-奇奇828 $tag`n" }
+          $body += "`n`n---`n**SHA-256**：``${{ steps.hash.outputs.sha256 }}```n`n⚠️ 刷機有風險，請先備份資料，並確認 Bootloader 已解鎖、鏡像檔符合你的機型。`n"
+          Set-Content -Path release_body.md -Value $body -Encoding utf8
+
+      - name: 建立 Release 並附上 EXE
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: release_body.md
+          files: dist/FlasherTool.exe
