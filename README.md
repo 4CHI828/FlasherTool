@@ -2,6 +2,10 @@
 
 通用 Android 刷機與 Root 圖形化工具（Python + customtkinter），適用 A/B 分區機型。
 
+**[⬇️ 下載最新版 FlasherTool.exe](https://github.com/4CHI828/FlasherTool/releases/latest)**
+
+![刷機小幫手介面截圖](docs/screenshot.png)
+
 ## 功能
 
 - **ADB / Fastboot 自動部署**：一鍵下載 Google 官方最新 Platform-Tools（支援 Windows / macOS / Linux）
