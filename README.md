@@ -8,6 +8,16 @@
 
 ## 功能
 
+- **一鍵完整刷機**：刷前置鏡像 → 重啟 Recovery → Sideload ROM → 刷 Magisk / KSU → 開機，需要手動操作時才跳提示
+- **裝置資訊面板**：自動偵測連線狀態（系統 / Recovery / Sideload / Fastboot），顯示型號、代號、Android 版本、目前槽位、Bootloader 鎖定狀態
+- **機型防呆**：從 ROM 讀取適用機型，跟手機代號不符時警告
+- **分割區備份 / 還原**：刷機前備份 boot、init_boot、vendor_boot、dtbo、vbmeta、recovery（需 Root 或 Recovery），附 SHA-256；可一鍵刷回
+- **槽位管理**：切換 A / B 槽，重新啟動到系統 / Bootloader / Recovery / Fastbootd
+- **App 管理**：安裝 APK（可多選）、列出 App、搜尋、備份 APK、移除
+- **截圖 / 錄影 / Logcat**：手機截圖、螢幕錄影，Logcat 檢視器可依等級與關鍵字篩選
+- **拖放檔案**：把 img / zip / apk 拖進視窗，自動判斷放到對應欄位
+- **記住設定**：檔案路徑、Root 分割區、備份勾選、視窗大小下次自動帶入
+- **淺色 / 深色主題**、**繁體中文 / English 介面**、**匯出日誌**
 - **ADB / Fastboot 自動部署**：一鍵下載 Google 官方最新 Platform-Tools（支援 Windows / macOS / Linux）
 - **前置鏡像刷入**：boot / init_boot / vendor_boot / dtbo / recovery，選了哪些就刷哪些，刷入前會確認
 - **ADB Sideload**：刷入 ROM 主系統與 Magisk / KernelSU，附即時進度條
@@ -19,7 +29,7 @@
 ## 執行
 
 ```bash
-pip install customtkinter
+pip install customtkinter tkinterdnd2
 python evo_flasher.py
 ```
 
@@ -42,9 +52,11 @@ python evo_flasher.py
 | `clear` / `cls` | 清空日誌（Ctrl+L） |
 | `cd <資料夾>` | 切換工作目錄 |
 | `tools` | 顯示 adb / fastboot 路徑 |
+| `info` | 顯示目前連線裝置的資訊 |
 | `history` | 最近 50 筆指令 |
 | `flash <分割區> <鏡像>` | 等同 `fastboot flash` |
 | `sideload <zip>` | 等同 `adb sideload`（帶進度條） |
+| `savelog` | 匯出日誌成 txt |
 | `stop` | 中斷執行中的程序（Ctrl+C） |
 | `version` / `update` | 顯示目前版本 / 檢查更新 |
 

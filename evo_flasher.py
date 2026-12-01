@@ -1,9 +1,11 @@
+import contextlib
 import hashlib
 import io
 import json
 import locale
 import os
 import platform
+import queue
 import re
 import shlex
 import shutil
@@ -13,25 +15,42 @@ import sys
 import tarfile
 import threading
 import time
+import tkinter as tk
 import urllib.request
 import webbrowser
 import zipfile
+from collections import deque
+from datetime import datetime
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-ctk.set_appearance_mode("Dark")
-ctk.set_default_color_theme("blue")
+try:  # 拖放檔案 (選用)
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    HAS_DND = True
+except Exception:  # pragma: no cover
+    HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.1.0"  # 發新版時要跟 GitHub 標籤 (v1.1.0) 一致
+APP_VERSION = "1.2.0"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+
 IS_WIN = os.name == "nt"
 EXE_SUFFIX = ".exe" if IS_WIN else ""
 # Windows 的 cmd.exe 內建指令 (dir、ipconfig…) 輸出為系統編碼 (繁中通常是 cp950)
 SHELL_ENCODING = locale.getpreferredencoding(False) if IS_WIN else "utf-8"
+
+# 介面語言：啟動時由設定檔決定 (zh / en)
+LANG = "zh"
+
+
+def T(text, **kw):
+    """翻譯：英文模式查 EN 字典，找不到就用原文"""
+    out = EN.get(text, text) if LANG == "en" else text
+    return out.format(**kw) if kw else out
 
 
 def _os_key():
@@ -57,16 +76,10 @@ PLATFORM_TOOLS_URL = (
 PAYLOAD_DUMPER_URL = _payload_dumper_url()
 PAYLOAD_DUMPER_EXE = "payload-dumper-go" + EXE_SUFFIX
 
-# 前置鏡像：(分割區名稱, 標籤)，全部選填，有填才刷
-FLASH_IMAGES = [
-    ("boot", "boot.img:"),
-    ("init_boot", "init_boot.img:"),
-    ("vendor_boot", "vendor_boot.img:"),
-    ("dtbo", "dtbo.img:"),
-    ("recovery", "recovery.img:"),
-]
-
-# Root 修補可選的目標分割區 (Android 13 以後出廠的機型多數是 init_boot)
+# 前置鏡像：全部選填，有填才刷 (順序：長名稱在前，拖放比對時才不會把 init_boot 判成 boot)
+FLASH_PARTS = ["init_boot", "vendor_boot", "boot", "dtbo", "recovery"]
+FLASH_ORDER = ["boot", "init_boot", "vendor_boot", "dtbo", "recovery"]
+BACKUP_PARTS = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "recovery"]
 ROOT_PARTITIONS = ["boot", "init_boot"]
 
 QUICK_COMMANDS = [
@@ -87,9 +100,16 @@ QUICK_COMMANDS = [
     "fastboot reboot recovery",
     "fastboot reboot fastboot",
 ]
-QUICK_PLACEHOLDER = "⚡ 常用指令"
 DIRECT_TOOLS = ("adb", "fastboot", "payload-dumper-go")
 HISTORY_LIMIT = 300
+MONITOR_INTERVAL = 2.5
+
+# 顏色 (淺色, 深色)
+C_ACCENT = ("#1F7A70", "#2A9D8F")
+C_MUTED = ("#6B7280", "#9CA3AF")
+C_STATUS = ("#1D5F66", "#A8DADC")
+C_GRAY_BTN = ("#9CA3AF", "#374151")
+C_GRAY_HOVER = ("#6B7280", "#4B5563")
 
 
 def parse_version(text):
@@ -122,8 +142,38 @@ def get_default_tools_dir():
     return exe_dir
 
 
+def settings_path():
+    return os.path.join(get_exe_dir(), "flasher_settings.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def no_window_flag():
     return subprocess.CREATE_NO_WINDOW if IS_WIN else 0
+
+
+def open_path(path):
+    """用系統預設程式開啟檔案或資料夾"""
+    try:
+        if IS_WIN:
+            os.startfile(path)  # noqa
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
+def timestamp():
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
 def looks_like_rom_zip(path):
@@ -136,24 +186,126 @@ def looks_like_rom_zip(path):
         return False
 
 
-class FlasherApp(ctk.CTk):
+def rom_target_devices(path):
+    """讀取 ROM 適用的機型代號 (OTA metadata 的 pre-device，或 updater-script 的 assert)"""
+    targets = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            if "META-INF/com/android/metadata" in names:
+                text = zf.read("META-INF/com/android/metadata").decode("utf-8", "replace")
+                for line in text.splitlines():
+                    if line.startswith("pre-device="):
+                        targets += [t.strip() for t in line.split("=", 1)[1].split(",") if t.strip()]
+            if not targets and "META-INF/com/google/android/updater-script" in names:
+                text = zf.read("META-INF/com/google/android/updater-script").decode("utf-8", "replace")
+                targets += re.findall(r'getprop\("ro\.(?:product\.)?device"\)\s*==\s*"([^"]+)"', text)
+    except Exception:
+        pass
+    seen = []
+    for t in targets:
+        if t and t not in seen:
+            seen.append(t)
+    return seen
 
-    def __init__(self):
+
+def classify_image(filename):
+    """依檔名判斷鏡像屬於哪個分割區；修補檔回傳 'patched'"""
+    stem = os.path.splitext(os.path.basename(filename))[0].lower()
+    if "patched" in stem:
+        return "patched"
+    for part in FLASH_PARTS:  # 長名稱優先
+        if stem == part or stem.startswith(part + "_") or stem.startswith(part + "-"):
+            return part
+    return None
+
+
+def parse_getprop(text):
+    props = {}
+    for m in re.finditer(r"^\[([^\]]+)\]:\s*\[(.*)\]\s*$", text, re.M):
+        props[m.group(1)] = m.group(2)
+    return props
+
+
+def parse_getvar_all(text):
+    """fastboot getvar all 的輸出：(bootloader) key: value"""
+    vars_ = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("(bootloader)"):
+            line = line[len("(bootloader)"):].strip()
+        m = re.match(r"^([\w\-.:]+?):\s*(.*)$", line)
+        if m and m.group(1) not in vars_:
+            vars_[m.group(1)] = m.group(2).strip()
+    return vars_
+
+
+def parse_adb_devices(text):
+    """回傳 [(serial, state)]"""
+    out = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and not line.startswith("*"):
+            out.append((parts[0], parts[1]))
+    return out
+
+
+def parse_fastboot_devices(text):
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ("fastboot", "fastbootd"):
+            out.append((parts[0], "fastboot"))
+    return out
+
+
+_DnDBase = (TkinterDnD.DnDWrapper,) if HAS_DND else ()
+
+
+class FlasherApp(ctk.CTk, *_DnDBase):
+
+    def __init__(self, settings=None):
         super().__init__()
+        self.settings = settings if settings is not None else load_settings()
 
         self.title(f"{APP_TITLE}  v{APP_VERSION}")
         self.set_window_icon()
         screen_h = self.winfo_screenheight()
-        self.geometry(f"860x{min(920, screen_h - 100)}")
-        self.minsize(740, 640)
-        self.resizable(True, True)
+        geo = self.settings.get("geometry")
+        if isinstance(geo, str) and re.match(r"^\d+x\d+$", geo):
+            self.geometry(geo)
+        else:
+            self.geometry(f"920x{min(1000, screen_h - 80)}")
+        self.minsize(800, 720)
+
+        self.dnd_ok = False
+        if HAS_DND:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self.dnd_ok = True
+            except Exception:
+                self.dnd_ok = False
 
         self.platform_tools_dir = ctk.StringVar(value=get_default_tools_dir())
-        self.img_paths = {part: ctk.StringVar() for part, _ in FLASH_IMAGES}
+        self.img_paths = {part: ctk.StringVar() for part in FLASH_ORDER}
         self.rom_path = ctk.StringVar()
         self.addon_path = ctk.StringVar()
         self.patched_boot_path = ctk.StringVar()
         self.root_partition = ctk.StringVar(value="boot")
+        self.backup_vars = {p: ctk.BooleanVar(value=p in ("boot", "init_boot", "vbmeta")) for p in BACKUP_PARTS}
+        self.show_system_apps = ctk.BooleanVar(value=False)
+        self.app_filter = ctk.StringVar()
+
+        # 裝置狀態
+        self.dev_mode = None  # adb / recovery / sideload / fastboot / unauthorized / offline / None
+        self.dev_serial = None
+        self.device_info = {}
+        self._busy = 0
+        self._busy_lock = threading.Lock()
+        self._closing = False
+        self._packages = []
+        self.record_proc = None
+        self.logcat_win = None
 
         # 命令列狀態
         self.console_proc = None
@@ -163,13 +315,68 @@ class FlasherApp(ctk.CTk):
         self.history = self._load_history()
         self.hist_idx = len(self.history)
 
+        self.restore_settings()
         self.setup_ui()
         self.auto_detect_files()
+        self.update_rom_hint()
+        for var in (self.rom_path,):
+            var.trace_add("write", lambda *_: self.after(300, self.update_rom_hint))
+
+        if self.dnd_ok:
+            self.register_drop_targets(self)
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.after(500, self.check_tools_on_startup)
         self.after(3000, lambda: self.check_for_update(silent=True))
+        self.after(800, self.start_device_monitor)
         self.cleanup_old_exe()
+
+    # ------------------------------------------------------------------ 設定
+    def restore_settings(self):
+        s = self.settings
+        pt = s.get("platform_tools_dir")
+        if pt and os.path.isdir(pt):
+            self.platform_tools_dir.set(pt)
+        paths = s.get("paths", {})
+        for part, var in self.img_paths.items():
+            p = paths.get(part)
+            if p and os.path.isfile(p):
+                var.set(p)
+        for key, var in (("rom", self.rom_path), ("addon", self.addon_path), ("patched", self.patched_boot_path)):
+            p = paths.get(key)
+            if p and os.path.isfile(p):
+                var.set(p)
+        if s.get("root_partition") in ROOT_PARTITIONS:
+            self.root_partition.set(s["root_partition"])
+        for p, v in s.get("backup_parts", {}).items():
+            if p in self.backup_vars:
+                self.backup_vars[p].set(bool(v))
+
+    def save_settings(self):
+        paths = {part: var.get().strip() for part, var in self.img_paths.items()}
+        paths.update(
+            rom=self.rom_path.get().strip(),
+            addon=self.addon_path.get().strip(),
+            patched=self.patched_boot_path.get().strip(),
+        )
+        self.settings.update(
+            platform_tools_dir=self.platform_tools_dir.get().strip(),
+            paths=paths,
+            root_partition=self.root_partition.get(),
+            backup_parts={p: v.get() for p, v in self.backup_vars.items()},
+            theme=ctk.get_appearance_mode().lower(),
+            lang=LANG,
+        )
+        try:
+            if self.state() == "normal":
+                self.settings["geometry"] = f"{self.winfo_width()}x{self.winfo_height()}"
+        except Exception:
+            pass
+        try:
+            with open(settings_path(), "w", encoding="utf-8") as f:
+                json.dump(self.settings, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def set_window_icon(self):
         icon = resource_path("icon.ico")
@@ -182,6 +389,7 @@ class FlasherApp(ctk.CTk):
                 self.after(250, lambda: self.iconbitmap(icon))
             else:
                 from PIL import Image, ImageTk
+
                 self._icon_img = ImageTk.PhotoImage(Image.open(icon))
                 self.iconphoto(True, self._icon_img)
         except Exception:
@@ -190,13 +398,42 @@ class FlasherApp(ctk.CTk):
     # ------------------------------------------------------------------ 共用小工具
     def ui(self, func, *args):
         """從背景執行緒安全地呼叫 UI"""
-        self.after(0, func, *args)
+        if not self._closing:
+            self.after(0, func, *args)
 
     def tlog(self, message):
-        self.after(0, self.log, message)
+        self.ui(self.log, message)
 
-    def tprogress(self, pct, prefix="目前進度"):
-        self.after(0, self.update_progress_ui, pct, prefix)
+    def tprogress(self, pct, prefix=None):
+        self.ui(self.update_progress_ui, pct, prefix)
+
+    def ask_main(self, func, *args, **kw):
+        """背景執行緒中呼叫對話框，等待使用者回應"""
+        ev = threading.Event()
+        res = {}
+
+        def run():
+            try:
+                res["v"] = func(*args, **kw)
+            finally:
+                ev.set()
+
+        self.after(0, run)
+        ev.wait()
+        return res.get("v")
+
+    @contextlib.contextmanager
+    def busy(self):
+        with self._busy_lock:
+            self._busy += 1
+        try:
+            yield
+        finally:
+            with self._busy_lock:
+                self._busy -= 1
+
+    def is_busy(self):
+        return self._busy > 0 or any(p.poll() is None for p in list(self.running_procs))
 
     def run_capture(self, cmd, timeout=None):
         return subprocess.run(
@@ -209,9 +446,32 @@ class FlasherApp(ctk.CTk):
             creationflags=no_window_flag(),
         )
 
+    def run_bytes(self, cmd, timeout=None):
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=no_window_flag())
+
     @staticmethod
     def proc_output(proc):
         return ((proc.stdout or "") + (proc.stderr or "")).strip()
+
+    def get_tool_cmd(self, tool_name):
+        exe_name = tool_name + EXE_SUFFIX
+        for folder in (self.platform_tools_dir.get().strip(), os.path.join(get_exe_dir(), "bin")):
+            local_tool = os.path.join(folder, exe_name)
+            if folder and os.path.isfile(local_tool):
+                return local_tool
+        return tool_name
+
+    def adb(self, *args):
+        cmd = [self.get_tool_cmd("adb")]
+        if self.dev_serial and self.dev_mode not in ("fastboot", None):
+            cmd += ["-s", self.dev_serial]
+        return cmd + list(args)
+
+    def fastboot(self, *args):
+        cmd = [self.get_tool_cmd("fastboot")]
+        if self.dev_serial and self.dev_mode == "fastboot":
+            cmd += ["-s", self.dev_serial]
+        return cmd + list(args)
 
     def tool_env(self):
         """讓命令列裡直接打 adb / fastboot 也能找到工具"""
@@ -244,225 +504,408 @@ class FlasherApp(ctk.CTk):
             except Exception:
                 pass
 
+    def require_mode(self, modes, action_name):
+        """檢查裝置模式；不符時提示並回傳 False"""
+        if self.dev_mode in modes:
+            return True
+        names = {
+            "adb": T("系統 (ADB)"),
+            "recovery": "Recovery",
+            "sideload": "Sideload",
+            "fastboot": "Fastboot",
+        }
+        need = " / ".join(names.get(m, m) for m in modes)
+        now = self.mode_text(self.dev_mode)
+        messagebox.showwarning(
+            action_name,
+            T("這個功能需要手機在「{need}」模式。\n目前狀態：{now}", need=need, now=now),
+        )
+        return False
+
     # ------------------------------------------------------------------ 介面
     def setup_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=0)
-        self.grid_rowconfigure(2, weight=0, minsize=190)
-        self.grid_rowconfigure(3, weight=0)
+        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(5, weight=0, minsize=150)
 
-        top = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="nsew")
-        top.grid_columnconfigure(0, weight=1)
+        self.build_header()
+        self.build_status_panel()
 
-        ctk.CTkLabel(
-            top, text="Android 刷機與 Root 工具箱", font=ctk.CTkFont(size=22, weight="bold")
-        ).grid(row=0, column=0, pady=(10, 2), sticky="ew")
+        self.tabs = ctk.CTkTabview(self, height=420)
+        self.tabs.grid(row=2, column=0, padx=16, pady=(0, 4), sticky="nsew")
+        self.tab_flash = self.tabs.add(T("⚡ 刷機"))
+        self.tab_tools = self.tabs.add(T("🧰 裝置工具"))
+        self.tab_apps = self.tabs.add(T("📦 App 管理"))
+        for t in (self.tab_flash, self.tab_tools, self.tab_apps):
+            t.grid_columnconfigure(0, weight=1)
+            t.grid_rowconfigure(0, weight=1)
+        self.build_flash_tab(self.tab_flash)
+        self.build_tools_tab(self.tab_tools)
+        self.build_apps_tab(self.tab_apps)
 
-        ctk.CTkLabel(
-            top,
-            text="通用 A/B 機型 · ADB 自動更新 · Sideload 進度條 · payload.bin 提取 · Magisk / KSU / APatch 修補刷入 · 內建命令列",
-            text_color="#2A9D8F",
-        ).grid(row=1, column=0, padx=20, pady=(0, 6), sticky="ew")
-
-        # 版本號與檢查更新按鈕放在標題右上角
-        ver_box = ctk.CTkFrame(top, fg_color="transparent")
-        ver_box.place(relx=1.0, x=-22, y=12, anchor="ne")
-        ctk.CTkLabel(ver_box, text=f"v{APP_VERSION}", text_color="#9CA3AF").pack(side="left", padx=(0, 6))
-        self.btn_update = ctk.CTkButton(
-            ver_box, text="🔄 檢查更新", width=96, height=26,
-            fg_color="#374151", hover_color="#4B5563",
-            command=lambda: self.check_for_update(silent=False),
-        )
-        self.btn_update.pack(side="left")
-
-        # 1. 檔案與環境設定
-        file_frame = ctk.CTkFrame(top)
-        file_frame.grid(row=2, column=0, padx=20, pady=4, sticky="ew")
-        file_frame.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(file_frame, text="ADB/Fastboot 路徑:", width=165, anchor="w").grid(
-            row=0, column=0, padx=(15, 5), pady=4, sticky="w"
-        )
-        ctk.CTkEntry(file_frame, textvariable=self.platform_tools_dir).grid(
-            row=0, column=1, padx=5, pady=4, sticky="ew"
-        )
-        ctk.CTkButton(file_frame, text="瀏覽...", width=65, command=self.browse_pt_dir).grid(
-            row=0, column=2, padx=4, pady=4
-        )
-        self.btn_update_pt = ctk.CTkButton(
-            file_frame,
-            text="⬇️ 下載/更新最新 ADB",
-            width=150,
-            fg_color="#8E44AD",
-            hover_color="#732D91",
-            command=self.download_latest_platform_tools,
-        )
-        self.btn_update_pt.grid(row=0, column=3, padx=(4, 15), pady=4)
-
-        row = 1
-        for part, label in FLASH_IMAGES:
-            self.create_file_row(
-                file_frame, f"{label} (選填)", self.img_paths[part], [("Image", "*.img")], row
-            )
-            row += 1
-        self.create_file_row(
-            file_frame,
-            "ROM 刷機包 (.zip):",
-            self.rom_path,
-            [("ROM", "*.zip"), ("payload.bin", "*.bin"), ("All", "*.*")],
-            row,
-        )
-        row += 1
-        self.create_file_row(
-            file_frame,
-            "Magisk / KSU (.zip/.apk):",
-            self.addon_path,
-            [("Root / Addon", "*.zip *.apk")],
-            row,
-        )
-        row += 1
-        self.create_file_row(
-            file_frame, "修補後鏡像 (*_patched.img):", self.patched_boot_path, [("Patched Image", "*.img")], row
-        )
-        row += 1
-
-        ctk.CTkLabel(file_frame, text="Root 目標分割區:", width=165, anchor="w").grid(
-            row=row, column=0, padx=(15, 5), pady=(4, 8), sticky="w"
-        )
-        part_box = ctk.CTkFrame(file_frame, fg_color="transparent")
-        part_box.grid(row=row, column=1, columnspan=3, padx=5, pady=(4, 8), sticky="ew")
-        ctk.CTkSegmentedButton(
-            part_box, values=ROOT_PARTITIONS, variable=self.root_partition
-        ).pack(side="left")
-        ctk.CTkLabel(
-            part_box,
-            text="  ← 6a/6b/6c 使用。Android 13 以後出廠的機型 (如 Pixel 7 之後) 多為 init_boot",
-            text_color="#9CA3AF",
-        ).pack(side="left")
-
-        # 2. 操作按鈕
-        action_frame = ctk.CTkFrame(top)
-        action_frame.grid(row=3, column=0, padx=20, pady=6, sticky="ew")
-        action_frame.grid_columnconfigure((0, 1, 2), weight=1, uniform="col")
-
-        self.create_responsive_label(action_frame, "【步驟 0：確認裝置連線與 ADB 版本】", row=0)
-        self._btn(action_frame, "🔍 檢查 Fastboot 連線", self.check_fastboot, "#3B8ED0", None, 1, 0)
-        self._btn(action_frame, "🔍 檢查 ADB 連線與版本", self.check_adb, "#3B8ED0", None, 1, 1)
-        self._btn(action_frame, "🧹 清空下方日誌", self.clear_log, "#555555", "#444444", 1, 2)
-
-        self.create_responsive_label(
-            action_frame, "【步驟 1：Fastboot 模式 (多數機型為 電源鍵 + 音量減)】", row=2
-        )
-        self.btn_flash_img = self._btn(
-            action_frame, "⚡ 1. 刷入前置鏡像 (有選的都刷)", self.flash_images, "#E07A5F", "#C86448", 3, 0
-        )
-        self.btn_reboot_rec = self._btn(
-            action_frame, "🔄 2. Fastboot 重啟進 Recovery", self.reboot_recovery, "#E07A5F", "#C86448", 3, 1
-        )
-        self._btn(
-            action_frame, "🔄 Fastboot 重啟進系統", self.fastboot_reboot_system, "#6C757D", "#5A6268", 3, 2
-        )
-
-        self.create_responsive_label(
-            action_frame,
-            "【步驟 2：Recovery 刷入主系統 (視 ROM 說明先 Format Data，再選 Apply Update → Apply from ADB)】",
-            row=4,
-        )
-        self.btn_sideload = ctk.CTkButton(
-            action_frame,
-            text="🚀 3. 開始 ADB Sideload 刷入 ROM",
-            command=self.sideload_rom,
-            fg_color="#2A9D8F",
-            hover_color="#21867A",
-            height=34,
-        )
-        self.btn_sideload.grid(row=5, column=0, columnspan=3, padx=10, pady=3, sticky="ew")
-
-        self.create_responsive_label(
-            action_frame, "【步驟 3：Recovery Sideload 選刷 Magisk / KernelSU 與重啟控制】", row=6
-        )
-        self._btn(
-            action_frame, "🔄 4a. 重啟至 Recovery (切換槽位)", self.adb_reboot_recovery, "#6C757D", "#5A6268", 7, 0
-        )
-        self.btn_sideload_addon = self._btn(
-            action_frame, "🧩 4b. Sideload 刷入 Magisk / KSU", self.sideload_addon, "#D97706", "#B45309", 7, 1
-        )
-        self._btn(
-            action_frame, "🎉 5. 重啟進入系統 (Reboot System)", self.adb_reboot_system, "#10B981", "#059669", 7, 2
-        )
-
-        self.create_responsive_label(
-            action_frame, "【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】", row=8
-        )
-        self.btn_extract_boot = self._btn(
-            action_frame, "📦 6a. 從 ROM 提取鏡像", self.extract_boot_from_rom, "#0284C7", "#0369A1", 9, 0
-        )
-        self._btn(
-            action_frame, "📲 6b. 推送鏡像至手機修補", self.push_boot_to_phone, "#0284C7", "#0369A1", 9, 1
-        )
-        self.btn_flash_patched = self._btn(
-            action_frame, "🔥 6c. 拉回/刷入修補檔", self.pull_and_flash_patched_boot, "#DC2626", "#B91C1C", 9, 2
-        )
-
-        progress_frame = ctk.CTkFrame(action_frame, fg_color="transparent")
-        progress_frame.grid(row=10, column=0, columnspan=3, padx=12, pady=(5, 8), sticky="ew")
-        progress_frame.grid_columnconfigure(0, weight=1)
+        # 進度
+        progress_frame = ctk.CTkFrame(self, fg_color="transparent")
+        progress_frame.grid(row=3, column=0, padx=22, pady=(0, 2), sticky="ew")
+        progress_frame.grid_columnconfigure(1, weight=1)
         self.progress_label = ctk.CTkLabel(
             progress_frame,
-            text="目前狀態：待機中 (0%)",
+            text=T("目前狀態：待機中 (0%)"),
             font=ctk.CTkFont(size=12, weight="bold"),
-            text_color="#A8DADC",
+            text_color=C_STATUS,
             anchor="w",
+            width=300,
         )
-        self.progress_label.grid(row=0, column=0, sticky="w", pady=(0, 3))
-        self.progress_bar = ctk.CTkProgressBar(progress_frame, height=14, progress_color="#2A9D8F")
-        self.progress_bar.grid(row=1, column=0, sticky="ew")
+        self.progress_label.grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.progress_bar = ctk.CTkProgressBar(progress_frame, height=12, progress_color="#2A9D8F")
+        self.progress_bar.grid(row=0, column=1, sticky="ew")
         self.progress_bar.set(0)
 
-        # 3. 日誌
-        ctk.CTkLabel(self, text="執行日誌 (Console Output):", anchor="w").grid(
-            row=1, column=0, padx=22, pady=(2, 0), sticky="ew"
-        )
-        self.log_box = ctk.CTkTextbox(self, height=190, font=ctk.CTkFont(family="Consolas", size=13))
-        self.log_box.grid(row=2, column=0, padx=20, pady=(4, 4), sticky="nsew")
+        # 日誌
+        log_head = ctk.CTkFrame(self, fg_color="transparent")
+        log_head.grid(row=4, column=0, padx=20, pady=(2, 0), sticky="ew")
+        log_head.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(log_head, text=T("執行日誌 (Console Output):"), anchor="w").grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(
+            log_head, text=T("💾 匯出日誌"), width=96, height=24,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.export_log,
+        ).grid(row=0, column=1, padx=4)
+        ctk.CTkButton(
+            log_head, text=T("🧹 清空"), width=70, height=24,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.clear_log,
+        ).grid(row=0, column=2)
 
-        # 4. 命令列
+        self.log_box = ctk.CTkTextbox(self, height=150, font=ctk.CTkFont(family="Consolas", size=13))
+        self.log_box.grid(row=5, column=0, padx=20, pady=(4, 4), sticky="nsew")
+
         self.setup_command_bar()
 
         self.log(
-            "💡 歡迎使用 Android 刷機與 Root 工具箱！\n"
-            f"📂 目前工作目錄: {get_exe_dir()}\n"
-            f"🔧 ADB 工具目錄: {self.platform_tools_dir.get()}\n"
-            "⌨️ 下方命令列可直接輸入 adb / fastboot / 系統指令，輸入 help 查看說明\n" + "-" * 72
+            T("💡 歡迎使用 Android 刷機與 Root 工具箱！") + "\n"
+            + T("📂 目前工作目錄: {d}", d=get_exe_dir()) + "\n"
+            + T("🔧 ADB 工具目錄: {d}", d=self.platform_tools_dir.get()) + "\n"
+            + T("⌨️ 下方命令列可直接輸入 adb / fastboot / 系統指令，輸入 help 查看說明") + "\n"
+            + (T("🖱️ 可以把 img / zip / apk 檔案直接拖進視窗") + "\n" if self.dnd_ok else "")
+            + "-" * 72
         )
 
-    def _btn(self, parent, text, command, color, hover, row, col):
+    def build_header(self):
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.grid(row=0, column=0, padx=20, pady=(8, 0), sticky="ew")
+        head.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            head, text=T("Android 刷機與 Root 工具箱"), font=ctk.CTkFont(size=22, weight="bold")
+        ).grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(
+            head,
+            text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列"),
+            text_color=C_ACCENT,
+        ).grid(row=1, column=0, sticky="w")
+
+        right = ctk.CTkFrame(head, fg_color="transparent")
+        right.grid(row=0, column=1, rowspan=2, sticky="e")
+        ctk.CTkLabel(right, text=f"v{APP_VERSION}", text_color=C_MUTED).pack(side="left", padx=(0, 6))
+        self.btn_update = ctk.CTkButton(
+            right, text=T("🔄 檢查更新"), width=100, height=28,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+            command=lambda: self.check_for_update(silent=False),
+        )
+        self.btn_update.pack(side="left", padx=2)
+        self.btn_theme = ctk.CTkButton(
+            right, text="☀️" if ctk.get_appearance_mode() == "Dark" else "🌙", width=36, height=28,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.toggle_theme,
+        )
+        self.btn_theme.pack(side="left", padx=2)
+        self.lang_menu = ctk.CTkOptionMenu(
+            right, values=["繁體中文", "English"], width=110, height=28,
+            command=self.change_language,
+        )
+        self.lang_menu.set("English" if LANG == "en" else "繁體中文")
+        self.lang_menu.pack(side="left", padx=(2, 0))
+
+    def build_status_panel(self):
+        panel = ctk.CTkFrame(self)
+        panel.grid(row=1, column=0, padx=20, pady=(6, 2), sticky="ew")
+        panel.grid_columnconfigure(1, weight=1)
+
+        self.status_label = ctk.CTkLabel(
+            panel, text=T("⚪ 偵測裝置中..."), font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
+        )
+        self.status_label.grid(row=0, column=0, columnspan=2, padx=12, pady=(6, 0), sticky="w")
+
+        ctk.CTkButton(
+            panel, text=T("🔄 重新整理"), width=90, height=26,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.refresh_device_info,
+        ).grid(row=0, column=2, padx=10, pady=(6, 0), sticky="e")
+
+        info = ctk.CTkFrame(panel, fg_color="transparent")
+        info.grid(row=1, column=0, columnspan=3, padx=12, pady=(2, 6), sticky="ew")
+        self.info_labels = {}
+        fields = [
+            ("model", T("型號")),
+            ("codename", T("代號")),
+            ("android", "Android"),
+            ("slot", T("槽位")),
+            ("bootloader", "Bootloader"),
+            ("build", T("版本")),
+        ]
+        for i, (key, title) in enumerate(fields):
+            info.grid_columnconfigure(i, weight=1)
+            ctk.CTkLabel(info, text=title, text_color=C_MUTED, font=ctk.CTkFont(size=11)).grid(
+                row=0, column=i, sticky="w", padx=4
+            )
+            lbl = ctk.CTkLabel(info, text="—", font=ctk.CTkFont(size=13, weight="bold"), anchor="w")
+            lbl.grid(row=1, column=i, sticky="w", padx=4)
+            self.info_labels[key] = lbl
+
+    def section_label(self, parent, text, row, columnspan=3):
+        lbl = ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(weight="bold"), anchor="w", justify="left")
+        lbl.grid(row=row, column=0, columnspan=columnspan, sticky="ew", padx=15, pady=(8, 2))
+        lbl.bind("<Configure>", lambda e, w=lbl: w.configure(wraplength=max(300, e.width - 10)))
+        return lbl
+
+    def _btn(self, parent, text, command, color, hover, row, col, colspan=1, height=30):
         kw = {"fg_color": color}
         if hover:
             kw["hover_color"] = hover
-        b = ctk.CTkButton(parent, text=text, command=command, height=30, **kw)
-        b.grid(row=row, column=col, padx=10, pady=3, sticky="ew")
+        b = ctk.CTkButton(parent, text=text, command=command, height=height, **kw)
+        b.grid(row=row, column=col, columnspan=colspan, padx=8, pady=3, sticky="ew")
         return b
+
+    def create_file_row(self, parent, label_text, string_var, filetypes=None, row=0):
+        ctk.CTkLabel(parent, text=label_text, width=175, anchor="w").grid(
+            row=row, column=0, padx=(12, 5), pady=3, sticky="w"
+        )
+        ctk.CTkEntry(parent, textvariable=string_var).grid(row=row, column=1, padx=5, pady=3, sticky="ew")
+
+        def browse():
+            cur = string_var.get().strip()
+            init = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else get_exe_dir()
+            path = filedialog.askopenfilename(initialdir=init, filetypes=filetypes)
+            if path:
+                string_var.set(path)
+
+        ctk.CTkButton(parent, text=T("瀏覽..."), width=80, command=browse).grid(
+            row=row, column=2, padx=(4, 4), pady=3
+        )
+        ctk.CTkButton(
+            parent, text="✕", width=28, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+            command=lambda: string_var.set(""),
+        ).grid(row=row, column=3, padx=(0, 12), pady=3)
+
+    def build_flash_tab(self, tab):
+        top = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="nsew")
+        top.grid_columnconfigure(0, weight=1)
+
+        # 一鍵流程
+        self.btn_oneclick = ctk.CTkButton(
+            top,
+            text=T("🚀 一鍵完整刷機流程（刷前置鏡像 → Sideload ROM → 刷 Root → 開機）"),
+            command=self.one_click_flow,
+            fg_color="#7C3AED", hover_color="#6D28D9", height=38,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        self.btn_oneclick.grid(row=0, column=0, padx=8, pady=(4, 6), sticky="ew")
+
+        file_frame = ctk.CTkFrame(top)
+        file_frame.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
+        file_frame.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(file_frame, text=T("ADB/Fastboot 路徑:"), width=175, anchor="w").grid(
+            row=0, column=0, padx=(12, 5), pady=3, sticky="w"
+        )
+        ctk.CTkEntry(file_frame, textvariable=self.platform_tools_dir).grid(row=0, column=1, padx=5, pady=3, sticky="ew")
+        ctk.CTkButton(file_frame, text=T("瀏覽..."), width=80, command=self.browse_pt_dir).grid(
+            row=0, column=2, padx=4, pady=3
+        )
+        self.btn_update_pt = ctk.CTkButton(
+            file_frame, text="⬇️ ADB", width=70,
+            fg_color="#8E44AD", hover_color="#732D91", command=self.download_latest_platform_tools,
+        )
+        self.btn_update_pt.grid(row=0, column=3, padx=(0, 12), pady=3)
+
+        row = 1
+        for part in FLASH_ORDER:
+            self.create_file_row(
+                file_frame, T("{p}.img (選填):", p=part), self.img_paths[part], [("Image", "*.img")], row
+            )
+            row += 1
+        self.create_file_row(
+            file_frame, T("ROM 刷機包 (.zip):"), self.rom_path,
+            [("ROM", "*.zip"), ("payload.bin", "*.bin"), ("All", "*.*")], row,
+        )
+        row += 1
+        self.rom_hint = ctk.CTkLabel(file_frame, text="", anchor="w", text_color=C_MUTED)
+        self.rom_hint.grid(row=row, column=1, columnspan=3, padx=5, sticky="w")
+        row += 1
+        self.create_file_row(
+            file_frame, T("Magisk / KSU (.zip/.apk):"), self.addon_path, [("Root / Addon", "*.zip *.apk")], row
+        )
+        row += 1
+        self.create_file_row(
+            file_frame, T("修補後鏡像 (*_patched.img):"), self.patched_boot_path, [("Patched Image", "*.img")], row
+        )
+        row += 1
+
+        ctk.CTkLabel(file_frame, text=T("Root 目標分割區:"), width=175, anchor="w").grid(
+            row=row, column=0, padx=(12, 5), pady=(4, 8), sticky="w"
+        )
+        part_box = ctk.CTkFrame(file_frame, fg_color="transparent")
+        part_box.grid(row=row, column=1, columnspan=3, padx=5, pady=(4, 8), sticky="ew")
+        ctk.CTkSegmentedButton(part_box, values=ROOT_PARTITIONS, variable=self.root_partition).pack(side="left")
+        ctk.CTkLabel(
+            part_box,
+            text=T("  ← 6a/6b/6c 使用。Android 13 以後出廠的機型 (如 Pixel 7 之後) 多為 init_boot"),
+            text_color=C_MUTED,
+        ).pack(side="left")
+
+        af = ctk.CTkFrame(top)
+        af.grid(row=2, column=0, padx=8, pady=6, sticky="ew")
+        af.grid_columnconfigure((0, 1, 2), weight=1, uniform="col")
+
+        self.section_label(af, T("【步驟 1：Fastboot 模式 (多數機型為 電源鍵 + 音量減)】"), 0)
+        self.btn_flash_img = self._btn(af, T("⚡ 1. 刷入前置鏡像 (有選的都刷)"), self.flash_images, "#E07A5F", "#C86448", 1, 0)
+        self._btn(af, T("🔄 2. Fastboot 重啟進 Recovery"), self.reboot_recovery, "#E07A5F", "#C86448", 1, 1)
+        self._btn(af, T("🔄 Fastboot 重啟進系統"), self.fastboot_reboot_system, "#6C757D", "#5A6268", 1, 2)
+
+        self.section_label(af, T("【步驟 2：Recovery 刷入主系統 (視 ROM 說明先 Format Data，再選 Apply Update → Apply from ADB)】"), 2)
+        self.btn_sideload = self._btn(af, T("🚀 3. 開始 ADB Sideload 刷入 ROM"), self.sideload_rom, "#2A9D8F", "#21867A", 3, 0, colspan=3, height=34)
+
+        self.section_label(af, T("【步驟 3：Recovery Sideload 選刷 Magisk / KernelSU 與重啟控制】"), 4)
+        self._btn(af, T("🔄 4a. 重啟至 Recovery (切換槽位)"), self.adb_reboot_recovery, "#6C757D", "#5A6268", 5, 0)
+        self.btn_sideload_addon = self._btn(af, T("🧩 4b. Sideload 刷入 Magisk / KSU"), self.sideload_addon, "#D97706", "#B45309", 5, 1)
+        self._btn(af, T("🎉 5. 重啟進入系統 (Reboot System)"), self.adb_reboot_system, "#10B981", "#059669", 5, 2)
+
+        self.section_label(af, T("【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】"), 6)
+        self.btn_extract_boot = self._btn(af, T("📦 6a. 從 ROM 提取鏡像"), self.extract_boot_from_rom, "#0284C7", "#0369A1", 7, 0)
+        self._btn(af, T("📲 6b. 推送鏡像至手機修補"), self.push_boot_to_phone, "#0284C7", "#0369A1", 7, 1)
+        self.btn_flash_patched = self._btn(af, T("🔥 6c. 拉回/刷入修補檔"), self.pull_and_flash_patched_boot, "#DC2626", "#B91C1C", 7, 2)
+        ctk.CTkFrame(af, fg_color="transparent", height=4).grid(row=8, column=0)
+
+    def build_tools_tab(self, tab):
+        box = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        box.grid(row=0, column=0, sticky="nsew")
+        box.grid_columnconfigure(0, weight=1)
+
+        # 備份與還原
+        bk = ctk.CTkFrame(box)
+        bk.grid(row=0, column=0, padx=8, pady=4, sticky="ew")
+        bk.grid_columnconfigure((0, 1, 2), weight=1, uniform="c")
+        self.section_label(bk, T("💾 分割區備份 / 還原（備份需 Root 或在 Recovery；還原在 Fastboot）"), 0)
+        chk = ctk.CTkFrame(bk, fg_color="transparent")
+        chk.grid(row=1, column=0, columnspan=3, padx=12, sticky="w")
+        for p in BACKUP_PARTS:
+            ctk.CTkCheckBox(chk, text=p, variable=self.backup_vars[p], width=90).pack(side="left", padx=4, pady=2)
+        self.btn_backup = self._btn(bk, T("💾 備份勾選的分割區"), self.backup_partitions, "#0D9488", "#0F766E", 2, 0)
+        self.btn_restore = self._btn(bk, T("♻️ 從備份還原"), self.restore_backup, "#DC2626", "#B91C1C", 2, 1)
+        self._btn(bk, T("📂 開啟備份資料夾"), lambda: self.open_dir("backups"), "#6C757D", "#5A6268", 2, 2)
+        ctk.CTkFrame(bk, fg_color="transparent", height=4).grid(row=3, column=0)
+
+        # 槽位
+        sl = ctk.CTkFrame(box)
+        sl.grid(row=1, column=0, padx=8, pady=4, sticky="ew")
+        sl.grid_columnconfigure((0, 1, 2), weight=1, uniform="c")
+        self.slot_title = self.section_label(sl, T("🔀 槽位管理（需 Fastboot 模式）"), 0)
+        self._btn(sl, T("切換到 A 槽"), lambda: self.set_slot("a"), "#3B82F6", "#2563EB", 1, 0)
+        self._btn(sl, T("切換到 B 槽"), lambda: self.set_slot("b"), "#3B82F6", "#2563EB", 1, 1)
+        self._btn(sl, T("切換到另一槽"), lambda: self.set_slot("other"), "#6366F1", "#4F46E5", 1, 2)
+        ctk.CTkFrame(sl, fg_color="transparent", height=4).grid(row=2, column=0)
+
+        # 重新啟動
+        rb = ctk.CTkFrame(box)
+        rb.grid(row=2, column=0, padx=8, pady=4, sticky="ew")
+        rb.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="c")
+        self.section_label(rb, T("🔁 重新啟動到…（自動依目前模式使用 adb 或 fastboot）"), 0, columnspan=4)
+        self._btn(rb, T("系統"), lambda: self.reboot_to("system"), "#10B981", "#059669", 1, 0)
+        self._btn(rb, "Bootloader", lambda: self.reboot_to("bootloader"), "#6C757D", "#5A6268", 1, 1)
+        self._btn(rb, "Recovery", lambda: self.reboot_to("recovery"), "#6C757D", "#5A6268", 1, 2)
+        self._btn(rb, "Fastbootd", lambda: self.reboot_to("fastboot"), "#6C757D", "#5A6268", 1, 3)
+        ctk.CTkFrame(rb, fg_color="transparent", height=4).grid(row=2, column=0)
+
+        # 螢幕與日誌
+        sc = ctk.CTkFrame(box)
+        sc.grid(row=3, column=0, padx=8, pady=4, sticky="ew")
+        sc.grid_columnconfigure((0, 1, 2, 3), weight=1, uniform="c")
+        self.section_label(sc, T("📸 螢幕擷取與系統日誌（需開機進系統並開啟 USB 偵錯）"), 0, columnspan=4)
+        self._btn(sc, T("📸 截圖"), self.take_screenshot, "#0284C7", "#0369A1", 1, 0)
+        self.btn_record = self._btn(sc, T("⏺ 開始錄影"), self.toggle_record, "#DB2777", "#BE185D", 1, 1)
+        self._btn(sc, T("📂 開啟截圖資料夾"), lambda: self.open_dir("screenshots"), "#6C757D", "#5A6268", 1, 2)
+        self._btn(sc, T("📜 Logcat 檢視器"), self.open_logcat, "#7C3AED", "#6D28D9", 1, 3)
+        ctk.CTkFrame(sc, fg_color="transparent", height=4).grid(row=2, column=0)
+
+        # 檢查
+        ck = ctk.CTkFrame(box)
+        ck.grid(row=4, column=0, padx=8, pady=4, sticky="ew")
+        ck.grid_columnconfigure((0, 1), weight=1, uniform="c")
+        self.section_label(ck, T("🔍 連線檢查"), 0, columnspan=2)
+        self._btn(ck, T("🔍 檢查 Fastboot 連線"), self.check_fastboot, "#3B8ED0", None, 1, 0)
+        self._btn(ck, T("🔍 檢查 ADB 連線與版本"), self.check_adb, "#3B8ED0", None, 1, 1)
+        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=2, column=0)
+
+    def build_apps_tab(self, tab):
+        tab.grid_rowconfigure(0, weight=0)
+        tab.grid_rowconfigure(1, weight=1)
+        bar = ctk.CTkFrame(tab, fg_color="transparent")
+        bar.grid(row=0, column=0, padx=8, pady=(4, 4), sticky="ew")
+        bar.grid_columnconfigure(3, weight=1)
+        ctk.CTkButton(bar, text=T("📥 安裝 APK"), width=110, command=self.choose_and_install_apks,
+                      fg_color="#10B981", hover_color="#059669").grid(row=0, column=0, padx=(0, 4))
+        ctk.CTkButton(bar, text=T("🔄 重新整理清單"), width=120, command=self.refresh_packages).grid(row=0, column=1, padx=4)
+        ctk.CTkCheckBox(bar, text=T("顯示系統 App"), variable=self.show_system_apps,
+                        command=self.refresh_packages).grid(row=0, column=2, padx=8)
+        # 不綁 textvariable，否則 CTkEntry 不會顯示提示文字
+        ent = ctk.CTkEntry(bar, placeholder_text=T("🔎 搜尋套件名稱..."))
+        ent.grid(row=0, column=3, padx=4, sticky="ew")
+        ent.bind("<KeyRelease>", lambda _e: self.app_filter.set(ent.get()))
+        self.app_filter.trace_add("write", lambda *_: self.apply_app_filter())
+
+        lf = ctk.CTkFrame(tab)
+        lf.grid(row=1, column=0, padx=8, pady=2, sticky="nsew")
+        lf.grid_columnconfigure(0, weight=1)
+        lf.grid_rowconfigure(0, weight=1)
+        self.app_list = tk.Listbox(
+            lf, selectmode="extended", activestyle="none", borderwidth=0, highlightthickness=0,
+            font=("Consolas", 12),
+        )
+        self.app_list.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=8)
+        sb = ctk.CTkScrollbar(lf, command=self.app_list.yview)
+        sb.grid(row=0, column=1, sticky="ns", pady=8)
+        self.app_list.configure(yscrollcommand=sb.set)
+        self.apply_listbox_theme()
+
+        bottom = ctk.CTkFrame(tab, fg_color="transparent")
+        bottom.grid(row=2, column=0, padx=8, pady=(2, 4), sticky="ew")
+        bottom.grid_columnconfigure(0, weight=1)
+        self.app_count = ctk.CTkLabel(bottom, text=T("按「重新整理清單」載入手機上的 App"), text_color=C_MUTED, anchor="w")
+        self.app_count.grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(bottom, text=T("💾 備份所選 APK"), width=130, command=self.backup_selected_apps,
+                      fg_color="#0284C7", hover_color="#0369A1").grid(row=0, column=1, padx=4)
+        ctk.CTkButton(bottom, text=T("🗑 移除所選"), width=110, command=self.uninstall_selected_apps,
+                      fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=2, padx=(4, 0))
+
+    def apply_listbox_theme(self):
+        dark = ctk.get_appearance_mode() == "Dark"
+        self.app_list.configure(
+            bg="#1F2937" if dark else "#F9FAFB",
+            fg="#E5E7EB" if dark else "#111827",
+            selectbackground="#2563EB",
+            selectforeground="#FFFFFF",
+        )
 
     def setup_command_bar(self):
         bar = ctk.CTkFrame(self)
-        bar.grid(row=3, column=0, padx=20, pady=(0, 14), sticky="ew")
+        bar.grid(row=6, column=0, padx=20, pady=(0, 12), sticky="ew")
         bar.grid_columnconfigure(1, weight=1)
 
         mono = ctk.CTkFont(family="Consolas", size=13)
         self.cmd_prompt = ctk.CTkLabel(
             bar, text="❯", width=22, font=ctk.CTkFont(family="Consolas", size=15, weight="bold"),
-            text_color="#2A9D8F",
+            text_color=C_ACCENT,
         )
         self.cmd_prompt.grid(row=0, column=0, padx=(10, 2), pady=8)
 
-        self.cmd_entry = ctk.CTkEntry(
-            bar,
-            font=mono,
-            placeholder_text="輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史）",
-        )
+        self.cmd_entry = ctk.CTkEntry(bar, font=mono, placeholder_text=self._cmd_placeholder())
         self.cmd_entry.grid(row=0, column=1, padx=4, pady=8, sticky="ew")
         self.cmd_entry.bind("<Return>", self.on_cmd_enter)
         self.cmd_entry.bind("<KP_Enter>", self.on_cmd_enter)
@@ -473,39 +916,28 @@ class FlasherApp(ctk.CTk):
         self.cmd_entry.bind("<Control-c>", self.on_ctrl_c)
 
         self.quick_menu = ctk.CTkOptionMenu(
-            bar,
-            values=QUICK_COMMANDS,
-            command=self.fill_quick_command,
-            width=130,
-            dynamic_resizing=False,
-            fg_color="#374151",
-            button_color="#4B5563",
-            button_hover_color="#6B7280",
+            bar, values=QUICK_COMMANDS, command=self.fill_quick_command, width=130, dynamic_resizing=False,
         )
-        self.quick_menu.set(QUICK_PLACEHOLDER)
+        self.quick_menu.set(T("⚡ 常用指令"))
         self.quick_menu.grid(row=0, column=2, padx=4, pady=8)
 
-        self.btn_cmd_run = ctk.CTkButton(bar, text="▶ 執行", width=70, command=self.on_cmd_enter)
+        self.btn_cmd_run = ctk.CTkButton(bar, text=T("▶ 執行"), width=70, command=self.on_cmd_enter)
         self.btn_cmd_run.grid(row=0, column=3, padx=4, pady=8)
 
         self.btn_cmd_stop = ctk.CTkButton(
-            bar, text="■ 停止", width=70, fg_color="#7F1D1D", hover_color="#991B1B",
+            bar, text=T("■ 停止"), width=70, fg_color="#7F1D1D", hover_color="#991B1B",
             command=self.stop_processes, state="disabled",
         )
         self.btn_cmd_stop.grid(row=0, column=4, padx=(4, 10), pady=8)
-
         self.after(200, self.cmd_entry.focus_set)
 
-    def create_responsive_label(self, parent, text, row, pady=(6, 2)):
-        lbl = ctk.CTkLabel(parent, text=text, font=ctk.CTkFont(weight="bold"), anchor="w", justify="left")
-        lbl.grid(row=row, column=0, columnspan=3, sticky="ew", padx=15, pady=pady)
-        lbl.bind("<Configure>", lambda e, w=lbl: w.configure(wraplength=max(300, e.width - 10)))
-        return lbl
+    def _cmd_placeholder(self):
+        return T("輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史）")
 
-    def update_progress_ui(self, pct, status_prefix="目前進度"):
+    def update_progress_ui(self, pct, status_prefix=None):
         pct = max(0, min(100, int(pct)))
         self.progress_bar.set(pct / 100.0)
-        self.progress_label.configure(text=f"{status_prefix}：{pct}%")
+        self.progress_label.configure(text=f"{status_prefix or T('目前進度')}：{pct}%")
 
     def browse_pt_dir(self):
         path = filedialog.askdirectory(initialdir=self.platform_tools_dir.get())
@@ -513,24 +945,116 @@ class FlasherApp(ctk.CTk):
             self.platform_tools_dir.set(path)
             self.auto_detect_files()
 
-    def create_file_row(self, parent, label_text, string_var, filetypes=None, row=0):
-        ctk.CTkLabel(parent, text=label_text, width=165, anchor="w").grid(
-            row=row, column=0, padx=(15, 5), pady=4, sticky="w"
-        )
-        ctk.CTkEntry(parent, textvariable=string_var).grid(
-            row=row, column=1, columnspan=2, padx=5, pady=4, sticky="ew"
-        )
+    def open_dir(self, sub):
+        d = os.path.join(get_exe_dir(), sub)
+        os.makedirs(d, exist_ok=True)
+        open_path(d)
 
-        def browse():
-            cur = string_var.get().strip()
-            init = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else get_exe_dir()
-            path = filedialog.askopenfilename(initialdir=init, filetypes=filetypes)
-            if path:
-                string_var.set(path)
+    # ------------------------------------------------------------------ 主題 / 語言
+    def toggle_theme(self):
+        new = "Light" if ctk.get_appearance_mode() == "Dark" else "Dark"
+        ctk.set_appearance_mode(new)
+        self.btn_theme.configure(text="☀️" if new == "Dark" else "🌙")
+        self.apply_listbox_theme()
+        if self.logcat_win is not None:
+            try:
+                self.logcat_win.apply_theme()
+            except Exception:
+                pass
+        self.save_settings()
 
-        ctk.CTkButton(parent, text="瀏覽檔案...", width=150, command=browse).grid(
-            row=row, column=3, padx=(4, 15), pady=4
-        )
+    def change_language(self, choice):
+        new = "en" if choice == "English" else "zh"
+        if new == LANG:
+            return
+        self.settings["lang"] = new
+        globals()["LANG"] = new
+        self.save_settings()
+        if messagebox.askyesno(T("切換語言"), T("語言設定已儲存，重新啟動後生效。\n要立即重新啟動嗎？")):
+            self.restart_app()
+
+    def restart_app(self):
+        env = os.environ.copy()
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # 讓新程序使用自己的暫存目錄
+        for k in list(env):
+            if k.startswith("_PYI") or k == "_MEIPASS2":
+                env.pop(k, None)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable]
+        else:
+            cmd = [sys.executable, os.path.abspath(__file__)]
+        try:
+            subprocess.Popen(cmd, env=env, close_fds=True, cwd=get_exe_dir())
+        except Exception as e:
+            messagebox.showwarning(T("重新啟動失敗"), T("請手動重新開啟程式。\n{e}", e=e))
+        self.on_closing()
+
+    # ------------------------------------------------------------------ 拖放
+    def register_drop_targets(self, widget):
+        try:
+            widget.drop_target_register(DND_FILES)
+            widget.dnd_bind("<<Drop>>", self.on_drop)
+        except Exception:
+            pass
+        for child in widget.winfo_children():
+            # 下拉選單 (tk.Menu) 註冊拖放會讓它在 Linux 上被顯示出來，略過
+            if isinstance(child, (ctk.CTkToplevel, tk.Toplevel, tk.Menu)):
+                continue
+            self.register_drop_targets(child)
+
+    def on_drop(self, event):
+        try:
+            paths = list(self.tk.splitlist(event.data))
+        except Exception:
+            paths = [event.data]
+        self.after(10, self.handle_dropped_files, paths)
+        return getattr(event, "action", "copy")
+
+    def handle_dropped_files(self, paths):
+        apks = []
+        assigned = False
+        for p in paths:
+            if not os.path.isfile(p):
+                self.log(T("⚠️ 略過（不是檔案）：{p}", p=p))
+                continue
+            name = os.path.basename(p)
+            low = name.lower()
+            ext = os.path.splitext(low)[1]
+            is_root_pkg = any(k in low for k in ("magisk", "kernelsu", "ksu", "apatch"))
+            if ext == ".img":
+                kind = classify_image(name)
+                if kind == "patched":
+                    self.patched_boot_path.set(p)
+                    self.log(T("📥 {n} → 修補後鏡像", n=name))
+                    assigned = True
+                elif kind:
+                    self.img_paths[kind].set(p)
+                    self.log(T("📥 {n} → {k}.img", n=name, k=kind))
+                    assigned = True
+                else:
+                    self.log(T("⚠️ 無法從檔名判斷 {n} 是哪個分割區，請手動選擇欄位", n=name))
+            elif ext in (".zip", ".apk") and is_root_pkg:
+                self.addon_path.set(p)
+                self.log(T("📥 {n} → Magisk / KSU", n=name))
+                assigned = True
+            elif ext == ".zip" or low == "payload.bin" or ext == ".bin":
+                if ext == ".zip" and not looks_like_rom_zip(p):
+                    self.addon_path.set(p)
+                    self.log(T("📥 {n} → 附加元件（不是 ROM 包，已放到 Magisk / KSU 欄位）", n=name))
+                else:
+                    self.rom_path.set(p)
+                    self.log(T("📥 {n} → ROM 刷機包", n=name))
+                assigned = True
+            elif ext == ".apk":
+                apks.append(p)
+            else:
+                self.log(T("⚠️ 不支援的檔案類型：{n}", n=name))
+        if assigned:
+            self.tabs.set(T("⚡ 刷機"))
+        if apks:
+            names = "\n".join(os.path.basename(a) for a in apks)
+            if messagebox.askyesno(T("安裝 APK"), T("要把以下 APK 安裝到手機嗎？\n\n{n}", n=names)):
+                self.install_apks(apks)
 
     def auto_detect_files(self):
         search_dirs = list(dict.fromkeys([get_exe_dir(), self.platform_tools_dir.get()]))
@@ -544,334 +1068,237 @@ class FlasherApp(ctk.CTk):
                     continue
                 lower_f = f.lower()
                 stem, ext = os.path.splitext(lower_f)
-
                 if ext == ".img" and stem in self.img_paths:
                     if not self.img_paths[stem].get():
                         self.img_paths[stem].set(full_path)
                 elif ext == ".img" and "patched" in stem:
                     if not self.patched_boot_path.get():
                         self.patched_boot_path.set(full_path)
-                elif ext in (".zip", ".apk") and any(
-                    k in lower_f for k in ("magisk", "kernelsu", "ksu", "apatch")
-                ):
+                elif ext in (".zip", ".apk") and any(k in lower_f for k in ("magisk", "kernelsu", "ksu", "apatch")):
                     if not self.addon_path.get():
                         self.addon_path.set(full_path)
                 elif ext == ".zip" or lower_f == "payload.bin":
                     rom_candidates.append(full_path)
-
         if not self.rom_path.get():
-            # 優先選最大的 ROM 包
             for p in sorted(rom_candidates, key=os.path.getsize, reverse=True):
                 if p.lower().endswith("payload.bin") or looks_like_rom_zip(p):
                     self.rom_path.set(p)
                     break
 
-    # ------------------------------------------------------------------ 工具下載
-    def check_tools_on_startup(self):
-        adb_exe = self.get_tool_cmd("adb")
-        if not os.path.isfile(adb_exe) and shutil.which("adb") is None:
-            self.log("⚠️ 尚未偵測到 adb / fastboot。")
-            if messagebox.askyesno(
-                "未偵測到 ADB 工具",
-                "目前資料夾中找不到 adb 與 fastboot！\n\n是否要立即從 Google 官方自動下載並部署最新 Platform-Tools？",
-            ):
-                self.download_latest_platform_tools()
+    # ------------------------------------------------------------------ 裝置偵測
+    def mode_text(self, mode):
+        return {
+            "adb": T("🟢 系統 (ADB)"),
+            "recovery": T("🟠 Recovery"),
+            "sideload": T("🟣 Sideload 模式"),
+            "fastboot": T("🔵 Fastboot"),
+            "unauthorized": T("🟡 未授權：請在手機上允許 USB 偵錯"),
+            "offline": T("🟡 離線：請重新插拔 USB"),
+            None: T("⚪ 未偵測到裝置"),
+        }.get(mode, str(mode))
 
-    def get_target_bin_dir(self):
-        target_dir = self.platform_tools_dir.get().strip() or get_exe_dir()
-        if hasattr(sys, "_MEIPASS") and target_dir.startswith(sys._MEIPASS):
-            target_dir = os.path.join(get_exe_dir(), "bin")
-        os.makedirs(target_dir, exist_ok=True)
-        return target_dir
-
-    def _make_reporthook(self, prefix, on_pct=None):
-        last = [-1]
-
-        def hook(block_num, block_size, total_size):
-            if total_size > 0:
-                pct = min(100, int(block_num * block_size * 100 / total_size))
-                if pct != last[0]:
-                    last[0] = pct
-                    self.tprogress(pct, prefix)
-                    if on_pct:
-                        on_pct(pct)
-
-        return hook
-
-    def download_latest_platform_tools(self):
-        target_dir = self.get_target_bin_dir()
-        self.btn_update_pt.configure(state="disabled", text="⏳ 下載更新中...")
-        self.update_progress_ui(0, "下載 Platform-Tools")
-
-        def update_task():
-            zip_path = os.path.join(target_dir, "pt_latest_temp.zip")
-            extract_dir = os.path.join(target_dir, "pt_extract_temp")
-            try:
-                self.tlog("\n=== 開始下載並更新 Google 官方 Platform-Tools ===")
-                self.tlog("🔄 正在關閉背景舊版 adb 程序...")
-                try:
-                    if IS_WIN:
-                        subprocess.run(
-                            ["taskkill", "/F", "/IM", "adb.exe", "/T"],
-                            capture_output=True,
-                            creationflags=no_window_flag(),
-                        )
-                    else:
-                        old_adb = self.get_tool_cmd("adb")
-                        subprocess.run([old_adb, "kill-server"], capture_output=True, timeout=10)
-                except Exception:
-                    pass
-
-                self.tlog(f"🌐 正在從 Google 伺服器下載: {PLATFORM_TOOLS_URL}")
-
-                def on_pct(p):
-                    if p % 20 == 0:
-                        self.ui(lambda: self.btn_update_pt.configure(text=f"⏳ 下載中 ({p}%)..."))
-
-                urllib.request.urlretrieve(
-                    PLATFORM_TOOLS_URL, zip_path, reporthook=self._make_reporthook("下載 Platform-Tools", on_pct)
-                )
-
-                self.tlog("📦 下載完成！正在解壓縮並覆蓋檔案...")
-                shutil.rmtree(extract_dir, ignore_errors=True)
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    zf.extractall(extract_dir)
-
-                inner = os.path.join(extract_dir, "platform-tools")
-                src_dir = inner if os.path.isdir(inner) else extract_dir
-                for item in os.listdir(src_dir):
-                    s = os.path.join(src_dir, item)
-                    d = os.path.join(target_dir, item)
-                    if os.path.isdir(s):
-                        shutil.copytree(s, d, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(s, d)
-                        if not IS_WIN:  # zipfile 不會保留執行權限
-                            os.chmod(d, 0o755)
-
-                self.ui(self.platform_tools_dir.set, target_dir)
-                ver = self.run_capture([os.path.join(target_dir, "adb" + EXE_SUFFIX), "version"])
-                self.tprogress(100, "✅ Platform-Tools 更新完成")
-                self.tlog(
-                    f"✅ 更新成功！已部署最新版 Platform-Tools 至: {target_dir}\n"
-                    f"{(ver.stdout or '').strip()}\n" + "-" * 72
-                )
-            except Exception as e:
-                self.tlog(f"❌ 更新 Platform-Tools 失敗: {e}")
-            finally:
-                try:
-                    if os.path.exists(zip_path):
-                        os.remove(zip_path)
-                except Exception:
-                    pass
-                shutil.rmtree(extract_dir, ignore_errors=True)
-                self.ui(lambda: self.btn_update_pt.configure(state="normal", text="⬇️ 下載/更新最新 ADB"))
-
-        threading.Thread(target=update_task, daemon=True).start()
-
-    def ensure_payload_dumper(self):
-        """背景執行緒呼叫；回傳 payload-dumper-go 路徑"""
-        target_bin_dir = self.get_target_bin_dir()
-        pd_exe = os.path.join(target_bin_dir, PAYLOAD_DUMPER_EXE)
-        if os.path.isfile(pd_exe):
-            return pd_exe
-        found = shutil.which("payload-dumper-go")
-        if found:
-            return found
-
-        self.tlog("\n🌐 首次使用提取功能，正在自動下載 payload-dumper-go...")
-        tar_path = os.path.join(target_bin_dir, "pd_temp.tar.gz")
+    def detect_device(self):
+        """回傳 (mode, serial)；在背景執行緒呼叫"""
         try:
-            urllib.request.urlretrieve(
-                PAYLOAD_DUMPER_URL, tar_path, reporthook=self._make_reporthook("下載 payload-dumper-go")
+            out = self.run_capture([self.get_tool_cmd("adb"), "devices"], timeout=8).stdout or ""
+            devs = parse_adb_devices(out)
+            if devs:
+                serial, state = devs[0]
+                mode = {"device": "adb", "host": "adb"}.get(state, state)
+                if mode in ("adb", "recovery", "sideload", "unauthorized", "offline", "rescue"):
+                    return (mode if mode != "rescue" else "recovery"), serial
+        except Exception:
+            pass
+        try:
+            out = self.run_capture([self.get_tool_cmd("fastboot"), "devices"], timeout=8).stdout or ""
+            devs = parse_fastboot_devices(out)
+            if devs:
+                return "fastboot", devs[0][0]
+        except Exception:
+            pass
+        return None, None
+
+    def wait_for_mode(self, modes, timeout=90, label=None):
+        """背景執行緒中等待裝置進入指定模式"""
+        if label:
+            self.tlog(label)
+        end = time.time() + timeout
+        while time.time() < end and not self._closing:
+            mode, serial = self.detect_device()
+            if mode in modes:
+                self.dev_mode, self.dev_serial = mode, serial
+                self.ui(self.on_device_change, mode, serial, False)
+                return mode
+            time.sleep(1.5)
+        return None
+
+    def start_device_monitor(self):
+        try:  # 先單獨啟動 adb server，避免 adb devices 被背景服務卡住輸出
+            subprocess.run(
+                [self.get_tool_cmd("adb"), "start-server"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                timeout=15, creationflags=no_window_flag(),
             )
-            with tarfile.open(tar_path, "r:gz") as tar:
-                for member in tar.getmembers():
-                    if member.isfile() and os.path.basename(member.name) == PAYLOAD_DUMPER_EXE:
-                        member.name = PAYLOAD_DUMPER_EXE
-                        tar.extract(member, target_bin_dir)
-                        break
-        finally:
-            if os.path.exists(tar_path):
-                os.remove(tar_path)
-        if not os.path.isfile(pd_exe):
-            raise RuntimeError("壓縮檔中找不到 payload-dumper-go 執行檔")
-        if not IS_WIN:
-            os.chmod(pd_exe, 0o755)
-        self.tlog("✅ payload-dumper-go 部署完成！")
-        return pd_exe
-
-    # ------------------------------------------------------------------ 進階 Root
-    def extract_boot_from_rom(self):
-        rom = self.rom_path.get().strip()
-        part = self.root_partition.get()
-        if not os.path.isfile(rom):
-            messagebox.showwarning("缺少檔案", "請先在上方「ROM 刷機包」欄位選擇要提取的 ROM (.zip) 或 payload.bin！")
-            return
-
-        out_dir = os.path.join(get_exe_dir(), "extracted_images")
-        os.makedirs(out_dir, exist_ok=True)
-        self.btn_extract_boot.configure(state="disabled", text="⏳ 提取中...")
-        self.update_progress_ui(0, f"準備提取 {part}.img")
-
-        def extract_task():
-            try:
-                pd_exe = self.ensure_payload_dumper()
-                self.tlog(f"\n📦 正在從 {os.path.basename(rom)} 提取 {part}.img...")
-                self.tprogress(50, f"正在從 payload.bin 抽取 {part}.img")
-
-                proc = self.run_capture([pd_exe, "-p", part, "-o", out_dir, rom])
-                out = self.proc_output(proc)
-                if out:
-                    self.tlog(out)
-
-                extracted = os.path.join(out_dir, f"{part}.img")
-                if os.path.isfile(extracted):
-                    final = os.path.join(get_exe_dir(), f"{part}_extracted.img")
-                    shutil.copy2(extracted, final)
-                    self.ui(self.img_paths[part].set, final)
-                    self.tprogress(100, f"✅ {part}.img 提取完成")
-                    self.tlog(
-                        f"🎉 成功提取 {part}.img！已自動填入欄位: {final}\n"
-                        "👉 下一步：點擊「6b. 推送鏡像至手機修補」，在手機 Magisk / KSU / APatch App 修補後再點「6c」！"
-                    )
-                else:
-                    self.tlog(
-                        f"❌ 提取結束但未找到 {part}.img。請確認 ROM 內含 payload.bin，"
-                        f"且此機型確實有 {part} 分割區 (可切換上方「Root 目標分割區」)。"
-                    )
-            except Exception as e:
-                self.tlog(f"❌ 提取鏡像發生錯誤: {e}")
-            finally:
-                self.ui(lambda: self.btn_extract_boot.configure(state="normal", text="📦 6a. 從 ROM 提取鏡像"))
-
-        threading.Thread(target=extract_task, daemon=True).start()
-
-    def push_boot_to_phone(self):
-        part = self.root_partition.get()
-        img = self.img_paths[part].get().strip()
-        if not os.path.isfile(img):
-            messagebox.showwarning("缺少檔案", f"請先選擇 {part}.img，或點擊「6a. 從 ROM 提取鏡像」！")
-            return
-        remote = f"/sdcard/Download/{part}.img"
-        self.log(f"\n📲 正在將 {os.path.basename(img)} 推送至手機的 {remote} ...")
-        self.run_command_async(
-            [self.get_tool_cmd("adb"), "push", img, remote],
-            f"已推送至手機 Download 資料夾！請打開 Magisk / KernelSU / APatch App →「安裝 → 選擇並修補一個檔案」"
-            f"選取 {part}.img，完成後再點「6c. 拉回/刷入修補檔」。",
-        )
-
-    def pull_and_flash_patched_boot(self):
-        adb = self.get_tool_cmd("adb")
-        fb = self.get_tool_cmd("fastboot")
-        part = self.root_partition.get()
-        patched_local = self.patched_boot_path.get().strip()
-
-        def task():
-            nonlocal patched_local
-            self.ui(lambda: self.btn_flash_patched.configure(state="disabled", text="⏳ 處理中..."))
-            try:
-                self.tlog(f"\n=== 準備拉回並刷入修補檔 → {part} ===")
-                try:
-                    ls_proc = self.run_capture(
-                        [adb, "shell", "ls -t /sdcard/Download/*patched*.img 2>/dev/null"], timeout=15
-                    )
-                    remote_files = [
-                        ln.strip()
-                        for ln in (ls_proc.stdout or "").splitlines()
-                        if ln.strip().endswith(".img") and "No such file" not in ln
-                    ]
-                except Exception:
-                    remote_files = []
-
-                if remote_files:
-                    latest = remote_files[0]
-                    local_dest = os.path.join(get_exe_dir(), os.path.basename(latest))
-                    self.tlog(f"📥 在手機 Download 找到修補檔: {latest}，正在拉回電腦...")
-                    pull = self.run_capture([adb, "pull", latest, local_dest])
-                    self.tlog(self.proc_output(pull))
-                    if os.path.isfile(local_dest):
-                        patched_local = local_dest
-                        self.ui(self.patched_boot_path.set, patched_local)
-                        self.tlog(f"✅ 已成功拉回至電腦: {patched_local}")
-
-                if not patched_local or not os.path.isfile(patched_local):
-                    self.tlog(
-                        "❌ 找不到修補後的 .img 檔案！請確認手機已開啟 USB 偵錯且完成修補，"
-                        "或在上方「修補後鏡像」欄位手動選擇檔案。"
-                    )
-                    return
-
-                if not (self.run_capture([fb, "devices"], timeout=10).stdout or "").strip():
-                    self.tlog("🔄 手機尚未進入 Fastboot，正在發送 adb reboot bootloader...")
-                    self.run_capture([adb, "reboot", "bootloader"], timeout=15)
-                    self.tlog("⏳ 等待手機進入 Fastboot 模式 (最多 30 秒)...")
-                    ok = False
-                    for _ in range(30):
-                        time.sleep(1)
-                        if (self.run_capture([fb, "devices"], timeout=10).stdout or "").strip():
-                            ok = True
-                            break
-                    if not ok:
-                        self.tlog("❌ 等待逾時，未偵測到 Fastboot 裝置。請手動進入 Fastboot 後再按一次 6c。")
-                        return
-
-                self.tprogress(60, f"正在刷入修補檔 → {part}")
-                self.tlog(f"🔥 正在執行: fastboot flash {part} {os.path.basename(patched_local)}")
-                flash = self.run_capture([fb, "flash", part, patched_local])
-                out = self.proc_output(flash)
-                if out:
-                    self.tlog(out)
-
-                if flash.returncode == 0:
-                    self.tprogress(100, "✅ 修補檔刷入成功")
-                    self.tlog("🎉 修補檔刷入完成！正在執行 fastboot reboot 重啟進入系統...")
-                    self.run_capture([fb, "reboot"], timeout=15)
-                else:
-                    self.tlog("❌ 刷入失敗，請確認手機已進入 Fastboot 畫面且連線正常，以及目標分割區是否正確。")
-            except FileNotFoundError:
-                self.tlog("❌ 找不到 adb / fastboot！請點擊右上角「⬇️ 下載/更新最新 ADB」。")
-            except Exception as e:
-                self.tlog(f"❌ 發生例外錯誤: {e}")
-            finally:
-                self.ui(lambda: self.btn_flash_patched.configure(state="normal", text="🔥 6c. 拉回/刷入修補檔"))
-
-        threading.Thread(target=task, daemon=True).start()
-
-    # ------------------------------------------------------------------ 日誌
-    def log(self, message, overwrite_last=False):
-        tb = self.log_box._textbox
-        if overwrite_last and "lastline" in tb.mark_names():
-            # 覆寫上一行 (用於 \r 進度列)
-            tb.delete("lastline", "end-1c")
-        else:
-            tb.mark_set("lastline", "end-1c")
-            tb.mark_gravity("lastline", "left")
-        tb.insert("end", message + "\n")
-        tb.see("end")
-
-    def clear_log(self):
-        self.log_box.delete("1.0", "end")
-        try:
-            self.log_box._textbox.mark_unset("lastline")
         except Exception:
             pass
 
-    def get_tool_cmd(self, tool_name):
-        exe_name = tool_name + EXE_SUFFIX
-        for folder in (self.platform_tools_dir.get().strip(), os.path.join(get_exe_dir(), "bin")):
-            local_tool = os.path.join(folder, exe_name)
-            if folder and os.path.isfile(local_tool):
-                return local_tool
-        return tool_name
+        def loop():
+            last = ("init", None)
+            while not self._closing:
+                if not self.is_busy():
+                    mode, serial = self.detect_device()
+                    if (mode, serial) != last and not self.is_busy():
+                        last = (mode, serial)
+                        self.ui(self.on_device_change, mode, serial, True)
+                time.sleep(MONITOR_INTERVAL)
+
+        threading.Thread(target=loop, daemon=True).start()
+
+    def on_device_change(self, mode, serial, fetch=True):
+        self.dev_mode, self.dev_serial = mode, serial
+        text = self.mode_text(mode)
+        if serial:
+            text += f"  ·  {serial}"
+        self.status_label.configure(text=text)
+        if mode is None:
+            self.set_info({})
+        elif fetch:
+            self.refresh_device_info()
+
+    def set_info(self, info):
+        self.device_info = info
+        for key, lbl in self.info_labels.items():
+            val = info.get(key)
+            if key == "bootloader":
+                val = {True: T("🔓 已解鎖"), False: T("🔒 已上鎖")}.get(val, "—")
+            elif key == "slot" and val:
+                val = val.upper()
+            lbl.configure(text=val or "—")
+        slot = info.get("slot")
+        self.slot_title.configure(
+            text=T("🔀 槽位管理（需 Fastboot 模式）") + (T("　目前：{s} 槽", s=slot.upper()) if slot else "")
+        )
+        self.update_rom_hint()
+
+    def refresh_device_info(self):
+        mode, serial = self.dev_mode, self.dev_serial
+
+        def task():
+            info = {}
+            try:
+                if mode in ("adb", "recovery"):
+                    out = self.run_capture(self.adb("shell", "getprop"), timeout=15).stdout or ""
+                    p = parse_getprop(out)
+                    info["model"] = p.get("ro.product.model") or p.get("ro.product.vendor.model")
+                    info["codename"] = (
+                        p.get("ro.product.device") or p.get("ro.product.vendor.device") or p.get("ro.build.product")
+                    )
+                    info["android"] = p.get("ro.build.version.release")
+                    info["slot"] = (p.get("ro.boot.slot_suffix") or "").lstrip("_") or None
+                    locked = p.get("ro.boot.flash.locked")
+                    vbs = p.get("ro.boot.verifiedbootstate")
+                    if locked in ("0", "1"):
+                        info["bootloader"] = locked == "0"
+                    elif vbs:
+                        info["bootloader"] = vbs == "orange"
+                    info["build"] = p.get("ro.build.id") or p.get("ro.build.display.id")
+                elif mode == "fastboot":
+                    r = self.run_capture(self.fastboot("getvar", "all"), timeout=20)
+                    v = parse_getvar_all((r.stdout or "") + "\n" + (r.stderr or ""))
+                    info["codename"] = v.get("product")
+                    info["model"] = v.get("product")
+                    info["slot"] = v.get("current-slot") or None
+                    if v.get("unlocked") in ("yes", "no"):
+                        info["bootloader"] = v.get("unlocked") == "yes"
+                    info["build"] = v.get("version-bootloader")
+                    if v.get("is-userspace") == "yes":
+                        info["android"] = "fastbootd"
+            except Exception as e:
+                self.tlog(T("⚠️ 讀取裝置資訊失敗：{e}", e=e))
+            if mode == self.dev_mode:
+                self.ui(self.set_info, info)
+
+        if mode in ("adb", "recovery", "fastboot"):
+            threading.Thread(target=task, daemon=True).start()
+        else:
+            self.set_info({})
+
+    # ------------------------------------------------------------------ 機型比對
+    def update_rom_hint(self):
+        if not hasattr(self, "rom_hint"):
+            return
+        rom = self.rom_path.get().strip()
+        if not rom or not os.path.isfile(rom) or not rom.lower().endswith(".zip"):
+            self.rom_hint.configure(text="")
+            return
+        targets = rom_target_devices(rom)
+        codename = (self.device_info.get("codename") or "").lower()
+        if not targets:
+            self.rom_hint.configure(text=T("ℹ️ 無法從 ROM 判斷適用機型"), text_color=C_MUTED)
+        elif not codename:
+            self.rom_hint.configure(text=T("適用機型：{t}", t=", ".join(targets)), text_color=C_MUTED)
+        elif codename in [t.lower() for t in targets]:
+            self.rom_hint.configure(
+                text=T("✅ 適用機型：{t}（符合目前裝置）", t=", ".join(targets)), text_color=("#047857", "#34D399")
+            )
+        else:
+            self.rom_hint.configure(
+                text=T("⚠️ 適用機型：{t}，目前裝置是 {c}！", t=", ".join(targets), c=codename),
+                text_color=("#B91C1C", "#F87171"),
+            )
+
+    def confirm_rom_matches(self, rom):
+        """不符合目前裝置時跳出警告；回傳是否繼續"""
+        if not rom.lower().endswith(".zip"):
+            return True
+        targets = rom_target_devices(rom)
+        codename = (self.device_info.get("codename") or "").lower()
+        if targets and codename and codename not in [t.lower() for t in targets]:
+            return messagebox.askyesno(
+                T("⚠️ 機型不符"),
+                T(
+                    "這個 ROM 的適用機型是：{t}\n目前連線的裝置是：{c}\n\n刷入不符合機型的 ROM 可能導致無法開機！\n確定還要繼續嗎？",
+                    t=", ".join(targets), c=codename,
+                ),
+                icon="warning",
+            )
+        return True
+
+    # ------------------------------------------------------------------ 槽位與重啟
+    def set_slot(self, target):
+        if not self.require_mode(("fastboot",), T("槽位管理")):
+            return
+        label = {"a": "A", "b": "B", "other": T("另一槽")}[target]
+        if not messagebox.askyesno(T("切換槽位"), T("確定要把開機槽位切換到 {l} 嗎？", l=label)):
+            return
+        cmd = self.fastboot("set_active", target)
+
+        def done():
+            self.after(500, self.refresh_device_info)
+
+        self.run_command_async(cmd, T("已切換開機槽位"), on_done=done)
+
+    def reboot_to(self, target):
+        mode = self.dev_mode
+        if mode in ("adb", "recovery", "sideload"):
+            args = [] if target == "system" else [target]
+            cmd = self.adb("reboot", *args)
+        elif mode == "fastboot":
+            args = [] if target == "system" else [target]
+            cmd = self.fastboot("reboot", *args)
+        else:
+            messagebox.showwarning(T("重新啟動"), T("未偵測到裝置，請先連接手機。"))
+            return
+        self.run_command_async(cmd, T("已送出重新啟動指令"))
 
     # ------------------------------------------------------------------ 執行程序與串流輸出
-    def pump_output(self, raw_stream, track_sideload=False, encoding="utf-8"):
+    def pump_output(self, raw_stream, track_sideload=False, encoding="utf-8", state=None):
         """逐字讀取輸出，支援 \\r 進度列覆寫與 sideload 百分比
         (以二進位讀取再自行解碼，避免 text 模式把 \\r 轉成換行)"""
         stream = io.TextIOWrapper(raw_stream, encoding=encoding, errors="replace", newline="")
         buffer = []
         last_was_cr = [False]
+        state = state if state is not None else {}
 
         def handle_segment(seg_text, is_cr):
             cleaned = seg_text.strip()
@@ -880,11 +1307,12 @@ class FlasherApp(ctk.CTk):
             if track_sideload:
                 m = re.search(r"\(~?(\d+)%\)", cleaned)
                 if m:
-                    self.tprogress(int(m.group(1)), "🚀 ADB Sideload 傳輸進度")
+                    self.tprogress(int(m.group(1)), T("🚀 ADB Sideload 傳輸進度"))
                 elif "Total xfer" in cleaned:
-                    self.tprogress(100, "✅ ADB Sideload 傳輸完成")
+                    state["total_xfer"] = True
+                    self.tprogress(100, T("✅ ADB Sideload 傳輸完成"))
             overwrite = last_was_cr[0]  # 上一段以 \r 結尾 → 這段覆寫它
-            self.after(0, lambda c=cleaned, ow=overwrite: self.log(c, overwrite_last=ow))
+            self.ui(lambda c=cleaned, ow=overwrite: self.log(c, overwrite_last=ow))
             last_was_cr[0] = is_cr
 
         while True:
@@ -899,6 +1327,7 @@ class FlasherApp(ctk.CTk):
                     buffer.clear()
             else:
                 buffer.append(ch)
+        return state
 
     def _track(self, proc, add=True):
         if add:
@@ -911,40 +1340,41 @@ class FlasherApp(ctk.CTk):
         alive = any(p.poll() is None for p in list(self.running_procs))
         self.btn_cmd_stop.configure(state="normal" if alive else "disabled")
 
-    def run_command_async(self, cmd_list, finish_msg=None, track_sideload=False, cleanup_file=None):
+    def run_stream(self, cmd_list, track_sideload=False):
+        """同步執行並即時輸出；回傳 (返回碼, 是否看到 Total xfer)。在背景執行緒呼叫"""
+        self.tlog(T("\n> 執行指令: {c}", c=" ".join(cmd_list)))
+        process = subprocess.Popen(
+            cmd_list, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            bufsize=0, **self.popen_kwargs(),
+        )
+        self._track(process)
+        try:
+            state = self.pump_output(process.stdout, track_sideload)
+            rc = process.wait()
+        finally:
+            self._track(process, add=False)
+        return rc, state.get("total_xfer", False)
+
+    def run_command_async(self, cmd_list, finish_msg=None, track_sideload=False, cleanup_file=None, on_done=None):
         def task():
-            self.tlog(f"\n> 執行指令: {' '.join(cmd_list)}")
             if track_sideload:
                 self.ui(lambda: self.btn_sideload.configure(state="disabled"))
                 self.ui(lambda: self.btn_sideload_addon.configure(state="disabled"))
-                self.tprogress(0, "ADB Sideload 準備載入檔案")
-            process = None
+                self.tprogress(0, T("ADB Sideload 準備載入檔案"))
             try:
-                process = subprocess.Popen(
-                    cmd_list,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    bufsize=0,
-                    **self.popen_kwargs(),
-                )
-                self._track(process)
-                self.pump_output(process.stdout, track_sideload)
-                rc = process.wait()
-                if rc == 0:
+                rc, total = self.run_stream(cmd_list, track_sideload)
+                if rc == 0 or (track_sideload and total):
                     if track_sideload:
-                        self.tprogress(100, "✅ ADB Sideload 刷入完成")
+                        self.tprogress(100, T("✅ ADB Sideload 刷入完成"))
                     if finish_msg:
                         self.tlog(f"✅ {finish_msg}")
                 else:
-                    self.tlog(f"⚠️ 指令結束，返回碼: {rc}")
+                    self.tlog(T("⚠️ 指令結束，返回碼: {rc}", rc=rc))
             except FileNotFoundError:
-                self.tlog("❌ 錯誤：找不到 adb 或 fastboot！請點擊右上角「⬇️ 下載/更新最新 ADB」按鈕。")
+                self.tlog(T("❌ 錯誤：找不到 adb 或 fastboot！請點擊「⬇️ ADB」按鈕下載。"))
             except Exception as e:
-                self.tlog(f"❌ 發生例外錯誤: {e}")
+                self.tlog(T("❌ 發生例外錯誤: {e}", e=e))
             finally:
-                if process is not None:
-                    self._track(process, add=False)
                 if cleanup_file and os.path.exists(cleanup_file):
                     try:
                         os.remove(cleanup_file)
@@ -953,8 +1383,938 @@ class FlasherApp(ctk.CTk):
                 if track_sideload:
                     self.ui(lambda: self.btn_sideload.configure(state="normal"))
                     self.ui(lambda: self.btn_sideload_addon.configure(state="normal"))
+                if on_done:
+                    self.ui(on_done)
 
         threading.Thread(target=task, daemon=True).start()
+
+    # ------------------------------------------------------------------ 工具下載
+    def check_tools_on_startup(self):
+        adb_exe = self.get_tool_cmd("adb")
+        if not os.path.isfile(adb_exe) and shutil.which("adb") is None:
+            self.log(T("⚠️ 尚未偵測到 adb / fastboot。"))
+            if messagebox.askyesno(
+                T("未偵測到 ADB 工具"),
+                T("目前資料夾中找不到 adb 與 fastboot！\n\n是否要立即從 Google 官方自動下載並部署最新 Platform-Tools？"),
+            ):
+                self.download_latest_platform_tools()
+
+    def get_target_bin_dir(self):
+        target_dir = self.platform_tools_dir.get().strip() or get_exe_dir()
+        if hasattr(sys, "_MEIPASS") and target_dir.startswith(sys._MEIPASS):
+            target_dir = os.path.join(get_exe_dir(), "bin")
+        os.makedirs(target_dir, exist_ok=True)
+        return target_dir
+
+    def _make_reporthook(self, prefix):
+        last = [-1]
+
+        def hook(block_num, block_size, total_size):
+            if total_size > 0:
+                pct = min(100, int(block_num * block_size * 100 / total_size))
+                if pct != last[0]:
+                    last[0] = pct
+                    self.tprogress(pct, prefix)
+
+        return hook
+
+    def download_latest_platform_tools(self):
+        target_dir = self.get_target_bin_dir()
+        self.btn_update_pt.configure(state="disabled")
+        self.update_progress_ui(0, T("下載 Platform-Tools"))
+
+        def update_task():
+            zip_path = os.path.join(target_dir, "pt_latest_temp.zip")
+            extract_dir = os.path.join(target_dir, "pt_extract_temp")
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 開始下載並更新 Google 官方 Platform-Tools ==="))
+                    try:
+                        if IS_WIN:
+                            subprocess.run(
+                                ["taskkill", "/F", "/IM", "adb.exe", "/T"],
+                                capture_output=True, creationflags=no_window_flag(),
+                            )
+                        else:
+                            subprocess.run([self.get_tool_cmd("adb"), "kill-server"], capture_output=True, timeout=10)
+                    except Exception:
+                        pass
+                    self.tlog(T("🌐 正在從 Google 伺服器下載: {u}", u=PLATFORM_TOOLS_URL))
+                    urllib.request.urlretrieve(
+                        PLATFORM_TOOLS_URL, zip_path, reporthook=self._make_reporthook(T("下載 Platform-Tools"))
+                    )
+                    self.tlog(T("📦 下載完成！正在解壓縮並覆蓋檔案..."))
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        zf.extractall(extract_dir)
+                    inner = os.path.join(extract_dir, "platform-tools")
+                    src_dir = inner if os.path.isdir(inner) else extract_dir
+                    for item in os.listdir(src_dir):
+                        s = os.path.join(src_dir, item)
+                        d = os.path.join(target_dir, item)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(s, d)
+                            if not IS_WIN:  # zipfile 不會保留執行權限
+                                os.chmod(d, 0o755)
+                    self.ui(self.platform_tools_dir.set, target_dir)
+                    ver = self.run_capture([os.path.join(target_dir, "adb" + EXE_SUFFIX), "version"])
+                    self.tprogress(100, T("✅ Platform-Tools 更新完成"))
+                    self.tlog(
+                        T("✅ 更新成功！已部署最新版 Platform-Tools 至: {d}", d=target_dir)
+                        + f"\n{(ver.stdout or '').strip()}\n" + "-" * 72
+                    )
+            except Exception as e:
+                self.tlog(T("❌ 更新 Platform-Tools 失敗: {e}", e=e))
+            finally:
+                try:
+                    if os.path.exists(zip_path):
+                        os.remove(zip_path)
+                except Exception:
+                    pass
+                shutil.rmtree(extract_dir, ignore_errors=True)
+                self.ui(lambda: self.btn_update_pt.configure(state="normal"))
+
+        threading.Thread(target=update_task, daemon=True).start()
+
+    def ensure_payload_dumper(self):
+        """背景執行緒呼叫；回傳 payload-dumper-go 路徑"""
+        target_bin_dir = self.get_target_bin_dir()
+        pd_exe = os.path.join(target_bin_dir, PAYLOAD_DUMPER_EXE)
+        if os.path.isfile(pd_exe):
+            return pd_exe
+        found = shutil.which("payload-dumper-go")
+        if found:
+            return found
+        self.tlog(T("\n🌐 首次使用提取功能，正在自動下載 payload-dumper-go..."))
+        tar_path = os.path.join(target_bin_dir, "pd_temp.tar.gz")
+        try:
+            urllib.request.urlretrieve(
+                PAYLOAD_DUMPER_URL, tar_path, reporthook=self._make_reporthook(T("下載 payload-dumper-go"))
+            )
+            with tarfile.open(tar_path, "r:gz") as tar:
+                for member in tar.getmembers():
+                    if member.isfile() and os.path.basename(member.name) == PAYLOAD_DUMPER_EXE:
+                        member.name = PAYLOAD_DUMPER_EXE
+                        tar.extract(member, target_bin_dir)
+                        break
+        finally:
+            if os.path.exists(tar_path):
+                os.remove(tar_path)
+        if not os.path.isfile(pd_exe):
+            raise RuntimeError(T("壓縮檔中找不到 payload-dumper-go 執行檔"))
+        if not IS_WIN:
+            os.chmod(pd_exe, 0o755)
+        self.tlog(T("✅ payload-dumper-go 部署完成！"))
+        return pd_exe
+
+    # ------------------------------------------------------------------ 刷入
+    def selected_images(self):
+        """回傳 [(分割區, 路徑)]；路徑不存在時丟出 ValueError"""
+        out = []
+        for part in FLASH_ORDER:
+            path = self.img_paths[part].get().strip()
+            if path:
+                if not os.path.isfile(path):
+                    raise ValueError(T("{p}.img 的路徑找不到檔案：\n{f}", p=part, f=path))
+                out.append((part, path))
+        return out
+
+    def flash_list(self, items, prefix=None):
+        """同步依序 fastboot flash；在背景執行緒呼叫。回傳是否全部成功"""
+        total = len(items)
+        for idx, (part, path) in enumerate(items, start=1):
+            self.tprogress(int((idx - 1) * 100 / total), prefix or T("刷入鏡像"))
+            cmd = self.fastboot("flash", part, path)
+            self.tlog(T("\n> 執行: {c}", c=" ".join(cmd)))
+            proc = self.run_capture(cmd)
+            self.tlog(self.proc_output(proc))
+            if proc.returncode != 0:
+                self.tlog(T("❌ 刷入 {p} 時發生錯誤，已中止後續步驟！", p=part))
+                return False
+            self.tlog(T("✅ {p}.img 刷入完成", p=part))
+        self.tprogress(100, prefix or T("刷入鏡像"))
+        return True
+
+    def flash_images(self):
+        try:
+            selected = self.selected_images()
+        except ValueError as e:
+            messagebox.showwarning(T("檔案不存在"), str(e))
+            return
+        if not selected:
+            messagebox.showwarning(
+                T("缺少檔案"), T("請至少選擇一個要刷入的鏡像 (boot / init_boot / vendor_boot / dtbo / recovery)！")
+            )
+            return
+        summary = "\n".join(f"  • {p}  ←  {os.path.basename(f)}" for p, f in selected)
+        if not messagebox.askyesno(T("確認刷入"), T("即將以 fastboot 刷入以下分割區：\n\n{s}\n\n確定要繼續嗎？", s=summary)):
+            return
+        self.btn_flash_img.configure(state="disabled")
+
+        def flash_sequence():
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 開始刷入前置鏡像 ==="))
+                    if self.flash_list(selected, T("刷入前置鏡像")):
+                        self.tprogress(100, T("✅ 前置鏡像刷入完成"))
+                        self.tlog(T("🎉 前置鏡像全部刷入成功！現在請點擊「2. Fastboot 重啟進 Recovery」。"))
+            except FileNotFoundError:
+                self.tlog(T("❌ 找不到 fastboot，請先點擊「⬇️ ADB」按鈕下載。"))
+            except Exception as e:
+                self.tlog(T("❌ 發生例外錯誤: {e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_flash_img.configure(state="normal"))
+
+        threading.Thread(target=flash_sequence, daemon=True).start()
+
+    def reboot_recovery(self):
+        self.run_command_async(
+            self.fastboot("reboot", "recovery"),
+            T("已發送 Fastboot 重啟指令！進入 Recovery 後請依 ROM 說明決定是否 Format Data。"),
+        )
+
+    def fastboot_reboot_system(self):
+        self.run_command_async(self.fastboot("reboot"), T("已發送 Fastboot 重啟系統指令！"))
+
+    def sideload_rom(self):
+        rom = self.rom_path.get().strip()
+        if not os.path.isfile(rom) or not rom.lower().endswith(".zip"):
+            messagebox.showwarning(T("缺少檔案"), T("請先選擇 ROM 刷機包 (.zip)！"))
+            return
+        if not self.confirm_rom_matches(rom):
+            return
+        size_gb = os.path.getsize(rom) / (1024**3)
+        self.log(T("\n⏳ 準備進行主系統 ADB Sideload (檔案大小: {s:.2f} GB)，請耐心等候...", s=size_gb))
+        self.log(
+            T("💡 提示：進度停在 47% 左右或顯示 Total xfer: 1.00x 為正常現象。") + "\n"
+            + T("👉 若接下來要刷入 Magisk / KernelSU，請先點擊「4a. 重啟至 Recovery」後再刷！")
+        )
+        self.run_command_async(
+            self.adb("sideload", rom),
+            T("主系統 Sideload 結束！若不刷 Root 可直接點「5. 重啟進入系統」；若要刷請先重啟至 Recovery。"),
+            track_sideload=True,
+        )
+
+    def prepare_addon(self, addon):
+        """.apk 需要複製成 .zip 才能 sideload；回傳 (要刷的檔案, 暫存檔或 None)"""
+        if addon.lower().endswith(".apk"):
+            temp_zip = addon[:-4] + "_sideload_temp.zip"
+            try:
+                shutil.copy2(addon, temp_zip)
+                self.tlog(T("\n🔄 偵測到 .apk 格式，已自動建立暫存副本: {n}", n=os.path.basename(temp_zip)))
+                return temp_zip, temp_zip
+            except Exception as e:
+                self.tlog(T("⚠️ 無法建立暫存 .zip，將直接嘗試刷入原檔: {e}", e=e))
+        return addon, None
+
+    def sideload_addon(self):
+        addon = self.addon_path.get().strip()
+        if not os.path.isfile(addon):
+            messagebox.showwarning(T("缺少檔案"), T("請先在「Magisk / KSU」欄位選擇要刷入的 .zip 或 .apk 檔案！"))
+            return
+        target_zip, temp_zip = self.prepare_addon(addon)
+        size_mb = os.path.getsize(target_zip) / (1024**2)
+        self.log(T("\n🧩 準備刷入附加元件: {n} ({s:.1f} MB)", n=os.path.basename(addon), s=size_mb))
+        self.log(T("💡 請確認手機已在 Recovery 的「Apply Update → Apply from ADB」模式（出現簽名警告請在手機點 Yes）。"))
+        self.run_command_async(
+            self.adb("sideload", target_zip),
+            T("附加元件刷入完成！現在可以點擊「5. 重啟進入系統 (Reboot System)」開機。"),
+            track_sideload=True,
+            cleanup_file=temp_zip,
+        )
+
+    def adb_reboot_recovery(self):
+        self.log(T("\n🔄 正在透過 ADB 將手機重啟至 Recovery (切換系統槽位)..."))
+        self.run_command_async(
+            self.adb("reboot", "recovery"),
+            T("已發送重啟至 Recovery 指令！進入後請再選 Apply Update → Apply from ADB，即可點 4b 刷入 Root。"),
+        )
+
+    def adb_reboot_system(self):
+        self.log(T("\n🎉 正在透過 ADB 將手機重啟進入系統..."))
+        self.run_command_async(
+            self.adb("reboot"), T("已發送重啟系統指令！刷新 ROM 後首次開機約需 5~10 分鐘，請耐心等候。")
+        )
+
+    def check_fastboot(self):
+        self.run_command_async([self.get_tool_cmd("fastboot"), "devices"], T("Fastboot 連線檢查完畢"))
+
+    def check_adb(self):
+        adb = self.get_tool_cmd("adb")
+
+        def check_seq():
+            self.tlog(T("\n=== 檢查 ADB 版本與裝置連線 ==="))
+            try:
+                for cmd in ([adb, "version"], [adb, "devices", "-l"]):
+                    self.tlog(T("\n> 執行: {c}", c=" ".join(cmd)))
+                    out = self.proc_output(self.run_capture(cmd, timeout=20))
+                    if out:
+                        self.tlog(out)
+                self.tlog(T("✅ ADB 連線與版本檢查完畢"))
+            except FileNotFoundError:
+                self.tlog(T("❌ 找不到 adb，請先點擊「⬇️ ADB」按鈕下載。"))
+            except Exception as e:
+                self.tlog(T("❌ 發生例外錯誤: {e}", e=e))
+
+        threading.Thread(target=check_seq, daemon=True).start()
+
+    # ------------------------------------------------------------------ 進階 Root
+    def extract_boot_from_rom(self):
+        rom = self.rom_path.get().strip()
+        part = self.root_partition.get()
+        if not os.path.isfile(rom):
+            messagebox.showwarning(T("缺少檔案"), T("請先在「ROM 刷機包」欄位選擇要提取的 ROM (.zip) 或 payload.bin！"))
+            return
+        out_dir = os.path.join(get_exe_dir(), "extracted_images")
+        os.makedirs(out_dir, exist_ok=True)
+        self.btn_extract_boot.configure(state="disabled")
+        self.update_progress_ui(0, T("準備提取 {p}.img", p=part))
+
+        def extract_task():
+            try:
+                pd_exe = self.ensure_payload_dumper()
+                self.tlog(T("\n📦 正在從 {r} 提取 {p}.img...", r=os.path.basename(rom), p=part))
+                self.tprogress(50, T("正在從 payload.bin 抽取 {p}.img", p=part))
+                proc = self.run_capture([pd_exe, "-p", part, "-o", out_dir, rom])
+                out = self.proc_output(proc)
+                if out:
+                    self.tlog(out)
+                extracted = os.path.join(out_dir, f"{part}.img")
+                if os.path.isfile(extracted):
+                    final = os.path.join(get_exe_dir(), f"{part}_extracted.img")
+                    shutil.copy2(extracted, final)
+                    self.ui(self.img_paths[part].set, final)
+                    self.tprogress(100, T("✅ {p}.img 提取完成", p=part))
+                    self.tlog(
+                        T("🎉 成功提取 {p}.img！已自動填入欄位: {f}", p=part, f=final) + "\n"
+                        + T("👉 下一步：點擊「6b. 推送鏡像至手機修補」，在手機 Magisk / KSU / APatch App 修補後再點「6c」！")
+                    )
+                else:
+                    self.tlog(T("❌ 提取結束但未找到 {p}.img。請確認 ROM 內含 payload.bin，且此機型確實有 {p} 分割區 (可切換「Root 目標分割區」)。", p=part))
+            except Exception as e:
+                self.tlog(T("❌ 提取鏡像發生錯誤: {e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_extract_boot.configure(state="normal"))
+
+        threading.Thread(target=extract_task, daemon=True).start()
+
+    def push_boot_to_phone(self):
+        part = self.root_partition.get()
+        img = self.img_paths[part].get().strip()
+        if not os.path.isfile(img):
+            messagebox.showwarning(T("缺少檔案"), T("請先選擇 {p}.img，或點擊「6a. 從 ROM 提取鏡像」！", p=part))
+            return
+        remote = f"/sdcard/Download/{part}.img"
+        self.log(T("\n📲 正在將 {n} 推送至手機的 {r} ...", n=os.path.basename(img), r=remote))
+        self.run_command_async(
+            self.adb("push", img, remote),
+            T("已推送至手機 Download 資料夾！請打開 Magisk / KernelSU / APatch App →「安裝 → 選擇並修補一個檔案」選取 {p}.img，完成後再點「6c. 拉回/刷入修補檔」。", p=part),
+        )
+
+    def pull_and_flash_patched_boot(self):
+        part = self.root_partition.get()
+        patched_local = self.patched_boot_path.get().strip()
+
+        def task():
+            nonlocal patched_local
+            self.ui(lambda: self.btn_flash_patched.configure(state="disabled"))
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 準備拉回並刷入修補檔 → {p} ===", p=part))
+                    try:
+                        ls_proc = self.run_capture(
+                            self.adb("shell", "ls -t /sdcard/Download/*patched*.img 2>/dev/null"), timeout=15
+                        )
+                        remote_files = [
+                            ln.strip() for ln in (ls_proc.stdout or "").splitlines()
+                            if ln.strip().endswith(".img") and "No such file" not in ln
+                        ]
+                    except Exception:
+                        remote_files = []
+                    if remote_files:
+                        latest = remote_files[0]
+                        local_dest = os.path.join(get_exe_dir(), os.path.basename(latest))
+                        self.tlog(T("📥 在手機 Download 找到修補檔: {f}，正在拉回電腦...", f=latest))
+                        pull = self.run_capture(self.adb("pull", latest, local_dest))
+                        self.tlog(self.proc_output(pull))
+                        if os.path.isfile(local_dest):
+                            patched_local = local_dest
+                            self.ui(self.patched_boot_path.set, patched_local)
+                            self.tlog(T("✅ 已成功拉回至電腦: {f}", f=patched_local))
+                    if not patched_local or not os.path.isfile(patched_local):
+                        self.tlog(T("❌ 找不到修補後的 .img 檔案！請確認手機已開啟 USB 偵錯且完成修補，或在「修補後鏡像」欄位手動選擇檔案。"))
+                        return
+                    if self.dev_mode != "fastboot":
+                        self.tlog(T("🔄 手機尚未進入 Fastboot，正在發送 adb reboot bootloader..."))
+                        self.run_capture(self.adb("reboot", "bootloader"), timeout=15)
+                        if not self.wait_for_mode(("fastboot",), 40, T("⏳ 等待手機進入 Fastboot 模式 (最多 40 秒)...")):
+                            self.tlog(T("❌ 等待逾時，未偵測到 Fastboot 裝置。請手動進入 Fastboot 後再按一次 6c。"))
+                            return
+                    if self.flash_list([(part, patched_local)], T("刷入修補檔 → {p}", p=part)):
+                        self.tprogress(100, T("✅ 修補檔刷入成功"))
+                        self.tlog(T("🎉 修補檔刷入完成！正在執行 fastboot reboot 重啟進入系統..."))
+                        self.run_capture(self.fastboot("reboot"), timeout=15)
+            except FileNotFoundError:
+                self.tlog(T("❌ 找不到 adb / fastboot！請點擊「⬇️ ADB」按鈕下載。"))
+            except Exception as e:
+                self.tlog(T("❌ 發生例外錯誤: {e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_flash_patched.configure(state="normal"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ------------------------------------------------------------------ 分割區備份 / 還原
+    def backup_partitions(self):
+        parts = [p for p in BACKUP_PARTS if self.backup_vars[p].get()]
+        if not parts:
+            messagebox.showwarning(T("備份分割區"), T("請至少勾選一個分割區。"))
+            return
+        if self.dev_mode == "fastboot":
+            messagebox.showinfo(
+                T("備份分割區"),
+                T("Fastboot 模式無法讀取分割區內容。\n\n請改用以下任一方式：\n• 開機進系統（手機需已 Root）\n• 進入 Recovery（多數第三方 Recovery 有 root 權限）\n\n沒有 Root 的話，也可以用「6a. 從 ROM 提取鏡像」取得原廠鏡像。"),
+            )
+            return
+        if not self.require_mode(("adb", "recovery"), T("備份分割區")):
+            return
+        self.btn_backup.configure(state="disabled")
+
+        def task():
+            try:
+                with self.busy():
+                    self._do_backup(parts)
+            except Exception as e:
+                self.tlog(T("❌ 備份發生錯誤：{e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_backup.configure(state="normal"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _root_prefix(self):
+        """回傳在手機上以 root 執行指令的方式：'' (已是 root)、'su' 或 None (沒有 root)"""
+        r = self.run_capture(self.adb("shell", "id -u"), timeout=15)
+        if (r.stdout or "").strip() == "0":
+            return ""
+        r = self.run_capture(self.adb("shell", "su -c 'id -u'"), timeout=30)
+        if (r.stdout or "").strip().endswith("0"):
+            return "su"
+        return None
+
+    def _as_root(self, prefix, cmd):
+        return cmd if not prefix else f"su -c '{cmd}'"
+
+    def _do_backup(self, parts):
+        self.tlog(T("\n=== 開始備份分割區：{p} ===", p=", ".join(parts)))
+        prefix = self._root_prefix()
+        if prefix is None:
+            self.tlog(T("❌ 沒有 Root 權限，無法讀取分割區。請在手機的 Magisk / KSU 允許「Shell」的超級使用者請求，或改在 Recovery 中備份。"))
+            return
+        self.tlog(T("🔑 Root 權限：{m}", m=T("Recovery / adb root") if prefix == "" else "su"))
+        suffix = (self.run_capture(self.adb("shell", "getprop ro.boot.slot_suffix"), timeout=15).stdout or "").strip()
+        codename = self.device_info.get("codename") or "device"
+        folder = os.path.join(get_exe_dir(), "backups", f"{codename}_{suffix.lstrip('_') or 'noslot'}_{timestamp()}")
+        os.makedirs(folder, exist_ok=True)
+
+        done = []
+        for i, part in enumerate(parts):
+            self.tprogress(int(i * 100 / len(parts)), T("備份 {p}", p=part))
+            dev = None
+            for cand in (f"/dev/block/by-name/{part}{suffix}", f"/dev/block/by-name/{part}",
+                         f"/dev/block/bootdevice/by-name/{part}{suffix}", f"/dev/block/bootdevice/by-name/{part}"):
+                chk = self.run_capture(self.adb("shell", self._as_root(prefix, f"[ -e {cand} ] && echo YES")), timeout=20)
+                if "YES" in (chk.stdout or ""):
+                    dev = cand
+                    break
+            if not dev:
+                self.tlog(T("⏭️ 此裝置沒有 {p} 分割區，略過", p=part))
+                continue
+            size_r = self.run_capture(self.adb("shell", self._as_root(prefix, f"blockdev --getsize64 {dev}")), timeout=20)
+            try:
+                expected = int((size_r.stdout or "").strip().splitlines()[-1])
+            except Exception:
+                expected = 0
+            out_file = os.path.join(folder, f"{part}.img")
+            self.tlog(T("💾 {p}  ←  {d}", p=part, d=dev))
+            with open(out_file, "wb") as f:
+                proc = subprocess.Popen(
+                    self.adb("exec-out", self._as_root(prefix, f"dd if={dev} bs=1048576 2>/dev/null")),
+                    stdout=f, stderr=subprocess.DEVNULL, creationflags=no_window_flag(),
+                )
+                proc.wait()
+            size = os.path.getsize(out_file)
+            if size == 0 or (expected and size != expected):
+                self.tlog(T("❌ {p} 備份失敗（讀到 {s} bytes，預期 {e} bytes）", p=part, s=size, e=expected or "?"))
+                try:
+                    os.remove(out_file)
+                except Exception:
+                    pass
+                continue
+            h = hashlib.sha256()
+            with open(out_file, "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            done.append((part, size, h.hexdigest()))
+            self.tlog(T("✅ {p}.img（{s:.1f} MB）", p=part, s=size / 1024**2))
+
+        if not done:
+            self.tlog(T("❌ 沒有成功備份任何分割區"))
+            try:
+                os.rmdir(folder)
+            except Exception:
+                pass
+            return
+        info = self.device_info
+        lines = [
+            f"FlasherTool v{APP_VERSION} backup  {datetime.now():%Y-%m-%d %H:%M:%S}",
+            f"model={info.get('model')}  codename={info.get('codename')}  android={info.get('android')}",
+            f"build={info.get('build')}  slot={suffix or '-'}",
+            "",
+        ] + [f"{p}.img  {s} bytes  sha256={h}" for p, s, h in done]
+        with open(os.path.join(folder, "backup_info.txt"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        self.tprogress(100, T("✅ 備份完成"))
+        self.tlog(T("🎉 備份完成，共 {n} 個分割區，已存到：{f}", n=len(done), f=folder))
+        open_path(folder)
+
+    def restore_backup(self):
+        init = os.path.join(get_exe_dir(), "backups")
+        folder = filedialog.askdirectory(
+            initialdir=init if os.path.isdir(init) else get_exe_dir(), title=T("選擇要還原的備份資料夾")
+        )
+        if not folder:
+            return
+        items = []
+        for part in BACKUP_PARTS:
+            p = os.path.join(folder, f"{part}.img")
+            if os.path.isfile(p):
+                items.append((part, p))
+        if not items:
+            messagebox.showwarning(T("從備份還原"), T("這個資料夾裡沒有可還原的分割區鏡像 (*.img)。"))
+            return
+        if not self.require_mode(("fastboot",), T("從備份還原")):
+            return
+        summary = "\n".join(f"  • {p}" for p, _ in items)
+        if not messagebox.askyesno(
+            T("從備份還原"),
+            T("即將把備份刷回目前的開機槽位：\n\n{s}\n\n確定要繼續嗎？", s=summary),
+            icon="warning",
+        ):
+            return
+        self.btn_restore.configure(state="disabled")
+
+        def task():
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 從備份還原：{f} ===", f=folder))
+                    if self.flash_list(items, T("還原備份")):
+                        self.tprogress(100, T("✅ 還原完成"))
+                        self.tlog(T("🎉 還原完成！可以按「重新啟動到… → 系統」開機。"))
+            except Exception as e:
+                self.tlog(T("❌ 還原發生錯誤：{e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_restore.configure(state="normal"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ------------------------------------------------------------------ 一鍵完整流程
+    def one_click_flow(self):
+        rom = self.rom_path.get().strip()
+        if not os.path.isfile(rom) or not rom.lower().endswith(".zip"):
+            messagebox.showwarning(T("一鍵完整流程"), T("請先選擇 ROM 刷機包 (.zip)！"))
+            return
+        try:
+            images = self.selected_images()
+        except ValueError as e:
+            messagebox.showwarning(T("檔案不存在"), str(e))
+            return
+        addon = self.addon_path.get().strip()
+        if addon and not os.path.isfile(addon):
+            messagebox.showwarning(T("檔案不存在"), T("Magisk / KSU 檔案不存在：\n{f}", f=addon))
+            return
+        if not self.confirm_rom_matches(rom):
+            return
+
+        steps = []
+        if images:
+            steps.append(T("進入 Fastboot，刷入：{p}", p=", ".join(p for p, _ in images)))
+        steps.append(T("重啟進 Recovery"))
+        steps.append(T("Sideload ROM：{n}", n=os.path.basename(rom)))
+        if addon:
+            steps.append(T("重啟 Recovery，Sideload：{n}", n=os.path.basename(addon)))
+        steps.append(T("重新開機進入系統"))
+        text = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+        if not messagebox.askyesno(
+            T("一鍵完整流程"),
+            T("將依序執行：\n\n{s}\n\n需要你在手機上操作時（例如 Format Data、選擇 Apply from ADB）會跳出提示。\n確定開始嗎？", s=text),
+        ):
+            return
+        self.btn_oneclick.configure(state="disabled")
+
+        def task():
+            try:
+                with self.busy():
+                    ok = self._run_one_click(images, rom, addon, len(steps))
+                if ok:
+                    self.tlog(T("🎉 一鍵流程全部完成！首次開機約需 5~10 分鐘，請耐心等候。"))
+            except FileNotFoundError:
+                self.tlog(T("❌ 找不到 adb / fastboot！請點擊「⬇️ ADB」按鈕下載。"))
+            except Exception as e:
+                self.tlog(T("❌ 一鍵流程發生錯誤：{e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_oneclick.configure(state="normal"))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _wait_sideload(self, step_label):
+        ok = self.ask_main(
+            messagebox.askokcancel,
+            step_label,
+            T("請在手機的 Recovery 中：\n\n1. 如 ROM 說明需要，先執行 Format Data / Factory reset\n2. 選擇「Apply update → Apply from ADB」\n\n完成後按「確定」，程式會自動偵測並開始傳送。"),
+        )
+        if not ok:
+            self.tlog(T("⏹ 已取消一鍵流程"))
+            return False
+        if not self.wait_for_mode(("sideload",), 180, T("⏳ 等待手機進入 Sideload 模式 (最多 3 分鐘)...")):
+            self.tlog(T("❌ 等待逾時，沒有偵測到 Sideload 模式，流程中止。"))
+            return False
+        return True
+
+    def _run_one_click(self, images, rom, addon, total):
+        n = [0]
+
+        def step(name):
+            n[0] += 1
+            label = T("一鍵流程 ({i}/{t})", i=n[0], t=total)
+            self.tlog(f"\n=== {label} · {name} ===")
+            self.tprogress(0, label)
+            return label
+
+        self.tlog(T("\n🚀 === 開始一鍵完整刷機流程 ==="))
+        mode, _ = self.detect_device()
+        self.dev_mode = mode or self.dev_mode
+
+        if images:
+            label = step(T("刷入前置鏡像"))
+            if mode in ("adb", "recovery"):
+                self.run_capture(self.adb("reboot", "bootloader"), timeout=20)
+            elif mode != "fastboot":
+                if not self.ask_main(messagebox.askokcancel, label, T("請將手機開機到 Fastboot 模式（多數機型為 電源鍵 + 音量減），並用 USB 連接電腦，然後按「確定」。")):
+                    self.tlog(T("⏹ 已取消一鍵流程"))
+                    return False
+            if not self.wait_for_mode(("fastboot",), 90, T("⏳ 等待 Fastboot 裝置...")):
+                self.tlog(T("❌ 等待逾時，未偵測到 Fastboot 裝置，流程中止。"))
+                return False
+            if not self.flash_list(images, label):
+                return False
+            mode = "fastboot"
+
+        label = step(T("重啟進 Recovery"))
+        if mode == "fastboot":
+            self.run_capture(self.fastboot("reboot", "recovery"), timeout=20)
+        elif mode in ("adb", "recovery"):
+            self.run_capture(self.adb("reboot", "recovery"), timeout=20)
+        elif mode != "sideload":
+            if not self.ask_main(messagebox.askokcancel, label, T("請將手機開機到 Recovery 模式並連接電腦，然後按「確定」。")):
+                self.tlog(T("⏹ 已取消一鍵流程"))
+                return False
+
+        label = step(T("Sideload ROM"))
+        if not self._wait_sideload(label):
+            return False
+        rc, total_xfer = self.run_stream(self.adb("sideload", rom), track_sideload=True)
+        if rc != 0 and not total_xfer:
+            self.tlog(T("❌ ROM Sideload 失敗 (返回碼 {rc})，流程中止。", rc=rc))
+            return False
+        self.tlog(T("✅ ROM 刷入完成"))
+
+        if addon:
+            label = step(T("刷入 Magisk / KSU"))
+            self.tlog(T("🔄 重啟 Recovery 以切換到新系統槽位..."))
+            if self.wait_for_mode(("recovery", "adb"), 30):
+                self.run_capture(self.adb("reboot", "recovery"), timeout=20)
+            else:
+                if not self.ask_main(
+                    messagebox.askokcancel, label,
+                    T("請在 Recovery 選單選擇「Advanced → Reboot to recovery」重新進入 Recovery，然後按「確定」。"),
+                ):
+                    self.tlog(T("⏹ 已取消一鍵流程"))
+                    return False
+            time.sleep(5)
+            if not self._wait_sideload(label):
+                return False
+            target, temp = self.prepare_addon(addon)
+            try:
+                rc, total_xfer = self.run_stream(self.adb("sideload", target), track_sideload=True)
+            finally:
+                if temp and os.path.exists(temp):
+                    try:
+                        os.remove(temp)
+                    except Exception:
+                        pass
+            if rc != 0 and not total_xfer:
+                self.tlog(T("⚠️ Magisk / KSU 刷入可能失敗 (返回碼 {rc})，請查看手機畫面。", rc=rc))
+            else:
+                self.tlog(T("✅ Magisk / KSU 刷入完成"))
+
+        label = step(T("重新開機"))
+        if self.wait_for_mode(("recovery", "adb", "sideload"), 30):
+            self.run_capture(self.adb("reboot"), timeout=20)
+            self.tprogress(100, label)
+        else:
+            self.ask_main(messagebox.showinfo, label, T("請在 Recovery 選單選擇「Reboot system now」開機。"))
+        return True
+
+    # ------------------------------------------------------------------ App 管理
+    def choose_and_install_apks(self):
+        paths = filedialog.askopenfilenames(
+            initialdir=get_exe_dir(), title=T("選擇要安裝的 APK"), filetypes=[("APK", "*.apk")]
+        )
+        if paths:
+            self.install_apks(list(paths))
+
+    def install_apks(self, paths):
+        if not self.require_mode(("adb",), T("安裝 APK")):
+            return
+
+        def task():
+            ok = 0
+            for i, p in enumerate(paths):
+                self.tprogress(int(i * 100 / len(paths)), T("安裝 APK"))
+                self.tlog(T("\n📥 安裝 {n} ...", n=os.path.basename(p)))
+                try:
+                    r = self.run_capture(self.adb("install", "-r", p), timeout=600)
+                    out = self.proc_output(r)
+                    self.tlog(out)
+                    if r.returncode == 0 and "Success" in out:
+                        ok += 1
+                except Exception as e:
+                    self.tlog(T("❌ 安裝失敗：{e}", e=e))
+            self.tprogress(100, T("✅ 安裝完成"))
+            self.tlog(T("📦 安裝完成：成功 {o} / 共 {n}", o=ok, n=len(paths)))
+            if ok:
+                self.ui(self.refresh_packages)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def refresh_packages(self):
+        if self.dev_mode != "adb":
+            self.app_count.configure(text=T("需要開機進系統並開啟 USB 偵錯"))
+            return
+        show_sys = self.show_system_apps.get()
+        self.app_count.configure(text=T("載入中..."))
+
+        def task():
+            try:
+                args = ["shell", "pm", "list", "packages"] + ([] if show_sys else ["-3"])
+                out = self.run_capture(self.adb(*args), timeout=60).stdout or ""
+                pkgs = sorted(
+                    ln.strip()[len("package:"):] for ln in out.splitlines() if ln.strip().startswith("package:")
+                )
+                self.ui(self._set_packages, pkgs)
+            except Exception as e:
+                self.tlog(T("❌ 讀取 App 清單失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _set_packages(self, pkgs):
+        self._packages = pkgs
+        self.apply_app_filter()
+
+    def apply_app_filter(self):
+        if not hasattr(self, "app_list"):
+            return
+        key = self.app_filter.get().strip().lower()
+        shown = [p for p in self._packages if key in p.lower()]
+        self.app_list.delete(0, "end")
+        for p in shown:
+            self.app_list.insert("end", p)
+        if self._packages:
+            self.app_count.configure(text=T("共 {n} 個 App，顯示 {s} 個", n=len(self._packages), s=len(shown)))
+
+    def selected_packages(self):
+        return [self.app_list.get(i) for i in self.app_list.curselection()]
+
+    def backup_selected_apps(self):
+        pkgs = self.selected_packages()
+        if not pkgs:
+            messagebox.showinfo(T("備份 APK"), T("請先在清單中選取 App（可按住 Ctrl / Shift 多選）。"))
+            return
+        if not self.require_mode(("adb",), T("備份 APK")):
+            return
+        folder = os.path.join(get_exe_dir(), "apk_backups")
+        os.makedirs(folder, exist_ok=True)
+
+        def task():
+            ok = 0
+            for i, pkg in enumerate(pkgs):
+                self.tprogress(int(i * 100 / len(pkgs)), T("備份 APK"))
+                out = self.run_capture(self.adb("shell", "pm", "path", pkg), timeout=30).stdout or ""
+                remote = [ln.strip()[len("package:"):] for ln in out.splitlines() if ln.strip().startswith("package:")]
+                if not remote:
+                    self.tlog(T("❌ 找不到 {p} 的 APK 路徑", p=pkg))
+                    continue
+                if len(remote) == 1:
+                    dest = os.path.join(folder, f"{pkg}.apk")
+                    r = self.run_capture(self.adb("pull", remote[0], dest), timeout=600)
+                else:  # 分割 APK
+                    dest = os.path.join(folder, pkg)
+                    os.makedirs(dest, exist_ok=True)
+                    r = None
+                    for rp in remote:
+                        r = self.run_capture(self.adb("pull", rp, os.path.join(dest, os.path.basename(rp))), timeout=600)
+                        if r.returncode != 0:
+                            break
+                if r is not None and r.returncode == 0:
+                    ok += 1
+                    self.tlog(T("✅ {p} → {d}", p=pkg, d=dest))
+                else:
+                    self.tlog(T("❌ 備份 {p} 失敗：{e}", p=pkg, e=self.proc_output(r) if r else ""))
+            self.tprogress(100, T("✅ 備份完成"))
+            self.tlog(T("💾 APK 備份完成：成功 {o} / 共 {n}，資料夾：{f}", o=ok, n=len(pkgs), f=folder))
+            if ok:
+                open_path(folder)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def uninstall_selected_apps(self):
+        pkgs = self.selected_packages()
+        if not pkgs:
+            messagebox.showinfo(T("移除 App"), T("請先在清單中選取 App（可按住 Ctrl / Shift 多選）。"))
+            return
+        if not self.require_mode(("adb",), T("移除 App")):
+            return
+        names = "\n".join(pkgs[:15]) + ("\n…" if len(pkgs) > 15 else "")
+        warn = T("\n\n⚠️ 移除系統 App 可能造成系統異常，請確定你知道它的用途。") if self.show_system_apps.get() else ""
+        if not messagebox.askyesno(
+            T("移除 App"), T("確定要移除以下 {n} 個 App 嗎？\n\n{p}{w}", n=len(pkgs), p=names, w=warn), icon="warning"
+        ):
+            return
+
+        def task():
+            for pkg in pkgs:
+                r = self.run_capture(self.adb("uninstall", pkg), timeout=120)
+                out = self.proc_output(r)
+                if "Success" not in out:
+                    # 系統 App 只能對目前使用者移除
+                    r = self.run_capture(self.adb("shell", "pm", "uninstall", "--user", "0", pkg), timeout=120)
+                    out = self.proc_output(r)
+                mark = "✅" if "Success" in out else "❌"
+                self.tlog(f"{mark} {pkg}: {out}")
+            self.ui(self.refresh_packages)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ------------------------------------------------------------------ 截圖 / 錄影
+    def take_screenshot(self):
+        if not self.require_mode(("adb",), T("截圖")):
+            return
+
+        def task():
+            try:
+                r = self.run_bytes(self.adb("exec-out", "screencap", "-p"), timeout=30)
+                data = r.stdout or b""
+                if not data.startswith(b"\x89PNG"):
+                    self.tlog(T("❌ 截圖失敗：{e}", e=(r.stderr or b"").decode("utf-8", "replace").strip()))
+                    return
+                folder = os.path.join(get_exe_dir(), "screenshots")
+                os.makedirs(folder, exist_ok=True)
+                path = os.path.join(folder, f"screen_{timestamp()}.png")
+                with open(path, "wb") as f:
+                    f.write(data)
+                self.tlog(T("📸 已儲存截圖：{p}", p=path))
+                open_path(path)
+            except Exception as e:
+                self.tlog(T("❌ 截圖失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def toggle_record(self):
+        if self.record_proc is not None and self.record_proc.poll() is None:
+            self.btn_record.configure(state="disabled", text=T("⏳ 儲存中..."))
+            threading.Thread(
+                target=lambda: self.run_capture(self.adb("shell", "pkill -INT screenrecord || killall -INT screenrecord"), timeout=15),
+                daemon=True,
+            ).start()
+            return
+        if not self.require_mode(("adb",), T("螢幕錄影")):
+            return
+        remote = "/sdcard/flasher_record.mp4"
+        try:
+            self.record_proc = subprocess.Popen(
+                self.adb("shell", "screenrecord", "--bit-rate", "8000000", remote),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                creationflags=no_window_flag(),
+            )
+        except Exception as e:
+            self.log(T("❌ 無法開始錄影：{e}", e=e))
+            return
+        self.btn_record.configure(text=T("⏹ 停止錄影"))
+        self.log(T("⏺ 開始錄影（最長 3 分鐘），再按一次「停止錄影」結束"))
+        proc = self.record_proc
+
+        def wait_and_pull():
+            proc.wait()
+            time.sleep(1.5)  # 等手機寫完檔案
+            folder = os.path.join(get_exe_dir(), "screenshots")
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, f"record_{timestamp()}.mp4")
+            r = self.run_capture(self.adb("pull", remote, path), timeout=300)
+            self.run_capture(self.adb("shell", "rm", "-f", remote), timeout=30)
+            if r.returncode == 0 and os.path.isfile(path):
+                self.tlog(T("🎬 已儲存錄影：{p}", p=path))
+                open_path(path)
+            else:
+                self.tlog(T("❌ 取回錄影失敗：{e}", e=self.proc_output(r)))
+            self.ui(lambda: self.btn_record.configure(state="normal", text=T("⏺ 開始錄影")))
+
+        threading.Thread(target=wait_and_pull, daemon=True).start()
+
+    # ------------------------------------------------------------------ Logcat
+    def open_logcat(self):
+        if self.logcat_win is not None and self.logcat_win.winfo_exists():
+            self.logcat_win.focus()
+            return
+        if not self.require_mode(("adb", "recovery"), "Logcat"):
+            return
+        self.logcat_win = LogcatWindow(self)
+
+    # ------------------------------------------------------------------ 日誌
+    def log(self, message, overwrite_last=False):
+        tb = self.log_box._textbox
+        if overwrite_last and "lastline" in tb.mark_names():
+            tb.delete("lastline", "end-1c")  # 覆寫上一行 (用於 \r 進度列)
+        else:
+            tb.mark_set("lastline", "end-1c")
+            tb.mark_gravity("lastline", "left")
+        tb.insert("end", message + "\n")
+        tb.see("end")
+
+    def clear_log(self):
+        self.log_box.delete("1.0", "end")
+        try:
+            self.log_box._textbox.mark_unset("lastline")
+        except Exception:
+            pass
+
+    def export_log(self):
+        path = filedialog.asksaveasfilename(
+            initialdir=get_exe_dir(), initialfile=f"flasher_log_{timestamp()}.txt",
+            defaultextension=".txt", filetypes=[("Text", "*.txt")], title=T("匯出日誌"),
+        )
+        if not path:
+            return
+        try:
+            header = f"{APP_TITLE} v{APP_VERSION}  {datetime.now():%Y-%m-%d %H:%M:%S}\n"
+            info = self.device_info
+            if info:
+                header += "device: " + ", ".join(f"{k}={v}" for k, v in info.items() if v is not None) + "\n"
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(header + "-" * 72 + "\n" + self.log_box.get("1.0", "end"))
+            self.log(T("💾 日誌已匯出：{p}", p=path))
+        except Exception as e:
+            self.log(T("❌ 匯出失敗：{e}", e=e))
 
     # ------------------------------------------------------------------ 命令列
     def _load_history(self):
@@ -990,7 +2350,7 @@ class FlasherApp(ctk.CTk):
 
     def fill_quick_command(self, choice):
         self._set_entry(choice)
-        self.quick_menu.set(QUICK_PLACEHOLDER)
+        self.quick_menu.set(T("⚡ 常用指令"))
         self.cmd_entry.focus_set()
 
     def on_ctrl_c(self, _event=None):
@@ -1012,11 +2372,9 @@ class FlasherApp(ctk.CTk):
         raw = self.cmd_entry.get()
         line = raw.strip()
         self.cmd_entry.delete(0, "end")
-
         if line.lower() in ("stop", "^c"):
             self.stop_processes()
             return "break"
-
         # 程序執行中：輸入內容送進該程序 (例如 adb shell 互動)
         if self.console_busy():
             self.log(f"» {raw}")
@@ -1025,18 +2383,15 @@ class FlasherApp(ctk.CTk):
                 self.console_proc.stdin.write((raw + "\n").encode(enc, errors="replace"))
                 self.console_proc.stdin.flush()
             except Exception as e:
-                self.log(f"⚠️ 無法送出輸入: {e}")
+                self.log(T("⚠️ 無法送出輸入: {e}", e=e))
             return "break"
-
         if not line:
             return "break"
-
         if not self.history or self.history[-1] != line:
             self.history.append(line)
             self.history = self.history[-HISTORY_LIMIT:]
             self._save_history()
         self.hist_idx = len(self.history)
-
         self.execute_console_command(line)
         return "break"
 
@@ -1051,7 +2406,6 @@ class FlasherApp(ctk.CTk):
         rest = rest.strip()
         name = first.lower()
 
-        # ---- 內建指令
         if name in ("help", "?", "說明"):
             self.show_console_help()
             return
@@ -1059,7 +2413,7 @@ class FlasherApp(ctk.CTk):
             self.clear_log()
             return
         if name == "history":
-            self.log("\n".join(f"{i + 1:>4}  {c}" for i, c in enumerate(self.history[-50:])) or "(沒有歷史紀錄)")
+            self.log("\n".join(f"{i + 1:>4}  {c}" for i, c in enumerate(self.history[-50:])) or T("(沒有歷史紀錄)"))
             return
         if name == "version":
             self.log(f"{APP_TITLE} v{APP_VERSION}")
@@ -1067,13 +2421,22 @@ class FlasherApp(ctk.CTk):
         if name == "update":
             self.check_for_update(silent=False)
             return
+        if name in ("savelog", "export"):
+            self.export_log()
+            return
+        if name in ("info", "device"):
+            self.log(self.mode_text(self.dev_mode) + (f"  ·  {self.dev_serial}" if self.dev_serial else ""))
+            for k, v in self.device_info.items():
+                if v is not None:
+                    self.log(f"  {k:<10}: {v}")
+            return
         if name in ("tools", "where"):
             pd = os.path.join(self.get_target_bin_dir(), PAYLOAD_DUMPER_EXE)
             self.log(
                 f"adb      : {self.get_tool_cmd('adb')}\n"
                 f"fastboot : {self.get_tool_cmd('fastboot')}\n"
-                f"payload-dumper-go : {pd if os.path.isfile(pd) else '(尚未下載，執行 6a 時自動下載)'}\n"
-                f"工作目錄 : {self.console_cwd}"
+                f"payload-dumper-go : {pd if os.path.isfile(pd) else T('(尚未下載，執行 6a 時自動下載)')}\n"
+                + T("工作目錄 : {d}", d=self.console_cwd)
             )
             return
         if name == "cd":
@@ -1088,19 +2451,18 @@ class FlasherApp(ctk.CTk):
                 self.console_cwd = target
                 self.log(f"📂 {target}")
             else:
-                self.log(f"❌ 找不到資料夾: {target}")
+                self.log(T("❌ 找不到資料夾: {d}", d=target))
             return
         if name in ("flash", "sideload"):
             self.console_flash_shortcut(name, rest)
             return
 
-        # ---- 外部指令
         uses_shell_ops = re.search(r"[|&<>;]", line) is not None
         if name in DIRECT_TOOLS and not uses_shell_ops:
             try:
                 args = self._split_args(rest)
             except ValueError as e:
-                self.log(f"❌ 引號不成對: {e}")
+                self.log(T("❌ 引號不成對: {e}", e=e))
                 return
             if name == "payload-dumper-go":
                 tool = os.path.join(self.get_target_bin_dir(), PAYLOAD_DUMPER_EXE)
@@ -1117,54 +2479,46 @@ class FlasherApp(ctk.CTk):
         try:
             args = self._split_args(rest)
         except ValueError as e:
-            self.log(f"❌ 引號不成對: {e}")
+            self.log(T("❌ 引號不成對: {e}", e=e))
             return
         if name == "flash":
             if len(args) != 2:
-                self.log("用法: flash <分割區> <鏡像檔>   例如 flash init_boot magisk_patched.img")
+                self.log(T("用法: flash <分割區> <鏡像檔>   例如 flash init_boot magisk_patched.img"))
                 return
             part, path = args
             if not os.path.isabs(path):
                 path = os.path.join(self.console_cwd, path)
             if not os.path.isfile(path):
-                self.log(f"❌ 找不到檔案: {path}")
+                self.log(T("❌ 找不到檔案: {f}", f=path))
                 return
             self.start_console_process(
-                [self.get_tool_cmd("fastboot"), "flash", part, path],
-                f"fastboot flash {part} {os.path.basename(path)}",
-                shell=False,
-                encoding="utf-8",
+                self.fastboot("flash", part, path), f"fastboot flash {part} {os.path.basename(path)}",
+                shell=False, encoding="utf-8",
             )
         else:
             if len(args) != 1:
-                self.log("用法: sideload <zip 檔>")
+                self.log(T("用法: sideload <zip 檔>"))
                 return
             path = args[0] if os.path.isabs(args[0]) else os.path.join(self.console_cwd, args[0])
             if not os.path.isfile(path):
-                self.log(f"❌ 找不到檔案: {path}")
+                self.log(T("❌ 找不到檔案: {f}", f=path))
                 return
-            self.run_command_async([self.get_tool_cmd("adb"), "sideload", path], "Sideload 結束", track_sideload=True)
+            self.run_command_async(self.adb("sideload", path), T("Sideload 結束"), track_sideload=True)
 
     def start_console_process(self, cmd, display, shell, encoding):
         self.log(f"\n❯ {display}")
         try:
             proc = subprocess.Popen(
-                cmd,
-                shell=shell,
-                cwd=self.console_cwd,
-                env=self.tool_env(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                bufsize=0,
-                **self.popen_kwargs(),
+                cmd, shell=shell, cwd=self.console_cwd, env=self.tool_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                bufsize=0, **self.popen_kwargs(),
             )
             proc.console_encoding = encoding
         except FileNotFoundError:
-            self.log("❌ 找不到這個指令。若是 adb / fastboot，請先按「⬇️ 下載/更新最新 ADB」。")
+            self.log(T("❌ 找不到這個指令。若是 adb / fastboot，請先按「⬇️ ADB」下載。"))
             return
         except Exception as e:
-            self.log(f"❌ 無法執行: {e}")
+            self.log(T("❌ 無法執行: {e}", e=e))
             return
 
         self.console_proc = proc
@@ -1176,14 +2530,14 @@ class FlasherApp(ctk.CTk):
             try:
                 self.pump_output(proc.stdout, encoding=encoding)
             except Exception as e:
-                self.tlog(f"⚠️ 讀取輸出中斷: {e}")
+                self.tlog(T("⚠️ 讀取輸出中斷: {e}", e=e))
             rc = proc.wait()
             elapsed = time.time() - start
             self._track(proc, add=False)
 
             def done():
                 mark = "✅" if rc == 0 else "⚠️"
-                self.log(f"{mark} 結束 (返回碼 {rc}，耗時 {elapsed:.1f} 秒)")
+                self.log(T("{m} 結束 (返回碼 {rc}，耗時 {t:.1f} 秒)", m=mark, rc=rc, t=elapsed))
                 if self.console_proc is proc:
                     self.console_proc = None
                     self._set_console_running(False)
@@ -1195,186 +2549,24 @@ class FlasherApp(ctk.CTk):
     def _set_console_running(self, running):
         if running:
             self.cmd_prompt.configure(text="»", text_color="#F59E0B")
-            self.btn_cmd_run.configure(text="↵ 送出")
-            self.cmd_entry.configure(placeholder_text="程序執行中：輸入內容會送給它；輸入 stop 或按「停止」中斷")
+            self.btn_cmd_run.configure(text=T("↵ 送出"))
+            self.cmd_entry.configure(placeholder_text=T("程序執行中：輸入內容會送給它；輸入 stop 或按「停止」中斷"))
         else:
-            self.cmd_prompt.configure(text="❯", text_color="#2A9D8F")
-            self.btn_cmd_run.configure(text="▶ 執行")
-            self.cmd_entry.configure(
-                placeholder_text="輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史）"
-            )
+            self.cmd_prompt.configure(text="❯", text_color=C_ACCENT)
+            self.btn_cmd_run.configure(text=T("▶ 執行"))
+            self.cmd_entry.configure(placeholder_text=self._cmd_placeholder())
 
     def stop_processes(self):
         procs = [p for p in list(self.running_procs) if p.poll() is None]
         if not procs:
-            self.log("ℹ️ 目前沒有執行中的程序")
+            self.log(T("ℹ️ 目前沒有執行中的程序"))
             return
         for p in procs:
             self.kill_proc(p)
-        self.log(f"■ 已中斷 {len(procs)} 個執行中的程序")
+        self.log(T("■ 已中斷 {n} 個執行中的程序", n=len(procs)))
 
     def show_console_help(self):
-        self.log(
-            "\n=== 命令列說明 ===\n"
-            "直接輸入任何指令後按 Enter 執行，輸出會即時顯示在日誌區。\n"
-            "\n"
-            "  adb ... / fastboot ...      自動使用工具目錄裡的 adb / fastboot\n"
-            "  payload-dumper-go ...       使用已下載的 payload-dumper-go\n"
-            "  其他指令                     交給系統終端機執行 (Windows 為 cmd，可用 | > 等)\n"
-            "\n"
-            "內建指令：\n"
-            "  help                        顯示本說明\n"
-            "  clear / cls                 清空日誌 (快捷鍵 Ctrl+L)\n"
-            "  cd <資料夾>                 切換命令列工作目錄 (只打 cd 顯示目前位置)\n"
-            "  tools                       顯示 adb / fastboot 實際路徑\n"
-            "  history                     顯示最近 50 筆指令\n"
-            "  flash <分割區> <鏡像>       = fastboot flash，例如 flash init_boot magisk_patched.img\n"
-            "  sideload <zip>              = adb sideload，帶進度條\n"
-            "  stop                        中斷所有執行中的程序 (也可按「停止」或 Ctrl+C)\n"
-            "  version / update            顯示目前版本 / 檢查 GitHub 上的新版\n"
-            "\n"
-            "小技巧：\n"
-            "  ↑ / ↓ 翻歷史指令 (會保存在 .flasher_history)，Esc 清空輸入框\n"
-            "  執行 adb shell 這類持續程序時，輸入的內容會送進該程序，可以連續下 shell 指令\n"
-            "  右側「⚡ 常用指令」可快速帶入，只會填入不會直接執行\n" + "-" * 72
-        )
-
-    # ------------------------------------------------------------------ 一般操作
-    def check_fastboot(self):
-        self.run_command_async([self.get_tool_cmd("fastboot"), "devices"], "Fastboot 連線檢查完畢")
-
-    def check_adb(self):
-        adb = self.get_tool_cmd("adb")
-
-        def check_seq():
-            self.tlog("\n=== 檢查 ADB 版本與裝置連線 ===")
-            try:
-                for cmd in ([adb, "version"], [adb, "devices", "-l"]):
-                    self.tlog(f"\n> 執行: {' '.join(cmd)}")
-                    out = self.proc_output(self.run_capture(cmd, timeout=20))
-                    if out:
-                        self.tlog(out)
-                self.tlog("✅ ADB 連線與版本檢查完畢")
-            except FileNotFoundError:
-                self.tlog("❌ 找不到 adb，請先點擊右上角「⬇️ 下載/更新最新 ADB」。")
-            except Exception as e:
-                self.tlog(f"❌ 發生例外錯誤: {e}")
-
-        threading.Thread(target=check_seq, daemon=True).start()
-
-    def flash_images(self):
-        selected = []
-        for part, _ in FLASH_IMAGES:
-            path = self.img_paths[part].get().strip()
-            if path:
-                if not os.path.isfile(path):
-                    messagebox.showwarning("檔案不存在", f"{part}.img 的路徑找不到檔案：\n{path}")
-                    return
-                selected.append((part, path))
-
-        if not selected:
-            messagebox.showwarning("缺少檔案", "請至少選擇一個要刷入的鏡像 (boot / init_boot / vendor_boot / dtbo / recovery)！")
-            return
-
-        summary = "\n".join(f"  • {p}  ←  {os.path.basename(f)}" for p, f in selected)
-        if not messagebox.askyesno("確認刷入", f"即將以 fastboot 刷入以下分割區：\n\n{summary}\n\n確定要繼續嗎？"):
-            return
-
-        fb = self.get_tool_cmd("fastboot")
-        self.btn_flash_img.configure(state="disabled")
-
-        def flash_sequence():
-            try:
-                self.tlog("\n=== 開始刷入前置鏡像 ===")
-                total = len(selected)
-                for idx, (part, path) in enumerate(selected, start=1):
-                    self.tprogress(int((idx - 1) * 100 / total), "刷入前置鏡像")
-                    cmd = [fb, "flash", part, path]
-                    self.tlog(f"\n> 執行: {' '.join(cmd)}")
-                    proc = self.run_capture(cmd)
-                    self.tlog(self.proc_output(proc))
-                    if proc.returncode != 0:
-                        self.tlog(f"❌ 刷入 {part} 時發生錯誤，已中止後續步驟！")
-                        return
-                    self.tlog(f"✅ {part}.img 刷入完成")
-                self.tprogress(100, "✅ 前置鏡像刷入完成")
-                self.tlog("🎉 前置鏡像全部刷入成功！現在請點擊「2. Fastboot 重啟進 Recovery」。")
-            except FileNotFoundError:
-                self.tlog("❌ 找不到 fastboot，請先點擊右上角「⬇️ 下載/更新最新 ADB」。")
-            except Exception as e:
-                self.tlog(f"❌ 發生例外錯誤: {e}")
-            finally:
-                self.ui(lambda: self.btn_flash_img.configure(state="normal"))
-
-        threading.Thread(target=flash_sequence, daemon=True).start()
-
-    def reboot_recovery(self):
-        self.run_command_async(
-            [self.get_tool_cmd("fastboot"), "reboot", "recovery"],
-            "已發送 Fastboot 重啟指令！進入 Recovery 後請依 ROM 說明決定是否 Format Data。",
-        )
-
-    def fastboot_reboot_system(self):
-        self.run_command_async([self.get_tool_cmd("fastboot"), "reboot"], "已發送 Fastboot 重啟系統指令！")
-
-    def sideload_rom(self):
-        rom = self.rom_path.get().strip()
-        if not os.path.isfile(rom) or not rom.lower().endswith(".zip"):
-            messagebox.showwarning("缺少檔案", "請先選擇 ROM 刷機包 (.zip)！")
-            return
-
-        size_gb = os.path.getsize(rom) / (1024**3)
-        self.log(f"\n⏳ 準備進行主系統 ADB Sideload (檔案大小: {size_gb:.2f} GB)，請耐心等候...")
-        self.log(
-            "💡 提示：進度停在 47% 左右或顯示 Total xfer: 1.00x 為正常現象。\n"
-            "👉 若接下來要刷入 Magisk / KernelSU，請先點擊「4a. 重啟至 Recovery」後再刷！"
-        )
-        self.run_command_async(
-            [self.get_tool_cmd("adb"), "sideload", rom],
-            "主系統 Sideload 結束！若不刷 Root 可直接點「5. 重啟進入系統」；若要刷請先重啟至 Recovery。",
-            track_sideload=True,
-        )
-
-    def sideload_addon(self):
-        addon = self.addon_path.get().strip()
-        if not os.path.isfile(addon):
-            messagebox.showwarning("缺少檔案", "請先在上方「Magisk / KSU」欄位選擇要刷入的 .zip 或 .apk 檔案！")
-            return
-
-        target_zip, temp_zip = addon, None
-        if addon.lower().endswith(".apk"):
-            temp_zip = addon[:-4] + "_sideload_temp.zip"
-            try:
-                shutil.copy2(addon, temp_zip)
-                target_zip = temp_zip
-                self.log(f"\n🔄 偵測到 .apk 格式，已自動建立暫存副本: {os.path.basename(temp_zip)}")
-            except Exception as e:
-                temp_zip = None
-                self.log(f"⚠️ 無法建立暫存 .zip，將直接嘗試刷入原檔: {e}")
-
-        size_mb = os.path.getsize(target_zip) / (1024**2)
-        self.log(f"\n🧩 準備刷入附加元件: {os.path.basename(addon)} ({size_mb:.1f} MB)")
-        self.log("💡 請確認手機已在 Recovery 的「Apply Update → Apply from ADB」模式（出現簽名警告請在手機點 Yes）。")
-        self.run_command_async(
-            [self.get_tool_cmd("adb"), "sideload", target_zip],
-            "附加元件刷入完成！現在可以點擊「5. 重啟進入系統 (Reboot System)」開機。",
-            track_sideload=True,
-            cleanup_file=temp_zip,
-        )
-
-    def adb_reboot_recovery(self):
-        self.log("\n🔄 正在透過 ADB 將手機重啟至 Recovery (切換系統槽位)...")
-        self.run_command_async(
-            [self.get_tool_cmd("adb"), "reboot", "recovery"],
-            "已發送重啟至 Recovery 指令！進入後請再選 Apply Update → Apply from ADB，即可點 4b 刷入 Root。",
-        )
-
-    def adb_reboot_system(self):
-        self.log("\n🎉 正在透過 ADB 將手機重啟進入系統...")
-        self.run_command_async(
-            [self.get_tool_cmd("adb"), "reboot"],
-            "已發送重啟系統指令！刷新 ROM 後首次開機約需 5~10 分鐘，請耐心等候。",
-        )
+        self.log(T(HELP_TEXT) + "\n" + "-" * 72)
 
     # ------------------------------------------------------------------ 自動更新
     def cleanup_old_exe(self):
@@ -1391,13 +2583,12 @@ class FlasherApp(ctk.CTk):
         if getattr(self, "_update_busy", False):
             return
         self._update_busy = True
-        self.btn_update.configure(state="disabled", text="⏳ 檢查中...")
+        self.btn_update.configure(state="disabled", text=T("⏳ 檢查中..."))
 
         def task():
             try:
                 req = urllib.request.Request(
-                    RELEASES_API,
-                    headers={"Accept": "application/vnd.github+json", "User-Agent": "FlasherTool"},
+                    RELEASES_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "FlasherTool"}
                 )
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     data = json.load(resp)
@@ -1405,15 +2596,15 @@ class FlasherApp(ctk.CTk):
                 if parse_version(tag) > parse_version(APP_VERSION):
                     self.ui(self.prompt_update, data)
                 elif not silent:
-                    self.tlog(f"✅ 目前已是最新版 v{APP_VERSION}")
-                    self.ui(messagebox.showinfo, "檢查更新", f"目前已是最新版 v{APP_VERSION}")
+                    self.tlog(T("✅ 目前已是最新版 v{v}", v=APP_VERSION))
+                    self.ui(messagebox.showinfo, T("檢查更新"), T("目前已是最新版 v{v}", v=APP_VERSION))
             except Exception as e:
                 if not silent:
-                    self.tlog(f"⚠️ 檢查更新失敗: {e}")
-                    self.ui(messagebox.showwarning, "檢查更新", f"無法連線到 GitHub 檢查更新：\n{e}")
+                    self.tlog(T("⚠️ 檢查更新失敗: {e}", e=e))
+                    self.ui(messagebox.showwarning, T("檢查更新"), T("無法連線到 GitHub 檢查更新：\n{e}", e=e))
             finally:
                 self._update_busy = False
-                self.ui(lambda: self.btn_update.configure(state="normal", text="🔄 檢查更新"))
+                self.ui(lambda: self.btn_update.configure(state="normal", text=T("🔄 檢查更新")))
 
         threading.Thread(target=task, daemon=True).start()
 
@@ -1427,20 +2618,17 @@ class FlasherApp(ctk.CTk):
         notes = notes.replace("**", "").replace("`", "")
         if len(notes) > 700:
             notes = notes[:700].rstrip() + "\n…"
-        self.log(f"\n🆕 發現新版本 {tag}（目前 v{APP_VERSION}）")
+        self.log(T("\n🆕 發現新版本 {t}（目前 v{v}）", t=tag, v=APP_VERSION))
         if not messagebox.askyesno(
-            f"發現新版本 {tag}",
-            f"目前版本：v{APP_VERSION}\n最新版本：{tag}\n\n{notes}\n\n要立即下載並更新嗎？",
+            T("發現新版本 {t}", t=tag),
+            T("目前版本：v{v}\n最新版本：{t}\n\n{n}\n\n要立即下載並更新嗎？", v=APP_VERSION, t=tag, n=notes),
         ):
-            self.log("ℹ️ 已略過本次更新，可隨時按右上角「🔄 檢查更新」")
+            self.log(T("ℹ️ 已略過本次更新，可隨時按右上角「🔄 檢查更新」"))
             return
-
-        asset = next(
-            (a for a in release.get("assets", []) if a.get("name", "").lower().endswith(".exe")), None
-        )
+        asset = next((a for a in release.get("assets", []) if a.get("name", "").lower().endswith(".exe")), None)
         if not getattr(sys, "frozen", False) or asset is None:
             # 以 .py 原始碼執行時無法自我替換，改開下載頁
-            self.log(f"🌐 已開啟下載頁面：{release.get('html_url', RELEASES_PAGE)}")
+            self.log(T("🌐 已開啟下載頁面：{u}", u=release.get("html_url", RELEASES_PAGE)))
             webbrowser.open(release.get("html_url", RELEASES_PAGE))
             return
         self.download_and_apply_update(tag, asset)
@@ -1451,14 +2639,13 @@ class FlasherApp(ctk.CTk):
         old_exe = cur_exe + ".old"
         url = asset["browser_download_url"]
         expected = (asset.get("digest") or "").removeprefix("sha256:").lower()
-        self.btn_update.configure(state="disabled", text="⏳ 下載中...")
-        self.update_progress_ui(0, f"下載更新 {tag}")
+        self.btn_update.configure(state="disabled", text=T("⏳ 下載中..."))
+        self.update_progress_ui(0, T("下載更新 {t}", t=tag))
 
         def task():
             try:
-                self.tlog(f"⬇️ 正在下載 {asset['name']} ({asset.get('size', 0) / 1024**2:.1f} MB)...")
-                urllib.request.urlretrieve(url, new_exe, reporthook=self._make_reporthook(f"下載更新 {tag}"))
-
+                self.tlog(T("⬇️ 正在下載 {n} ({s:.1f} MB)...", n=asset["name"], s=asset.get("size", 0) / 1024**2))
+                urllib.request.urlretrieve(url, new_exe, reporthook=self._make_reporthook(T("下載更新 {t}", t=tag)))
                 if expected:
                     h = hashlib.sha256()
                     with open(new_exe, "rb") as f:
@@ -1466,9 +2653,8 @@ class FlasherApp(ctk.CTk):
                             h.update(chunk)
                     if h.hexdigest() != expected:
                         os.remove(new_exe)
-                        raise RuntimeError("SHA-256 校驗不符，檔案可能損毀，已取消更新")
-                    self.tlog("🔒 SHA-256 校驗通過")
-
+                        raise RuntimeError(T("SHA-256 校驗不符，檔案可能損毀，已取消更新"))
+                    self.tlog(T("🔒 SHA-256 校驗通過"))
                 # Windows 允許改名執行中的 exe：舊檔改成 .old，新檔放到原位置
                 if os.path.exists(old_exe):
                     os.remove(old_exe)
@@ -1478,36 +2664,35 @@ class FlasherApp(ctk.CTk):
                 except Exception:
                     os.replace(old_exe, cur_exe)  # 還原
                     raise
-
-                self.tprogress(100, f"✅ 已更新至 {tag}")
-                self.tlog(f"🎉 已更新至 {tag}，即將重新啟動...")
+                self.tprogress(100, T("✅ 已更新至 {t}", t=tag))
+                self.tlog(T("🎉 已更新至 {t}，即將重新啟動...", t=tag))
                 self.ui(self.restart_after_update, tag)
             except Exception as e:
-                self.tlog(f"❌ 更新失敗: {e}")
+                self.tlog(T("❌ 更新失敗: {e}", e=e))
                 try:
                     if os.path.exists(new_exe):
                         os.remove(new_exe)
                 except Exception:
                     pass
-                self.ui(lambda: self.btn_update.configure(state="normal", text="🔄 檢查更新"))
+                self.ui(lambda: self.btn_update.configure(state="normal", text=T("🔄 檢查更新")))
 
         threading.Thread(target=task, daemon=True).start()
 
     def restart_after_update(self, tag):
-        messagebox.showinfo("更新完成", f"已更新至 {tag}！\n按確定後會自動重新啟動。")
-        env = os.environ.copy()
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # 讓新程序使用自己的暫存目錄
-        for k in list(env):
-            if k.startswith("_PYI") or k == "_MEIPASS2":
-                env.pop(k, None)
-        try:
-            subprocess.Popen([sys.executable], env=env, close_fds=True, cwd=get_exe_dir())
-        except Exception as e:
-            messagebox.showwarning("重新啟動失敗", f"請手動重新開啟程式。\n{e}")
-        self.on_closing()
+        messagebox.showinfo(T("更新完成"), T("已更新至 {t}！\n按確定後會自動重新啟動。", t=tag))
+        self.restart_app()
 
     def on_closing(self):
-        for p in list(self.running_procs):
+        if self._closing:
+            return
+        self._closing = True
+        self.save_settings()
+        if self.logcat_win is not None:
+            try:
+                self.logcat_win.stop()
+            except Exception:
+                pass
+        for p in list(self.running_procs) + ([self.record_proc] if self.record_proc else []):
             self.kill_proc(p)
         try:
             adb = self.get_tool_cmd("adb")
@@ -1518,6 +2703,569 @@ class FlasherApp(ctk.CTk):
         self.destroy()
 
 
-if __name__ == "__main__":
-    app = FlasherApp()
+class LogcatWindow(ctk.CTkToplevel):
+    LEVELS = ["V", "D", "I", "W", "E"]
+    MAX_KEEP = 20000
+    MAX_SHOW = 5000
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(T("Logcat 檢視器") + f" — {app.dev_serial or ''}")
+        self.geometry("980x620")
+        self.lines = deque(maxlen=self.MAX_KEEP)
+        self.q = queue.Queue()
+        self.proc = None
+        self.level = ctk.StringVar(value=T("I 資訊"))
+        self.keyword = ctk.StringVar()
+        self.autoscroll = ctk.BooleanVar(value=True)
+        self.shown = 0
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.grid(row=0, column=0, padx=10, pady=8, sticky="ew")
+        bar.grid_columnconfigure(3, weight=1)
+        self.level_names = [T("V 全部"), T("D 除錯"), T("I 資訊"), T("W 警告"), T("E 錯誤")]
+        self.btn_start = ctk.CTkButton(bar, text=T("⏸ 暫停"), width=90, command=self.toggle)
+        self.btn_start.grid(row=0, column=0, padx=(0, 4))
+        ctk.CTkOptionMenu(bar, values=self.level_names, variable=self.level, width=110,
+                          command=lambda _v: self.restart()).grid(row=0, column=1, padx=4)
+        ctk.CTkCheckBox(bar, text=T("自動捲動"), variable=self.autoscroll, width=90).grid(row=0, column=2, padx=4)
+        ent = ctk.CTkEntry(bar, placeholder_text=T("🔎 關鍵字篩選（例如套件名稱、錯誤訊息）"))
+        ent.grid(row=0, column=3, padx=4, sticky="ew")
+        ent.bind("<KeyRelease>", lambda _e: self.keyword.set(ent.get()) if ent.get() != self.keyword.get() else None)
+        self.keyword.trace_add("write", lambda *_: self.after(250, self.rerender))
+        ctk.CTkButton(bar, text=T("🧹 清空"), width=70, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=self.clear).grid(row=0, column=4, padx=4)
+        ctk.CTkButton(bar, text=T("💾 儲存"), width=70, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=self.save).grid(row=0, column=5, padx=(4, 0))
+
+        self.text = ctk.CTkTextbox(self, font=ctk.CTkFont(family="Consolas", size=12), wrap="none")
+        self.text.grid(row=1, column=0, padx=10, pady=(0, 10), sticky="nsew")
+        tb = self.text._textbox
+        tb.tag_config("E", foreground="#F87171")
+        tb.tag_config("F", foreground="#F87171")
+        tb.tag_config("W", foreground="#FBBF24")
+        self.apply_theme()
+
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.start()
+        self.after(100, self.drain)
+
+    def apply_theme(self):
+        pass  # CTkTextbox 自動跟隨主題；顏色標籤在深淺色都看得清楚
+
+    def level_code(self):
+        try:
+            return self.LEVELS[self.level_names.index(self.level.get())]
+        except ValueError:
+            return "I"
+
+    def start(self):
+        cmd = self.app.adb("logcat", "-v", "time", f"*:{self.level_code()}")
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                bufsize=0, **self.app.popen_kwargs(),
+            )
+        except Exception as e:
+            self.lines.append(f"[error] {e}")
+            return
+        self.btn_start.configure(text=T("⏸ 暫停"))
+        proc = self.proc
+
+        def reader():
+            stream = io.TextIOWrapper(proc.stdout, encoding="utf-8", errors="replace")
+            for line in stream:
+                self.q.put(line.rstrip("\r\n"))
+
+        threading.Thread(target=reader, daemon=True).start()
+
+    def stop(self):
+        if self.proc is not None:
+            self.app.kill_proc(self.proc)
+            self.proc = None
+        try:
+            self.btn_start.configure(text=T("▶ 繼續"))
+        except Exception:
+            pass
+
+    def toggle(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.stop()
+        else:
+            self.start()
+
+    def restart(self):
+        self.stop()
+        self.start()
+
+    @staticmethod
+    def line_level(line):
+        m = re.match(r"^\S+\s+\S+\s+([VDIWEF])/", line)
+        return m.group(1) if m else None
+
+    def _insert(self, lines):
+        tb = self.text._textbox
+        for ln in lines:
+            lvl = self.line_level(ln)
+            tb.insert("end", ln + "\n", (lvl,) if lvl in ("E", "F", "W") else ())
+        self.shown += len(lines)
+        if self.shown > self.MAX_SHOW:
+            extra = self.shown - self.MAX_SHOW
+            tb.delete("1.0", f"{extra + 1}.0")
+            self.shown = self.MAX_SHOW
+        if self.autoscroll.get():
+            tb.see("end")
+
+    def matches(self, line):
+        key = self.keyword.get().strip().lower()
+        return not key or key in line.lower()
+
+    def drain(self):
+        if not self.winfo_exists():
+            return
+        batch = []
+        try:
+            for _ in range(2000):
+                batch.append(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        if batch:
+            self.lines.extend(batch)
+            self._insert([ln for ln in batch if self.matches(ln)])
+        self.after(150, self.drain)
+
+    def rerender(self):
+        self.text._textbox.delete("1.0", "end")
+        self.shown = 0
+        self._insert([ln for ln in self.lines if self.matches(ln)][-self.MAX_SHOW:])
+
+    def clear(self):
+        self.lines.clear()
+        self.text._textbox.delete("1.0", "end")
+        self.shown = 0
+
+    def save(self):
+        path = filedialog.asksaveasfilename(
+            parent=self, initialdir=get_exe_dir(), initialfile=f"logcat_{timestamp()}.txt",
+            defaultextension=".txt", filetypes=[("Text", "*.txt")],
+        )
+        if path:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(self.lines) + "\n")
+            self.app.log(T("💾 Logcat 已儲存：{p}", p=path))
+
+    def on_close(self):
+        self.stop()
+        self.app.logcat_win = None
+        self.destroy()
+
+
+HELP_TEXT = """
+=== 命令列說明 ===
+直接輸入任何指令後按 Enter 執行，輸出會即時顯示在日誌區。
+
+  adb ... / fastboot ...      自動使用工具目錄裡的 adb / fastboot
+  payload-dumper-go ...       使用已下載的 payload-dumper-go
+  其他指令                     交給系統終端機執行 (Windows 為 cmd，可用 | > 等)
+
+內建指令：
+  help                        顯示本說明
+  clear / cls                 清空日誌 (快捷鍵 Ctrl+L)
+  cd <資料夾>                 切換命令列工作目錄 (只打 cd 顯示目前位置)
+  tools                       顯示 adb / fastboot 實際路徑
+  info                        顯示目前連線裝置的資訊
+  history                     顯示最近 50 筆指令
+  flash <分割區> <鏡像>       = fastboot flash，例如 flash init_boot magisk_patched.img
+  sideload <zip>              = adb sideload，帶進度條
+  savelog                     匯出日誌成 txt
+  stop                        中斷所有執行中的程序 (也可按「停止」或 Ctrl+C)
+  version / update            顯示目前版本 / 檢查 GitHub 上的新版
+
+小技巧：
+  ↑ / ↓ 翻歷史指令 (會保存在 .flasher_history)，Esc 清空輸入框
+  執行 adb shell 這類持續程序時，輸入的內容會送進該程序，可以連續下 shell 指令
+  右側「⚡ 常用指令」可快速帶入，只會填入不會直接執行
+  可以把 img / zip / apk 檔案直接拖進視窗，會自動填入對應欄位"""
+
+
+def main():
+    global LANG
+    settings = load_settings()
+    LANG = "en" if settings.get("lang") == "en" else "zh"
+    theme = settings.get("theme", "dark")
+    ctk.set_appearance_mode("Light" if theme == "light" else "Dark")
+    ctk.set_default_color_theme("blue")
+    app = FlasherApp(settings)
     app.mainloop()
+
+
+HELP_TEXT_EN = """
+=== Command line help ===
+Type any command and press Enter. Output appears live in the log.
+
+  adb ... / fastboot ...      Uses adb / fastboot from the tools folder
+  payload-dumper-go ...       Uses the downloaded payload-dumper-go
+  anything else               Runs in the system shell (cmd on Windows; | > work)
+
+Built-in commands:
+  help                        Show this help
+  clear / cls                 Clear the log (Ctrl+L)
+  cd <folder>                 Change the working folder (plain cd shows it)
+  tools                       Show the real adb / fastboot paths
+  info                        Show info about the connected device
+  history                     Show the last 50 commands
+  flash <partition> <image>   = fastboot flash, e.g. flash init_boot magisk_patched.img
+  sideload <zip>              = adb sideload, with a progress bar
+  savelog                     Export the log to a txt file
+  stop                        Stop all running processes (or press Stop / Ctrl+C)
+  version / update            Show the version / check GitHub for a new release
+
+Tips:
+  Up / Down browse history (saved in .flasher_history), Esc clears the input
+  While adb shell is running, what you type is sent to it
+  "⚡ Quick commands" only fills the input, it never runs anything by itself
+  You can drag img / zip / apk files onto the window to fill the matching field"""
+
+EN = {
+    HELP_TEXT: HELP_TEXT_EN,
+    "輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史）": "Type a command, e.g. adb devices, fastboot getvar all (help for help, ↑↓ history)",
+    "系統 (ADB)": "System (ADB)",
+    "這個功能需要手機在「{need}」模式。\n目前狀態：{now}": "This needs the phone in \"{need}\" mode.\nCurrent state: {now}",
+    "⚡ 刷機": "⚡ Flash",
+    "🧰 裝置工具": "🧰 Device tools",
+    "📦 App 管理": "📦 Apps",
+    "ROM 刷機包 (.zip):": "ROM package (.zip):",
+    "Magisk / KSU (.zip/.apk):": "Magisk / KSU (.zip/.apk):",
+    "修補後鏡像 (*_patched.img):": "Patched image (*_patched.img):",
+    "【步驟 1：Fastboot 模式 (多數機型為 電源鍵 + 音量減)】": "[Step 1: Fastboot mode (usually Power + Volume Down)]",
+    "⚡ 1. 刷入前置鏡像 (有選的都刷)": "⚡ 1. Flash selected images",
+    "🔄 2. Fastboot 重啟進 Recovery": "🔄 2. Fastboot → reboot to Recovery",
+    "🔄 Fastboot 重啟進系統": "🔄 Fastboot → reboot to system",
+    "【步驟 2：Recovery 刷入主系統 (視 ROM 說明先 Format Data，再選 Apply Update → Apply from ADB)】": "[Step 2: Flash the ROM in Recovery (Format Data if the ROM says so, then Apply Update → Apply from ADB)]",
+    "🚀 3. 開始 ADB Sideload 刷入 ROM": "🚀 3. ADB sideload the ROM",
+    "【步驟 3：Recovery Sideload 選刷 Magisk / KernelSU 與重啟控制】": "[Step 3: Optional Magisk / KernelSU sideload and reboot]",
+    "🔄 4a. 重啟至 Recovery (切換槽位)": "🔄 4a. Reboot to Recovery (switch slot)",
+    "🧩 4b. Sideload 刷入 Magisk / KSU": "🧩 4b. Sideload Magisk / KSU",
+    "🎉 5. 重啟進入系統 (Reboot System)": "🎉 5. Reboot system",
+    "【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】": "[Step 4: Advanced root - extract image → patch in the phone app → flash patched image]",
+    "📦 6a. 從 ROM 提取鏡像": "📦 6a. Extract image from ROM",
+    "📲 6b. 推送鏡像至手機修補": "📲 6b. Push image to phone",
+    "🔥 6c. 拉回/刷入修補檔": "🔥 6c. Pull & flash patched image",
+    "💾 分割區備份 / 還原（備份需 Root 或在 Recovery；還原在 Fastboot）": "💾 Partition backup / restore (backup needs root or Recovery; restore uses Fastboot)",
+    "💾 備份勾選的分割區": "💾 Back up checked partitions",
+    "♻️ 從備份還原": "♻️ Restore from backup",
+    "📂 開啟備份資料夾": "📂 Open backups folder",
+    "🔀 槽位管理（需 Fastboot 模式）": "🔀 Slot management (Fastboot mode)",
+    "切換到 A 槽": "Switch to slot A",
+    "切換到 B 槽": "Switch to slot B",
+    "切換到另一槽": "Switch to other slot",
+    "🔁 重新啟動到…（自動依目前模式使用 adb 或 fastboot）": "🔁 Reboot to… (uses adb or fastboot depending on the current mode)",
+    "系統": "System",
+    "📸 螢幕擷取與系統日誌（需開機進系統並開啟 USB 偵錯）": "📸 Screen capture & system log (needs booted system with USB debugging)",
+    "📸 截圖": "📸 Screenshot",
+    "⏺ 開始錄影": "⏺ Start recording",
+    "📂 開啟截圖資料夾": "📂 Open screenshots folder",
+    "📜 Logcat 檢視器": "📜 Logcat viewer",
+    "🔍 連線檢查": "🔍 Connection check",
+    "🔍 檢查 Fastboot 連線": "🔍 Check Fastboot",
+    "🔍 檢查 ADB 連線與版本": "🔍 Check ADB & version",
+    "⚡ 常用指令": "⚡ Commands",
+    "切換語言": "Change language",
+    "語言設定已儲存，重新啟動後生效。\n要立即重新啟動嗎？": "Language saved. It takes effect after a restart.\nRestart now?",
+    "已切換開機槽位": "Boot slot switched",
+    "已送出重新啟動指令": "Reboot command sent",
+    "\n> 執行指令: {c}": "\n> Running: {c}",
+    "下載 Platform-Tools": "Downloading Platform-Tools",
+    "\n🌐 首次使用提取功能，正在自動下載 payload-dumper-go...": "\n🌐 First extraction: downloading payload-dumper-go...",
+    "✅ payload-dumper-go 部署完成！": "✅ payload-dumper-go is ready!",
+    "已發送 Fastboot 重啟指令！進入 Recovery 後請依 ROM 說明決定是否 Format Data。": "Reboot sent! In Recovery, Format Data if the ROM instructions say so.",
+    "已發送 Fastboot 重啟系統指令！": "Reboot to system sent!",
+    "\n⏳ 準備進行主系統 ADB Sideload (檔案大小: {s:.2f} GB)，請耐心等候...": "\n⏳ Starting ROM ADB sideload ({s:.2f} GB), please wait...",
+    "主系統 Sideload 結束！若不刷 Root 可直接點「5. 重啟進入系統」；若要刷請先重啟至 Recovery。": "ROM sideload finished! Without root, click \"5. Reboot system\"; for root, reboot to Recovery first.",
+    "\n🧩 準備刷入附加元件: {n} ({s:.1f} MB)": "\n🧩 Flashing add-on: {n} ({s:.1f} MB)",
+    "💡 請確認手機已在 Recovery 的「Apply Update → Apply from ADB」模式（出現簽名警告請在手機點 Yes）。": "💡 Make sure the phone is in Recovery \"Apply Update → Apply from ADB\" (tap Yes on any signature warning).",
+    "附加元件刷入完成！現在可以點擊「5. 重啟進入系統 (Reboot System)」開機。": "Add-on flashed! You can now click \"5. Reboot system\".",
+    "\n🔄 正在透過 ADB 將手機重啟至 Recovery (切換系統槽位)...": "\n🔄 Rebooting to Recovery via ADB (switching slot)...",
+    "已發送重啟至 Recovery 指令！進入後請再選 Apply Update → Apply from ADB，即可點 4b 刷入 Root。": "Reboot to Recovery sent! Choose Apply Update → Apply from ADB again, then click 4b.",
+    "\n🎉 正在透過 ADB 將手機重啟進入系統...": "\n🎉 Rebooting to system via ADB...",
+    "已發送重啟系統指令！刷新 ROM 後首次開機約需 5~10 分鐘，請耐心等候。": "Reboot sent! The first boot after a new ROM takes about 5-10 minutes.",
+    "Fastboot 連線檢查完畢": "Fastboot check done",
+    "準備提取 {p}.img": "Preparing to extract {p}.img",
+    "\n📲 正在將 {n} 推送至手機的 {r} ...": "\n📲 Pushing {n} to {r} on the phone...",
+    "已推送至手機 Download 資料夾！請打開 Magisk / KernelSU / APatch App →「安裝 → 選擇並修補一個檔案」選取 {p}.img，完成後再點「6c. 拉回/刷入修補檔」。": "Pushed to the phone's Download folder! Open Magisk / KernelSU / APatch → Install → Select and patch a file, pick {p}.img, then click \"6c\".",
+    "\n=== 開始備份分割區：{p} ===": "\n=== Backing up partitions: {p} ===",
+    "🔑 Root 權限：{m}": "🔑 Root access: {m}",
+    "✅ 備份完成": "✅ Backup done",
+    "🎉 備份完成，共 {n} 個分割區，已存到：{f}": "🎉 Backed up {n} partitions to: {f}",
+    "重啟進 Recovery": "Reboot to Recovery",
+    "Sideload ROM：{n}": "Sideload ROM: {n}",
+    "重新開機進入系統": "Reboot to system",
+    "請在手機的 Recovery 中：\n\n1. 如 ROM 說明需要，先執行 Format Data / Factory reset\n2. 選擇「Apply update → Apply from ADB」\n\n完成後按「確定」，程式會自動偵測並開始傳送。": "In the phone's Recovery:\n\n1. Format Data / Factory reset if the ROM requires it\n2. Choose \"Apply update → Apply from ADB\"\n\nThen press OK. The transfer starts automatically.",
+    "一鍵流程 ({i}/{t})": "One-click flow ({i}/{t})",
+    "\n🚀 === 開始一鍵完整刷機流程 ===": "\n🚀 === Starting one-click full flash ===",
+    "Sideload ROM": "Sideload ROM",
+    "✅ ROM 刷入完成": "✅ ROM flashed",
+    "重新開機": "Rebooting",
+    "\n\n⚠️ 移除系統 App 可能造成系統異常，請確定你知道它的用途。": "\n\n⚠️ Removing system apps can break the system. Make sure you know what they do.",
+    "⏺ 開始錄影（最長 3 分鐘），再按一次「停止錄影」結束": "⏺ Recording (max 3 minutes). Click \"Stop recording\" to finish",
+    "■ 已中斷 {n} 個執行中的程序": "■ Stopped {n} running process(es)",
+    "\n🆕 發現新版本 {t}（目前 v{v}）": "\n🆕 New version {t} available (current v{v})",
+    "下載更新 {t}": "Downloading update {t}",
+    "更新完成": "Update complete",
+    "已更新至 {t}！\n按確定後會自動重新啟動。": "Updated to {t}!\nPress OK to restart.",
+    "V 全部": "V Verbose",
+    "D 除錯": "D Debug",
+    "I 資訊": "I Info",
+    "W 警告": "W Warning",
+    "E 錯誤": "E Error",
+    "目前狀態：待機中 (0%)": "Status: idle (0%)",
+    "🔄 檢查更新": "🔄 Check updates",
+    "⚪ 偵測裝置中...": "⚪ Detecting device...",
+    "型號": "Model",
+    "代號": "Codename",
+    "槽位": "Slot",
+    "版本": "Build",
+    "🚀 一鍵完整刷機流程（刷前置鏡像 → Sideload ROM → 刷 Root → 開機）": "🚀 One-click full flash (images → sideload ROM → root → boot)",
+    "{p}.img (選填):": "{p}.img (optional):",
+    "🔎 搜尋套件名稱...": "🔎 Search package name...",
+    "按「重新整理清單」載入手機上的 App": "Click \"Refresh list\" to load the phone's apps",
+    "▶ 執行": "▶ Run",
+    "■ 停止": "■ Stop",
+    "安裝 APK": "Install APK",
+    "要把以下 APK 安裝到手機嗎？\n\n{n}": "Install these APKs on the phone?\n\n{n}",
+    "⚠️ 機型不符": "⚠️ Device mismatch",
+    "這個 ROM 的適用機型是：{t}\n目前連線的裝置是：{c}\n\n刷入不符合機型的 ROM 可能導致無法開機！\n確定還要繼續嗎？": "This ROM is for: {t}\nConnected device: {c}\n\nFlashing a ROM for another device can brick it!\nContinue anyway?",
+    "槽位管理": "Slot management",
+    "另一槽": "Other slot",
+    "切換槽位": "Switch slot",
+    "確定要把開機槽位切換到 {l} 嗎？": "Switch the active boot slot to {l}?",
+    "⚠️ 尚未偵測到 adb / fastboot。": "⚠️ adb / fastboot not found.",
+    "未偵測到 ADB 工具": "ADB tools not found",
+    "目前資料夾中找不到 adb 與 fastboot！\n\n是否要立即從 Google 官方自動下載並部署最新 Platform-Tools？": "adb and fastboot were not found in the folder!\n\nDownload the latest official Platform-Tools from Google now?",
+    "壓縮檔中找不到 payload-dumper-go 執行檔": "payload-dumper-go was not found in the archive",
+    "\n> 執行: {c}": "\n> Running: {c}",
+    "✅ {p}.img 刷入完成": "✅ {p}.img flashed",
+    "刷入鏡像": "Flashing images",
+    "缺少檔案": "Missing file",
+    "請至少選擇一個要刷入的鏡像 (boot / init_boot / vendor_boot / dtbo / recovery)！": "Choose at least one image to flash (boot / init_boot / vendor_boot / dtbo / recovery)!",
+    "確認刷入": "Confirm flash",
+    "即將以 fastboot 刷入以下分割區：\n\n{s}\n\n確定要繼續嗎？": "These partitions will be flashed with fastboot:\n\n{s}\n\nContinue?",
+    "請先選擇 ROM 刷機包 (.zip)！": "Choose a ROM package (.zip) first!",
+    "👉 若接下來要刷入 Magisk / KernelSU，請先點擊「4a. 重啟至 Recovery」後再刷！": "👉 To flash Magisk / KernelSU next, click \"4a. Reboot to Recovery\" first!",
+    "請先在「Magisk / KSU」欄位選擇要刷入的 .zip 或 .apk 檔案！": "Choose a .zip or .apk in the \"Magisk / KSU\" field first!",
+    "\n=== 檢查 ADB 版本與裝置連線 ===": "\n=== Checking ADB version and devices ===",
+    "請先在「ROM 刷機包」欄位選擇要提取的 ROM (.zip) 或 payload.bin！": "Choose a ROM (.zip) or payload.bin in the \"ROM package\" field first!",
+    "請先選擇 {p}.img，或點擊「6a. 從 ROM 提取鏡像」！": "Choose {p}.img first, or click \"6a. Extract image from ROM\"!",
+    "備份分割區": "Back up partitions",
+    "請至少勾選一個分割區。": "Check at least one partition.",
+    "Fastboot 模式無法讀取分割區內容。\n\n請改用以下任一方式：\n• 開機進系統（手機需已 Root）\n• 進入 Recovery（多數第三方 Recovery 有 root 權限）\n\n沒有 Root 的話，也可以用「6a. 從 ROM 提取鏡像」取得原廠鏡像。": "Partitions cannot be read in Fastboot mode.\n\nUse one of these instead:\n• Boot into the system (phone must be rooted)\n• Boot into Recovery (most custom recoveries have root)\n\nWithout root, \"6a. Extract image from ROM\" gives you stock images.",
+    "❌ 沒有 Root 權限，無法讀取分割區。請在手機的 Magisk / KSU 允許「Shell」的超級使用者請求，或改在 Recovery 中備份。": "❌ No root access, cannot read partitions. Allow the superuser request for \"Shell\" in Magisk / KSU, or back up from Recovery.",
+    "備份 {p}": "Backing up {p}",
+    "💾 {p}  ←  {d}": "💾 {p}  ←  {d}",
+    "✅ {p}.img（{s:.1f} MB）": "✅ {p}.img ({s:.1f} MB)",
+    "❌ 沒有成功備份任何分割區": "❌ No partition was backed up",
+    "選擇要還原的備份資料夾": "Choose the backup folder to restore",
+    "從備份還原": "Restore from backup",
+    "這個資料夾裡沒有可還原的分割區鏡像 (*.img)。": "This folder has no partition images (*.img) to restore.",
+    "即將把備份刷回目前的開機槽位：\n\n{s}\n\n確定要繼續嗎？": "The backup will be flashed to the current slot:\n\n{s}\n\nContinue?",
+    "一鍵完整流程": "One-click full flash",
+    "檔案不存在": "File not found",
+    "Magisk / KSU 檔案不存在：\n{f}": "Magisk / KSU file not found:\n{f}",
+    "進入 Fastboot，刷入：{p}": "Fastboot: flash {p}",
+    "重啟 Recovery，Sideload：{n}": "Reboot to Recovery, sideload: {n}",
+    "將依序執行：\n\n{s}\n\n需要你在手機上操作時（例如 Format Data、選擇 Apply from ADB）會跳出提示。\n確定開始嗎？": "These steps will run in order:\n\n{s}\n\nYou'll be prompted when something must be done on the phone (e.g. Format Data, Apply from ADB).\nStart now?",
+    "⏹ 已取消一鍵流程": "⏹ One-click flow cancelled",
+    "⏳ 等待手機進入 Sideload 模式 (最多 3 分鐘)...": "⏳ Waiting for sideload mode (up to 3 minutes)...",
+    "❌ 等待逾時，沒有偵測到 Sideload 模式，流程中止。": "❌ Timed out waiting for sideload mode. Flow stopped.",
+    "刷入前置鏡像": "Flashing images",
+    "❌ ROM Sideload 失敗 (返回碼 {rc})，流程中止。": "❌ ROM sideload failed (exit code {rc}). Flow stopped.",
+    "刷入 Magisk / KSU": "Flash Magisk / KSU",
+    "🔄 重啟 Recovery 以切換到新系統槽位...": "🔄 Rebooting Recovery to switch to the new slot...",
+    "請在 Recovery 選單選擇「Reboot system now」開機。": "Choose \"Reboot system now\" in the Recovery menu.",
+    "選擇要安裝的 APK": "Choose APKs to install",
+    "✅ 安裝完成": "✅ Install done",
+    "📦 安裝完成：成功 {o} / 共 {n}": "📦 Installed {o} of {n}",
+    "載入中...": "Loading...",
+    "備份 APK": "Back up APKs",
+    "請先在清單中選取 App（可按住 Ctrl / Shift 多選）。": "Select apps in the list first (Ctrl / Shift for multiple).",
+    "💾 APK 備份完成：成功 {o} / 共 {n}，資料夾：{f}": "💾 Backed up {o} of {n} APKs to: {f}",
+    "移除 App": "Uninstall apps",
+    "確定要移除以下 {n} 個 App 嗎？\n\n{p}{w}": "Uninstall these {n} app(s)?\n\n{p}{w}",
+    "截圖": "Screenshot",
+    "螢幕錄影": "Screen recording",
+    "⏹ 停止錄影": "⏹ Stop recording",
+    "匯出日誌": "Export log",
+    "💾 日誌已匯出：{p}": "💾 Log exported: {p}",
+    "Sideload 結束": "Sideload finished",
+    "ℹ️ 目前沒有執行中的程序": "ℹ️ Nothing is running",
+    "⏳ 檢查中...": "⏳ Checking...",
+    "發現新版本 {t}": "New version {t}",
+    "目前版本：v{v}\n最新版本：{t}\n\n{n}\n\n要立即下載並更新嗎？": "Current: v{v}\nLatest: {t}\n\n{n}\n\nDownload and update now?",
+    "ℹ️ 已略過本次更新，可隨時按右上角「🔄 檢查更新」": "ℹ️ Update skipped. Click \"🔄 Check updates\" any time",
+    "🌐 已開啟下載頁面：{u}": "🌐 Opened the download page: {u}",
+    "⏳ 下載中...": "⏳ Downloading...",
+    "Logcat 檢視器": "Logcat viewer",
+    "⏸ 暫停": "⏸ Pause",
+    "🔎 關鍵字篩選（例如套件名稱、錯誤訊息）": "🔎 Filter by keyword (package name, error text...)",
+    "💾 Logcat 已儲存：{p}": "💾 Logcat saved: {p}",
+    "重新啟動失敗": "Restart failed",
+    "請手動重新開啟程式。\n{e}": "Please reopen the program manually.\n{e}",
+    "⚠️ 略過（不是檔案）：{p}": "⚠️ Skipped (not a file): {p}",
+    "🟢 系統 (ADB)": "🟢 System (ADB)",
+    "🟠 Recovery": "🟠 Recovery",
+    "🟣 Sideload 模式": "🟣 Sideload mode",
+    "🔵 Fastboot": "🔵 Fastboot",
+    "🟡 未授權：請在手機上允許 USB 偵錯": "🟡 Unauthorized: allow USB debugging on the phone",
+    "🟡 離線：請重新插拔 USB": "🟡 Offline: reconnect the USB cable",
+    "⚪ 未偵測到裝置": "⚪ No device detected",
+    "ℹ️ 無法從 ROM 判斷適用機型": "ℹ️ Can't tell the ROM's target device",
+    "重新啟動": "Reboot",
+    "未偵測到裝置，請先連接手機。": "No device detected. Connect the phone first.",
+    "ADB Sideload 準備載入檔案": "ADB sideload: preparing",
+    "❌ 刷入 {p} 時發生錯誤，已中止後續步驟！": "❌ Flashing {p} failed. Remaining steps stopped!",
+    "💡 提示：進度停在 47% 左右或顯示 Total xfer: 1.00x 為正常現象。": "💡 Tip: stopping around 47% or showing Total xfer: 1.00x is normal.",
+    "\n🔄 偵測到 .apk 格式，已自動建立暫存副本: {n}": "\n🔄 .apk detected, created a temporary copy: {n}",
+    "✅ ADB 連線與版本檢查完畢": "✅ ADB check done",
+    "\n📦 正在從 {r} 提取 {p}.img...": "\n📦 Extracting {p}.img from {r}...",
+    "正在從 payload.bin 抽取 {p}.img": "Extracting {p}.img from payload.bin",
+    "⏭️ 此裝置沒有 {p} 分割區，略過": "⏭️ No {p} partition on this device, skipped",
+    "❌ {p} 備份失敗（讀到 {s} bytes，預期 {e} bytes）": "❌ {p} backup failed (read {s} bytes, expected {e} bytes)",
+    "⏳ 等待 Fastboot 裝置...": "⏳ Waiting for Fastboot device...",
+    "❌ 等待逾時，未偵測到 Fastboot 裝置，流程中止。": "❌ Timed out waiting for Fastboot. Flow stopped.",
+    "⚠️ Magisk / KSU 刷入可能失敗 (返回碼 {rc})，請查看手機畫面。": "⚠️ Magisk / KSU flash may have failed (exit code {rc}). Check the phone screen.",
+    "✅ Magisk / KSU 刷入完成": "✅ Magisk / KSU flashed",
+    "\n📥 安裝 {n} ...": "\n📥 Installing {n} ...",
+    "需要開機進系統並開啟 USB 偵錯": "Needs a booted system with USB debugging",
+    "共 {n} 個 App，顯示 {s} 個": "{n} apps, showing {s}",
+    "📸 已儲存截圖：{p}": "📸 Screenshot saved: {p}",
+    "⏳ 儲存中...": "⏳ Saving...",
+    "❌ 無法開始錄影：{e}": "❌ Couldn't start recording: {e}",
+    "🎬 已儲存錄影：{p}": "🎬 Recording saved: {p}",
+    "❌ 取回錄影失敗：{e}": "❌ Couldn't pull the recording: {e}",
+    "❌ 匯出失敗：{e}": "❌ Export failed: {e}",
+    "(沒有歷史紀錄)": "(no history)",
+    "工作目錄 : {d}": "Working dir : {d}",
+    "❌ 找不到資料夾: {d}": "❌ Folder not found: {d}",
+    "❌ 引號不成對: {e}": "❌ Unbalanced quotes: {e}",
+    "用法: flash <分割區> <鏡像檔>   例如 flash init_boot magisk_patched.img": "Usage: flash <partition> <image>   e.g. flash init_boot magisk_patched.img",
+    "❌ 找不到檔案: {f}": "❌ File not found: {f}",
+    "用法: sideload <zip 檔>": "Usage: sideload <zip file>",
+    "❌ 找不到這個指令。若是 adb / fastboot，請先按「⬇️ ADB」下載。": "❌ Command not found. For adb / fastboot, click \"⬇️ ADB\" to download them.",
+    "❌ 無法執行: {e}": "❌ Couldn't run: {e}",
+    "{m} 結束 (返回碼 {rc}，耗時 {t:.1f} 秒)": "{m} Finished (exit code {rc}, {t:.1f} s)",
+    "↵ 送出": "↵ Send",
+    "程序執行中：輸入內容會送給它；輸入 stop 或按「停止」中斷": "Process running: input goes to it; type stop or press Stop to end it",
+    "⬇️ 正在下載 {n} ({s:.1f} MB)...": "⬇️ Downloading {n} ({s:.1f} MB)...",
+    "✅ 已更新至 {t}": "✅ Updated to {t}",
+    "🎉 已更新至 {t}，即將重新啟動...": "🎉 Updated to {t}, restarting...",
+    "▶ 繼續": "▶ Resume",
+    "執行日誌 (Console Output):": "Console output:",
+    "💾 匯出日誌": "💾 Export log",
+    "🧹 清空": "🧹 Clear",
+    "Android 刷機與 Root 工具箱": "Android flashing & root toolbox",
+    "通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列": "A/B devices · one-click flash · partition backup · Magisk / KSU / APatch · console",
+    "🔄 重新整理": "🔄 Refresh",
+    "瀏覽...": "Browse...",
+    "ADB/Fastboot 路徑:": "ADB/Fastboot path:",
+    "Root 目標分割區:": "Root target partition:",
+    "  ← 6a/6b/6c 使用。Android 13 以後出廠的機型 (如 Pixel 7 之後) 多為 init_boot": "  ← for 6a/6b/6c. Android 13+ launch devices usually use init_boot",
+    "📥 安裝 APK": "📥 Install APK",
+    "🔄 重新整理清單": "🔄 Refresh list",
+    "顯示系統 App": "Show system apps",
+    "💾 備份所選 APK": "💾 Back up selected",
+    "🗑 移除所選": "🗑 Uninstall selected",
+    "📥 {n} → 修補後鏡像": "📥 {n} → patched image",
+    "📥 {n} → Magisk / KSU": "📥 {n} → Magisk / KSU",
+    "　目前：{s} 槽": "  current: slot {s}",
+    "⚠️ 讀取裝置資訊失敗：{e}": "⚠️ Couldn't read device info: {e}",
+    "適用機型：{t}": "Target device: {t}",
+    "🚀 ADB Sideload 傳輸進度": "🚀 ADB sideload progress",
+    "⚠️ 指令結束，返回碼: {rc}": "⚠️ Command ended with exit code {rc}",
+    "❌ 錯誤：找不到 adb 或 fastboot！請點擊「⬇️ ADB」按鈕下載。": "❌ adb or fastboot not found! Click \"⬇️ ADB\" to download.",
+    "❌ 發生例外錯誤: {e}": "❌ Unexpected error: {e}",
+    "\n=== 開始下載並更新 Google 官方 Platform-Tools ===": "\n=== Downloading official Google Platform-Tools ===",
+    "🌐 正在從 Google 伺服器下載: {u}": "🌐 Downloading from Google: {u}",
+    "📦 下載完成！正在解壓縮並覆蓋檔案...": "📦 Downloaded! Extracting...",
+    "✅ Platform-Tools 更新完成": "✅ Platform-Tools updated",
+    "❌ 更新 Platform-Tools 失敗: {e}": "❌ Platform-Tools update failed: {e}",
+    "下載 payload-dumper-go": "Downloading payload-dumper-go",
+    "{p}.img 的路徑找不到檔案：\n{f}": "File for {p}.img not found:\n{f}",
+    "\n=== 開始刷入前置鏡像 ===": "\n=== Flashing images ===",
+    "❌ 找不到 fastboot，請先點擊「⬇️ ADB」按鈕下載。": "❌ fastboot not found. Click \"⬇️ ADB\" to download.",
+    "⚠️ 無法建立暫存 .zip，將直接嘗試刷入原檔: {e}": "⚠️ Couldn't create a temporary .zip, flashing the original file: {e}",
+    "❌ 找不到 adb，請先點擊「⬇️ ADB」按鈕下載。": "❌ adb not found. Click \"⬇️ ADB\" to download.",
+    "✅ {p}.img 提取完成": "✅ {p}.img extracted",
+    "❌ 提取結束但未找到 {p}.img。請確認 ROM 內含 payload.bin，且此機型確實有 {p} 分割區 (可切換「Root 目標分割區」)。": "❌ Extraction finished but {p}.img wasn't found. Check that the ROM has payload.bin and the device has a {p} partition (try another \"Root target partition\").",
+    "❌ 提取鏡像發生錯誤: {e}": "❌ Extraction error: {e}",
+    "\n=== 準備拉回並刷入修補檔 → {p} ===": "\n=== Pulling and flashing patched image → {p} ===",
+    "刷入修補檔 → {p}": "Flash patched image → {p}",
+    "❌ 找不到 adb / fastboot！請點擊「⬇️ ADB」按鈕下載。": "❌ adb / fastboot not found! Click \"⬇️ ADB\" to download.",
+    "❌ 備份發生錯誤：{e}": "❌ Backup error: {e}",
+    "Recovery / adb root": "Recovery / adb root",
+    "\n=== 從備份還原：{f} ===": "\n=== Restoring from backup: {f} ===",
+    "還原備份": "Restoring backup",
+    "❌ 還原發生錯誤：{e}": "❌ Restore error: {e}",
+    "🎉 一鍵流程全部完成！首次開機約需 5~10 分鐘，請耐心等候。": "🎉 One-click flow complete! The first boot takes about 5-10 minutes.",
+    "❌ 一鍵流程發生錯誤：{e}": "❌ One-click flow error: {e}",
+    "請在 Recovery 選單選擇「Advanced → Reboot to recovery」重新進入 Recovery，然後按「確定」。": "In Recovery choose \"Advanced → Reboot to recovery\", then press OK.",
+    "❌ 讀取 App 清單失敗：{e}": "❌ Couldn't load the app list: {e}",
+    "❌ 找不到 {p} 的 APK 路徑": "❌ APK path for {p} not found",
+    "✅ {p} → {d}": "✅ {p} → {d}",
+    "❌ 備份 {p} 失敗：{e}": "❌ Backup of {p} failed: {e}",
+    "❌ 截圖失敗：{e}": "❌ Screenshot failed: {e}",
+    "⚠️ 無法送出輸入: {e}": "⚠️ Couldn't send input: {e}",
+    "⚠️ 讀取輸出中斷: {e}": "⚠️ Output reading interrupted: {e}",
+    "🔒 SHA-256 校驗通過": "🔒 SHA-256 verified",
+    "❌ 更新失敗: {e}": "❌ Update failed: {e}",
+    "自動捲動": "Autoscroll",
+    "💾 儲存": "💾 Save",
+    "⌨️ 下方命令列可直接輸入 adb / fastboot / 系統指令，輸入 help 查看說明": "⌨️ Type adb / fastboot / system commands below; type help for help",
+    "🖱️ 可以把 img / zip / apk 檔案直接拖進視窗": "🖱️ You can drag img / zip / apk files onto the window",
+    "目前進度": "Progress",
+    "📥 {n} → {k}.img": "📥 {n} → {k}.img",
+    "⚠️ 無法從檔名判斷 {n} 是哪個分割區，請手動選擇欄位": "⚠️ Can't tell which partition {n} is from its name; choose the field manually",
+    "🔓 已解鎖": "🔓 Unlocked",
+    "🔒 已上鎖": "🔒 Locked",
+    "✅ 適用機型：{t}（符合目前裝置）": "✅ Target device: {t} (matches this device)",
+    "⚠️ 適用機型：{t}，目前裝置是 {c}！": "⚠️ Target device: {t}, but this device is {c}!",
+    "✅ ADB Sideload 傳輸完成": "✅ ADB sideload transfer done",
+    "✅ ADB Sideload 刷入完成": "✅ ADB sideload done",
+    "✅ 前置鏡像刷入完成": "✅ Images flashed",
+    "🎉 前置鏡像全部刷入成功！現在請點擊「2. Fastboot 重啟進 Recovery」。": "🎉 All images flashed! Now click \"2. Fastboot → reboot to Recovery\".",
+    "👉 下一步：點擊「6b. 推送鏡像至手機修補」，在手機 Magisk / KSU / APatch App 修補後再點「6c」！": "👉 Next: click \"6b. Push image to phone\", patch it in Magisk / KSU / APatch, then click \"6c\"!",
+    "📥 在手機 Download 找到修補檔: {f}，正在拉回電腦...": "📥 Found patched file in Download: {f}, pulling to PC...",
+    "❌ 找不到修補後的 .img 檔案！請確認手機已開啟 USB 偵錯且完成修補，或在「修補後鏡像」欄位手動選擇檔案。": "❌ Patched .img not found! Make sure USB debugging is on and patching finished, or choose it in the \"Patched image\" field.",
+    "🔄 手機尚未進入 Fastboot，正在發送 adb reboot bootloader...": "🔄 Phone isn't in Fastboot, sending adb reboot bootloader...",
+    "✅ 修補檔刷入成功": "✅ Patched image flashed",
+    "🎉 修補檔刷入完成！正在執行 fastboot reboot 重啟進入系統...": "🎉 Patched image flashed! Running fastboot reboot...",
+    "✅ 還原完成": "✅ Restore done",
+    "🎉 還原完成！可以按「重新啟動到… → 系統」開機。": "🎉 Restore done! Use \"Reboot to… → System\" to boot.",
+    "請將手機開機到 Fastboot 模式（多數機型為 電源鍵 + 音量減），並用 USB 連接電腦，然後按「確定」。": "Boot the phone into Fastboot (usually Power + Volume Down), connect USB, then press OK.",
+    "請將手機開機到 Recovery 模式並連接電腦，然後按「確定」。": "Boot the phone into Recovery, connect it, then press OK.",
+    "❌ 安裝失敗：{e}": "❌ Install failed: {e}",
+    "✅ 目前已是最新版 v{v}": "✅ Already up to date (v{v})",
+    "檢查更新": "Check for updates",
+    "目前已是最新版 v{v}": "You're on the latest version, v{v}",
+    "⚠️ 檢查更新失敗: {e}": "⚠️ Update check failed: {e}",
+    "無法連線到 GitHub 檢查更新：\n{e}": "Couldn't reach GitHub to check for updates:\n{e}",
+    "SHA-256 校驗不符，檔案可能損毀，已取消更新": "SHA-256 mismatch, the file may be corrupt. Update cancelled",
+    "📥 {n} → 附加元件（不是 ROM 包，已放到 Magisk / KSU 欄位）": "📥 {n} → add-on (not a ROM, put in the Magisk / KSU field)",
+    "📥 {n} → ROM 刷機包": "📥 {n} → ROM package",
+    "⚠️ 不支援的檔案類型：{n}": "⚠️ Unsupported file type: {n}",
+    "✅ 更新成功！已部署最新版 Platform-Tools 至: {d}": "✅ Done! Latest Platform-Tools installed to: {d}",
+    "🎉 成功提取 {p}.img！已自動填入欄位: {f}": "🎉 Extracted {p}.img and filled in: {f}",
+    "✅ 已成功拉回至電腦: {f}": "✅ Pulled to PC: {f}",
+    "⏳ 等待手機進入 Fastboot 模式 (最多 40 秒)...": "⏳ Waiting for Fastboot mode (up to 40 s)...",
+    "❌ 等待逾時，未偵測到 Fastboot 裝置。請手動進入 Fastboot 後再按一次 6c。": "❌ Timed out waiting for Fastboot. Enter Fastboot manually and click 6c again.",
+    "(尚未下載，執行 6a 時自動下載)": "(not downloaded yet; 6a downloads it automatically)",
+    "🔧 ADB 工具目錄: {d}": "🔧 ADB tools folder: {d}",
+    "📂 目前工作目錄: {d}": "📂 Working folder: {d}",
+    "💡 歡迎使用 Android 刷機與 Root 工具箱！": "💡 Welcome to the Android flashing & root toolbox!",
+}
+
+
+if __name__ == "__main__":
+    main()

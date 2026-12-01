@@ -25,7 +25,7 @@ if not exist "%SCRIPT%" (
 
 echo.
 echo [1/3] 安裝 / 更新打包所需套件...
-python -m pip install --upgrade pyinstaller customtkinter
+python -m pip install --upgrade pyinstaller customtkinter tkinterdnd2
 if errorlevel 1 (
     echo [錯誤] 套件安裝失敗
     pause
@@ -44,6 +44,7 @@ echo [2/3] 開始打包 (約 1~3 分鐘)...
 python -m PyInstaller --noconfirm --clean --onefile --windowed ^
     --name "%APP_NAME%" ^
     --collect-data customtkinter ^
+    --collect-all tkinterdnd2 ^
     %EXTRA% ^
     "%SCRIPT%"
 if errorlevel 1 (
