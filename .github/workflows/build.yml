@@ -37,8 +37,8 @@ jobs:
         run: |
           set -e
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          PLAT=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)
-          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
+          PLAT=$(ls -d "$SDK"/platforms/android-* | grep -E "android-[0-9]+$" | sort -V | tail -1)
+          BT=$(ls -d "$SDK"/build-tools/* | grep -E "/[0-9.]+$" | sort -V | tail -1)
           echo "使用 $PLAT / $BT"
           rm -rf build_helper && mkdir -p build_helper/classes build_helper/dex
           javac -encoding UTF-8 --release 8 -cp "$PLAT/android.jar" -d build_helper/classes $(find helper/src -name '*.java')
