@@ -21,6 +21,8 @@
   },
   "theme": "dark",
   "lang": "zh",
+  "font_size": "m",
+  "log_height": 90,
   "maximized": false,
-  "geometry": "920x990"
+  "geometry": "920x524"
 }

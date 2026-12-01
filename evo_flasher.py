@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.2.0"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.0"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -102,6 +102,9 @@ QUICK_COMMANDS = [
 ]
 DIRECT_TOOLS = ("adb", "fastboot", "payload-dumper-go")
 HISTORY_LIMIT = 300
+FONT_SCALES = {"s": 0.9, "m": 1.0, "l": 1.2}  # 字體大小：小 / 中 / 大（整個介面一起縮放）
+LOG_MIN_H = 60  # 日誌區最小高度
+TABS_MIN_H = 150  # 拖大日誌區時，上方分頁至少保留的高度
 MONITOR_INTERVAL = 2.5
 
 # 顏色 (淺色, 深色)
@@ -360,6 +363,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.title(f"{APP_TITLE}  v{APP_VERSION}")
         self.set_window_icon()
         self.fit_to_screen()
+        self.font_size = self.settings.get("font_size") if self.settings.get("font_size") in FONT_SCALES else "m"
 
         self.dnd_ok = False
         if HAS_DND:
@@ -497,6 +501,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             backup_parts={p: v.get() for p, v in self.backup_vars.items()},
             theme=ctk.get_appearance_mode().lower(),
             lang=LANG,
+            font_size=self.font_size,
+            log_height=self.log_height,
         )
         try:
             maximized = self.is_maximized()
@@ -662,7 +668,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def setup_ui(self):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
-        self.grid_rowconfigure(5, weight=0, minsize=90 if self.compact else 150)
+        self.grid_rowconfigure(5, weight=0)
+        default_log_h = 90 if self.compact else 150
+        try:
+            self.log_height = max(LOG_MIN_H, int(self.settings.get("log_height", default_log_h)))
+        except (TypeError, ValueError):
+            self.log_height = default_log_h
+        self.log_maximized = False
 
         self.build_header()
         self.build_status_panel()
@@ -698,19 +710,32 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         # 日誌
         log_head = ctk.CTkFrame(self, fg_color="transparent")
-        log_head.grid(row=4, column=0, padx=20, pady=(2, 0), sticky="ew")
+        log_head.grid(row=4, column=0, padx=20, pady=(0, 0), sticky="ew")
         log_head.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(log_head, text=T("執行日誌 (Console Output):"), anchor="w").grid(row=0, column=0, sticky="w")
-        ctk.CTkButton(
-            log_head, text=T("💾 匯出日誌"), width=96, height=24,
-            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.export_log,
-        ).grid(row=0, column=1, padx=4)
-        ctk.CTkButton(
-            log_head, text=T("🧹 清空"), width=70, height=24,
-            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.clear_log,
-        ).grid(row=0, column=2)
+        # 分割線：上下拖曳調整日誌區大小
+        self.log_sash = ctk.CTkFrame(log_head, height=8, corner_radius=0, fg_color="transparent", cursor="sb_v_double_arrow")
+        self.log_sash.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 2))
+        grip = ctk.CTkFrame(self.log_sash, height=4, width=60, corner_radius=2, fg_color=("#9CA3AF", "#4B5563"),
+                            cursor="sb_v_double_arrow")
+        grip.place(relx=0.5, rely=0.5, anchor="center")
+        for w in (self.log_sash, grip):
+            w.bind("<ButtonPress-1>", self._sash_press)
+            w.bind("<B1-Motion>", self._sash_drag)
+            w.bind("<ButtonRelease-1>", lambda _e: self.save_settings())
+            w.bind("<Double-Button-1>", lambda _e: self.toggle_log_maximize())
+        ctk.CTkLabel(log_head, text=T("執行日誌 (Console Output):"), anchor="w").grid(row=1, column=0, sticky="w")
+        small = dict(height=24, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER)
+        ctk.CTkButton(log_head, text=T("➕ 加大"), width=64, command=lambda: self.resize_log(+80), **small).grid(
+            row=1, column=1, padx=(4, 0))
+        ctk.CTkButton(log_head, text=T("➖ 縮小"), width=64, command=lambda: self.resize_log(-80), **small).grid(
+            row=1, column=2, padx=(4, 0))
+        self.btn_log_max = ctk.CTkButton(log_head, text=T("⛶ 最大化"), width=80, command=self.toggle_log_maximize, **small)
+        self.btn_log_max.grid(row=1, column=3, padx=(4, 0))
+        ctk.CTkButton(log_head, text=T("💾 匯出日誌"), width=96, command=self.export_log, **small).grid(
+            row=1, column=4, padx=4)
+        ctk.CTkButton(log_head, text=T("🧹 清空"), width=70, command=self.clear_log, **small).grid(row=1, column=5)
 
-        self.log_box = ctk.CTkTextbox(self, height=90 if self.compact else 150, font=ctk.CTkFont(family="Consolas", size=13))
+        self.log_box = ctk.CTkTextbox(self, height=self.log_height, font=ctk.CTkFont(family="Consolas", size=13))
         self.log_box.grid(row=5, column=0, padx=20, pady=(4, 4), sticky="nsew")
 
         self.setup_command_bar()
@@ -735,19 +760,27 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not self.compact:  # 小螢幕省略副標題，把空間留給操作區
             ctk.CTkLabel(
                 head,
-                text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列"),
-                text_color=C_ACCENT,
-            ).grid(row=1, column=0, sticky="w")
+                text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列")
+                + f"  ·  v{APP_VERSION}",
+                text_color=C_ACCENT, anchor="w",
+            ).grid(row=1, column=0, columnspan=2, sticky="w")
 
         right = ctk.CTkFrame(head, fg_color="transparent")
-        right.grid(row=0, column=1, rowspan=2, sticky="e")
-        ctk.CTkLabel(right, text=f"v{APP_VERSION}", text_color=C_MUTED).pack(side="left", padx=(0, 6))
+        right.grid(row=0, column=1, sticky="e")
+        if self.compact:
+            ctk.CTkLabel(right, text=f"v{APP_VERSION}", text_color=C_MUTED).pack(side="left", padx=(0, 6))
         self.btn_update = ctk.CTkButton(
             right, text=T("🔄 檢查更新"), width=100, height=28,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
             command=lambda: self.check_for_update(silent=False),
         )
         self.btn_update.pack(side="left", padx=2)
+        ctk.CTkLabel(right, text=T("字體"), text_color=C_MUTED).pack(side="left", padx=(6, 2))
+        self.font_seg = ctk.CTkSegmentedButton(
+            right, values=[T("小"), T("中"), T("大")], height=28, command=self.change_font_size,
+        )
+        self.font_seg.set({"s": T("小"), "l": T("大")}.get(self.font_size, T("中")))
+        self.font_seg.pack(side="left", padx=(0, 4))
         self.btn_theme = ctk.CTkButton(
             right, text="☀️" if ctk.get_appearance_mode() == "Dark" else "🌙", width=36, height=28,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.toggle_theme,
@@ -1056,10 +1089,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except tk.TclError:
             pass
         style.configure("Flasher.Treeview", background=bg, fieldbackground=bg, foreground=fg,
-                        rowheight=int(26 * scale), borderwidth=0, font=(family, 10))
+                        rowheight=int(26 * scale), borderwidth=0, font=(family, round(10 * FONT_SCALES[self.font_size])))
         style.map("Flasher.Treeview", background=[("selected", "#2563EB")], foreground=[("selected", "#FFFFFF")])
         style.configure("Flasher.Treeview.Heading", background=head_bg, foreground=head_fg, relief="flat",
-                        font=(family, 10, "bold"), padding=(6, int(4 * scale)))
+                        font=(family, round(10 * FONT_SCALES[self.font_size]), "bold"), padding=(6, int(4 * scale)))
         style.map("Flasher.Treeview.Heading", background=[("active", "#4B5563" if dark else "#D1D5DB")])
         style.layout("Flasher.Treeview", [("Flasher.Treeview.treearea", {"sticky": "nswe"})])
         if hasattr(self, "app_tree"):
@@ -1123,6 +1156,71 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         open_path(d)
 
     # ------------------------------------------------------------------ 主題 / 語言
+    # ------------------------------------------------------------------ 日誌區大小
+    def _scale(self):
+        try:
+            return ctk.ScalingTracker.get_widget_scaling(self) or 1.0
+        except Exception:
+            return 1.0
+
+    def log_max_height(self):
+        """日誌區能加大到多少：上方分頁至少留 TABS_MIN_H"""
+        self.update_idletasks()
+        tabs_h = self.tabs.winfo_height() / self._scale()
+        cur = self.log_box.winfo_height() / self._scale()
+        return max(LOG_MIN_H, int(cur + tabs_h - TABS_MIN_H))
+
+    def set_log_height(self, h, save=True):
+        if self.log_maximized:
+            self.toggle_log_maximize()
+        h = int(max(LOG_MIN_H, min(h, self.log_max_height())))
+        self.log_height = h
+        self.log_box.configure(height=h)
+        if save:
+            self.save_settings()
+
+    def resize_log(self, delta):
+        self.set_log_height(self.log_height + delta)
+
+    def _sash_press(self, event):
+        if self.log_maximized:
+            self.toggle_log_maximize()
+        self._sash_start = (event.y_root, self.log_box.winfo_height() / self._scale(), self.log_max_height())
+
+    def _sash_drag(self, event):
+        start = getattr(self, "_sash_start", None)
+        if not start:
+            return
+        y0, h0, hmax = start
+        h = int(max(LOG_MIN_H, min(h0 - (event.y_root - y0) / self._scale(), hmax)))
+        if h != self.log_height:
+            self.log_height = h
+            self.log_box.configure(height=h)
+
+    def toggle_log_maximize(self):
+        """日誌區最大化：暫時收起上方的分頁，再按一次還原"""
+        self.log_maximized = not self.log_maximized
+        if self.log_maximized:
+            self.tabs.grid_remove()
+            self.grid_rowconfigure(2, weight=0)
+            self.grid_rowconfigure(5, weight=1)
+            self.btn_log_max.configure(text=T("🗗 還原"))
+        else:
+            self.tabs.grid()
+            self.grid_rowconfigure(2, weight=1)
+            self.grid_rowconfigure(5, weight=0)
+            self.log_box.configure(height=self.log_height)
+            self.btn_log_max.configure(text=T("⛶ 最大化"))
+        self.log_box.see("end")
+
+    # ------------------------------------------------------------------ 字體大小
+    def change_font_size(self, choice):
+        key = {T("小"): "s", T("中"): "m", T("大"): "l"}.get(choice, "m")
+        self.font_size = key
+        ctk.set_widget_scaling(FONT_SCALES[key])
+        self.after(50, self.apply_listbox_theme)
+        self.save_settings()
+
     def toggle_theme(self):
         new = "Light" if ctk.get_appearance_mode() == "Dark" else "Dark"
         ctk.set_appearance_mode(new)
@@ -3186,6 +3284,7 @@ def main():
     theme = settings.get("theme", "dark")
     ctk.set_appearance_mode("Light" if theme == "light" else "Dark")
     ctk.set_default_color_theme("blue")
+    ctk.set_widget_scaling(FONT_SCALES.get(settings.get("font_size"), 1.0))
     app = FlasherApp(settings)
     app.mainloop()
 
@@ -3564,6 +3663,14 @@ EN = {
     "⚠️ 無法推送小程式到手機：{e}": "⚠️ Couldn't push the helper to the phone: {e}",
     "⚠️ 手機端小程式執行失敗，App 名稱改用套件名稱顯示：{e}": "⚠️ Phone helper failed, showing package names instead: {e}",
     "📋 已複製 {n} 個套件名稱": "📋 Copied {n} package name(s)",
+    "字體": "Font",
+    "小": "S",
+    "中": "M",
+    "大": "L",
+    "➕ 加大": "➕ Larger",
+    "➖ 縮小": "➖ Smaller",
+    "⛶ 最大化": "⛶ Maximize",
+    "🗗 還原": "🗗 Restore",
 }
 
 
