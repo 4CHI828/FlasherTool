@@ -21,7 +21,7 @@ import webbrowser
 import zipfile
 from collections import deque
 from datetime import datetime
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
@@ -240,6 +240,95 @@ def parse_getvar_all(text):
     return vars_
 
 
+HELPER_JAR = "flasher_helper.jar"
+HELPER_REMOTE = "/data/local/tmp/flasher_helper.jar"
+OLD_INSTALL_MS = 1262304000000  # 2010-01-01：系統 App 常顯示 1970/2009 這種假日期，視為未知
+
+
+def find_helper_jar():
+    """手機端小程式：EXE 內建 → 程式旁 helper/ → 程式旁"""
+    for p in (resource_path(HELPER_JAR), os.path.join(get_exe_dir(), "helper", HELPER_JAR),
+              os.path.join(get_exe_dir(), HELPER_JAR)):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def parse_app_lister(text):
+    """解析 AppLister 輸出；格式不對回傳 None"""
+    apps = {}
+    started = False
+    for line in text.splitlines():
+        if line.startswith("FLASHER_APPS"):
+            started = True
+            continue
+        if line.startswith("FLASHER_END"):
+            break
+        if not started:
+            continue
+        f = line.rstrip("\r").split("\t")
+        if len(f) < 9:
+            continue
+
+        def num(x):
+            try:
+                return int(x)
+            except ValueError:
+                return 0
+
+        apps[f[0]] = {
+            "pkg": f[0], "label": f[1] or f[0], "version": f[2], "code": num(f[3]),
+            "system": f[4] == "1", "enabled": f[5] == "1",
+            "installed": num(f[6]), "updated": num(f[7]), "size": num(f[8]),
+        }
+    return apps if started else None
+
+
+def parse_dumpsys_packages(text):
+    """備用：從 dumpsys package packages 取版本與安裝時間（沒有 App 名稱與大小）"""
+    info = {}
+    cur = None
+    for line in text.splitlines():
+        m = re.match(r"^\s{2}Package \[([^\]]+)\]", line)
+        if m:
+            cur = info.setdefault(m.group(1), {})
+            continue
+        if cur is None:
+            continue
+        t = line.strip()
+        for key, name in (("versionName=", "version"), ("firstInstallTime=", "installed"),
+                          ("lastUpdateTime=", "updated")):
+            if t.startswith(key) and name not in cur:
+                val = t[len(key):].strip()
+                if name == "version":
+                    cur[name] = val
+                else:
+                    try:
+                        cur[name] = int(datetime.strptime(val, "%Y-%m-%d %H:%M:%S").timestamp() * 1000)
+                    except ValueError:
+                        pass
+    return info
+
+
+def human_size(n):
+    if not n:
+        return "—"
+    if n >= 1024 ** 3:
+        return f"{n / 1024 ** 3:.2f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / 1024 ** 2:.1f} MB"
+    return f"{max(1, n // 1024)} KB"
+
+
+def ms_date(ms):
+    if not ms or ms < OLD_INSTALL_MS:
+        return "—"
+    try:
+        return datetime.fromtimestamp(ms / 1000).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return "—"
+
+
 def parse_adb_devices(text):
     """回傳 [(serial, state)]"""
     out = []
@@ -297,7 +386,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._busy = 0
         self._busy_lock = threading.Lock()
         self._closing = False
-        self._packages = []
+        self._apps = {}  # 套件名稱 → App 資訊
+        self._app_sort = ("label", False)
+        self._label_cache = self._load_label_cache()
         self.record_proc = None
         self.logcat_win = None
 
@@ -905,9 +996,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                       fg_color="#10B981", hover_color="#059669").grid(row=0, column=0, padx=(0, 4))
         ctk.CTkButton(bar, text=T("🔄 重新整理清單"), width=120, command=self.refresh_packages).grid(row=0, column=1, padx=4)
         ctk.CTkCheckBox(bar, text=T("顯示系統 App"), variable=self.show_system_apps,
-                        command=self.refresh_packages).grid(row=0, column=2, padx=8)
+                        command=self.apply_app_filter).grid(row=0, column=2, padx=8)
         # 不綁 textvariable，否則 CTkEntry 不會顯示提示文字
-        ent = ctk.CTkEntry(bar, placeholder_text=T("🔎 搜尋套件名稱..."))
+        ent = ctk.CTkEntry(bar, placeholder_text=T("🔎 搜尋 App 名稱或套件名稱..."))
         ent.grid(row=0, column=3, padx=4, sticky="ew")
         ent.bind("<KeyRelease>", lambda _e: self.app_filter.set(ent.get()))
         self.app_filter.trace_add("write", lambda *_: self.apply_app_filter())
@@ -916,14 +1007,27 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         lf.grid(row=1, column=0, padx=8, pady=2, sticky="nsew")
         lf.grid_columnconfigure(0, weight=1)
         lf.grid_rowconfigure(0, weight=1)
-        self.app_list = tk.Listbox(
-            lf, selectmode="extended", activestyle="none", borderwidth=0, highlightthickness=0,
-            font=("Consolas", 12),
+        self.app_columns = [
+            ("label", T("App 名稱"), 200, "w"),
+            ("pkg", T("套件名稱"), 230, "w"),
+            ("version", T("版本"), 100, "w"),
+            ("size", T("APK 大小"), 80, "e"),
+            ("installed", T("安裝日期"), 90, "center"),
+            ("type", T("類型"), 95, "center"),
+        ]
+        self.app_tree = ttk.Treeview(
+            lf, columns=[c[0] for c in self.app_columns], show="headings",
+            selectmode="extended", style="Flasher.Treeview",
         )
-        self.app_list.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=8)
-        sb = ctk.CTkScrollbar(lf, command=self.app_list.yview)
+        for key, title, width, anchor in self.app_columns:
+            self.app_tree.heading(key, text=title, command=lambda k=key: self.sort_apps_by(k))
+            self.app_tree.column(key, width=width, minwidth=50, anchor=anchor, stretch=key in ("label", "pkg"))
+        self.app_tree.grid(row=0, column=0, sticky="nsew", padx=(8, 0), pady=8)
+        sb = ctk.CTkScrollbar(lf, command=self.app_tree.yview)
         sb.grid(row=0, column=1, sticky="ns", pady=8)
-        self.app_list.configure(yscrollcommand=sb.set)
+        self.app_tree.configure(yscrollcommand=sb.set)
+        self.app_tree.bind("<Control-c>", self.copy_selected_packages)
+        self.app_tree.bind("<Control-a>", lambda _e: (self.app_tree.selection_set(self.app_tree.get_children()), "break")[1])
         self.apply_listbox_theme()
 
         bottom = ctk.CTkFrame(tab, fg_color="transparent")
@@ -937,13 +1041,29 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                       fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=2, padx=(4, 0))
 
     def apply_listbox_theme(self):
+        """App 表格 (ttk.Treeview) 跟著深淺色與縮放比例調整"""
         dark = ctk.get_appearance_mode() == "Dark"
-        self.app_list.configure(
-            bg="#1F2937" if dark else "#F9FAFB",
-            fg="#E5E7EB" if dark else "#111827",
-            selectbackground="#2563EB",
-            selectforeground="#FFFFFF",
-        )
+        try:
+            scale = ctk.ScalingTracker.get_widget_scaling(self)
+        except Exception:
+            scale = 1.0
+        bg, fg = ("#1F2937", "#E5E7EB") if dark else ("#F9FAFB", "#111827")
+        head_bg, head_fg = ("#374151", "#F3F4F6") if dark else ("#E5E7EB", "#111827")
+        family = "Microsoft JhengHei UI" if IS_WIN else "TkDefaultFont"
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Flasher.Treeview", background=bg, fieldbackground=bg, foreground=fg,
+                        rowheight=int(26 * scale), borderwidth=0, font=(family, 10))
+        style.map("Flasher.Treeview", background=[("selected", "#2563EB")], foreground=[("selected", "#FFFFFF")])
+        style.configure("Flasher.Treeview.Heading", background=head_bg, foreground=head_fg, relief="flat",
+                        font=(family, 10, "bold"), padding=(6, int(4 * scale)))
+        style.map("Flasher.Treeview.Heading", background=[("active", "#4B5563" if dark else "#D1D5DB")])
+        style.layout("Flasher.Treeview", [("Flasher.Treeview.treearea", {"sticky": "nswe"})])
+        if hasattr(self, "app_tree"):
+            self.app_tree.tag_configure("disabled", foreground="#6B7280" if dark else "#9CA3AF")
 
     def setup_command_bar(self):
         bar = ctk.CTkFrame(self)
@@ -2153,43 +2273,155 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         threading.Thread(target=task, daemon=True).start()
 
+    # ---- App 名稱快取（沒有手機端小程式時，至少顯示以前查過的名稱）
+    def _label_cache_path(self):
+        return os.path.join(get_exe_dir(), "app_names_cache.json")
+
+    def _load_label_cache(self):
+        try:
+            with open(self._label_cache_path(), encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_label_cache(self):
+        try:
+            with open(self._label_cache_path(), "w", encoding="utf-8") as f:
+                json.dump(self._label_cache, f, ensure_ascii=False, indent=0, sort_keys=True)
+        except Exception:
+            pass
+
     def refresh_packages(self):
         if self.dev_mode != "adb":
             self.app_count.configure(text=T("需要開機進系統並開啟 USB 偵錯"))
             return
-        show_sys = self.show_system_apps.get()
         self.app_count.configure(text=T("載入中..."))
 
         def task():
             try:
-                args = ["shell", "pm", "list", "packages"] + ([] if show_sys else ["-3"])
-                out = self.run_capture(self.adb(*args), timeout=60).stdout or ""
-                pkgs = sorted(
-                    ln.strip()[len("package:"):] for ln in out.splitlines() if ln.strip().startswith("package:")
-                )
-                self.ui(self._set_packages, pkgs)
+                apps = self._load_apps_helper()
+                if apps is None:
+                    apps = self._load_apps_fallback()
+                else:
+                    self._label_cache.update({p: a["label"] for p, a in apps.items() if a["label"] != p})
+                    self._save_label_cache()
+                self.ui(self._set_apps, apps)
             except Exception as e:
                 self.tlog(T("❌ 讀取 App 清單失敗：{e}", e=e))
+                self.ui(lambda: self.app_count.configure(text=T("❌ 讀取 App 清單失敗：{e}", e=e)))
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _set_packages(self, pkgs):
-        self._packages = pkgs
+    def _load_apps_helper(self):
+        """推送小程式到手機並執行，一次取得所有 App 的名稱、版本、大小、安裝日期"""
+        jar = find_helper_jar()
+        if not jar:
+            self.tlog(T("⚠️ 找不到 {f}，App 名稱改用套件名稱顯示", f=HELPER_JAR))
+            return None
+        r = self.run_capture(self.adb("push", jar, HELPER_REMOTE), timeout=60)
+        if r.returncode != 0:
+            self.tlog(T("⚠️ 無法推送小程式到手機：{e}", e=self.proc_output(r)))
+            return None
+        r = self.run_capture(
+            self.adb("shell", f"CLASSPATH={HELPER_REMOTE} app_process / flasher.AppLister"), timeout=180
+        )
+        apps = parse_app_lister(r.stdout or "")
+        if not apps:
+            err = (self.proc_output(r) or "").strip().splitlines()
+            self.tlog(T("⚠️ 手機端小程式執行失敗，App 名稱改用套件名稱顯示：{e}", e=err[-1] if err else r.returncode))
+            return None
+        return apps
+
+    def _load_apps_fallback(self):
+        out = self.run_capture(self.adb("shell", "pm", "list", "packages"), timeout=60).stdout or ""
+        third = self.run_capture(self.adb("shell", "pm", "list", "packages", "-3"), timeout=60).stdout or ""
+        disabled = self.run_capture(self.adb("shell", "pm", "list", "packages", "-d"), timeout=60).stdout or ""
+
+        def pkgs(text):
+            return {ln.strip()[len("package:"):] for ln in text.splitlines() if ln.strip().startswith("package:")}
+
+        third, disabled = pkgs(third), pkgs(disabled)
+        try:
+            extra = parse_dumpsys_packages(
+                self.run_capture(self.adb("shell", "dumpsys", "package", "packages"), timeout=120).stdout or ""
+            )
+        except Exception:
+            extra = {}
+        apps = {}
+        for p in pkgs(out):
+            e = extra.get(p, {})
+            apps[p] = {
+                "pkg": p, "label": self._label_cache.get(p, p), "version": e.get("version", ""), "code": 0,
+                "system": p not in third, "enabled": p not in disabled,
+                "installed": e.get("installed", 0), "updated": e.get("updated", 0), "size": 0,
+            }
+        return apps
+
+    def _set_apps(self, apps):
+        self._apps = apps
         self.apply_app_filter()
 
+    def sort_apps_by(self, key):
+        cur, desc = self._app_sort
+        self._app_sort = (key, not desc if key == cur else key in ("size", "installed"))
+        self.apply_app_filter()
+
+    def _app_sort_value(self, a, key):
+        if key == "type":
+            return (a["system"], a["label"].lower())
+        if key in ("size", "installed"):
+            return a[key]
+        if key == "version":
+            return a["code"] or a["version"]
+        return str(a[key]).lower()
+
     def apply_app_filter(self):
-        if not hasattr(self, "app_list"):
+        if not hasattr(self, "app_tree"):
             return
         key = self.app_filter.get().strip().lower()
-        shown = [p for p in self._packages if key in p.lower()]
-        self.app_list.delete(0, "end")
-        for p in shown:
-            self.app_list.insert("end", p)
-        if self._packages:
-            self.app_count.configure(text=T("共 {n} 個 App，顯示 {s} 個", n=len(self._packages), s=len(shown)))
+        show_sys = self.show_system_apps.get()
+        pool = [a for a in self._apps.values() if show_sys or not a["system"]]
+        shown = [a for a in pool if key in a["label"].lower() or key in a["pkg"].lower()]
+        sort_key, desc = self._app_sort
+        try:
+            shown.sort(key=lambda a: self._app_sort_value(a, sort_key), reverse=desc)
+        except TypeError:
+            shown.sort(key=lambda a: str(self._app_sort_value(a, sort_key)), reverse=desc)
+
+        selected = set(self.app_tree.selection())
+        self.app_tree.delete(*self.app_tree.get_children())
+        for a in shown:
+            kind = T("系統") if a["system"] else T("使用者")
+            if not a["enabled"]:
+                kind += T("・停用")
+            self.app_tree.insert(
+                "", "end", iid=a["pkg"], tags=() if a["enabled"] else ("disabled",),
+                values=(a["label"], a["pkg"], a["version"] or "—", human_size(a["size"]), ms_date(a["installed"]), kind),
+            )
+        keep = [p for p in selected if self.app_tree.exists(p)]
+        if keep:
+            self.app_tree.selection_set(keep)
+        for k, title, _w, _a in self.app_columns:
+            arrow = (" ▼" if desc else " ▲") if k == sort_key else ""
+            self.app_tree.heading(k, text=title + arrow)
+        if self._apps:
+            self.app_count.configure(text=T("共 {n} 個 App，顯示 {s} 個", n=len(pool), s=len(shown)))
 
     def selected_packages(self):
-        return [self.app_list.get(i) for i in self.app_list.curselection()]
+        return list(self.app_tree.selection())
+
+    def app_display_name(self, pkg):
+        a = self._apps.get(pkg)
+        return f"{a['label']} ({pkg})" if a and a["label"] != pkg else pkg
+
+    def copy_selected_packages(self, _event=None):
+        pkgs = self.selected_packages()
+        if pkgs:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(pkgs))
+            self.log(T("📋 已複製 {n} 個套件名稱", n=len(pkgs)))
+        return "break"
 
     def backup_selected_apps(self):
         pkgs = self.selected_packages()
@@ -2240,8 +2472,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             return
         if not self.require_mode(("adb",), T("移除 App")):
             return
-        names = "\n".join(pkgs[:15]) + ("\n…" if len(pkgs) > 15 else "")
-        warn = T("\n\n⚠️ 移除系統 App 可能造成系統異常，請確定你知道它的用途。") if self.show_system_apps.get() else ""
+        names = "\n".join(self.app_display_name(p) for p in pkgs[:15]) + ("\n…" if len(pkgs) > 15 else "")
+        has_sys = any(self._apps.get(p, {}).get("system") for p in pkgs)
+        warn = T("\n\n⚠️ 移除系統 App 可能造成系統異常，請確定你知道它的用途。") if has_sys else ""
         if not messagebox.askyesno(
             T("移除 App"), T("確定要移除以下 {n} 個 App 嗎？\n\n{p}{w}", n=len(pkgs), p=names, w=warn), icon="warning"
         ):
@@ -3319,6 +3552,18 @@ EN = {
     "🔧 ADB 工具目錄: {d}": "🔧 ADB tools folder: {d}",
     "📂 目前工作目錄: {d}": "📂 Working folder: {d}",
     "💡 歡迎使用 Android 刷機與 Root 工具箱！": "💡 Welcome to the Android flashing & root toolbox!",
+    "🔎 搜尋 App 名稱或套件名稱...": "🔎 Search app name or package...",
+    "App 名稱": "App name",
+    "套件名稱": "Package",
+    "APK 大小": "APK size",
+    "安裝日期": "Installed",
+    "類型": "Type",
+    "使用者": "User",
+    "・停用": " · disabled",
+    "⚠️ 找不到 {f}，App 名稱改用套件名稱顯示": "⚠️ {f} not found, showing package names instead of app names",
+    "⚠️ 無法推送小程式到手機：{e}": "⚠️ Couldn't push the helper to the phone: {e}",
+    "⚠️ 手機端小程式執行失敗，App 名稱改用套件名稱顯示：{e}": "⚠️ Phone helper failed, showing package names instead: {e}",
+    "📋 已複製 {n} 個套件名稱": "📋 Copied {n} package name(s)",
 }
 
 

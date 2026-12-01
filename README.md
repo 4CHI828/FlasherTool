@@ -20,7 +20,7 @@
 - **機型防呆**：從 ROM 讀取適用機型，跟手機代號不符時警告
 - **分割區備份 / 還原**：刷機前備份 boot、init_boot、vendor_boot、dtbo、vbmeta、recovery（需 Root 或 Recovery），附 SHA-256；可一鍵刷回
 - **槽位管理**：切換 A / B 槽，重新啟動到系統 / Bootloader / Recovery / Fastbootd
-- **App 管理**：安裝 APK（可多選）、列出 App、搜尋、備份 APK、移除
+- **App 管理**：表格顯示 App 名稱、套件名稱、版本、APK 大小、安裝日期、類型，可排序與搜尋；安裝 APK（可多選）、備份 APK、移除（App 名稱由 `helper/flasher_helper.jar` 在手機上讀取，不需要 Root）
 - **截圖 / 錄影 / Logcat**：手機截圖、螢幕錄影，Logcat 檢視器可依等級與關鍵字篩選
 - **拖放檔案**：把 img / zip / apk 拖進視窗，自動判斷放到對應欄位
 - **記住設定**：檔案路徑、Root 分割區、備份勾選、視窗大小下次自動帶入
