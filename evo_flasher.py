@@ -270,13 +270,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         self.title(f"{APP_TITLE}  v{APP_VERSION}")
         self.set_window_icon()
-        screen_h = self.winfo_screenheight()
-        geo = self.settings.get("geometry")
-        if isinstance(geo, str) and re.match(r"^\d+x\d+$", geo):
-            self.geometry(geo)
-        else:
-            self.geometry(f"920x{min(1000, screen_h - 80)}")
-        self.minsize(800, 720)
+        self.fit_to_screen()
 
         self.dnd_ok = False
         if HAS_DND:
@@ -332,6 +326,52 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.cleanup_old_exe()
 
     # ------------------------------------------------------------------ 設定
+    def screen_area(self):
+        """可用螢幕大小（已扣除 Windows 縮放比例，單位與 geometry() 相同）"""
+        try:
+            scale = ctk.ScalingTracker.get_window_scaling(self) or 1.0
+        except Exception:
+            scale = 1.0
+        sw = int(self.winfo_screenwidth() / scale)
+        sh = int(self.winfo_screenheight() / scale)
+        return sw, sh, scale
+
+    def fit_to_screen(self):
+        """依螢幕解析度與縮放比例決定視窗大小，保證不超出螢幕"""
+        sw, sh, scale = self.screen_area()
+        avail_w = max(480, sw - 24)
+        avail_h = max(400, sh - 90)  # 預留工作列與標題列
+        self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
+        w, h = 920, 1000
+        m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+        w = min(max(w, 760), avail_w)
+        h = min(max(h, 560), avail_h)
+        x = max(0, int((sw - w) / 2 * scale))
+        y = max(0, int((sh - 40 - h) / 2 * scale))
+        self.minsize(min(760, avail_w), min(560, avail_h))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        if self.settings.get("maximized"):
+            self.after(100, self.maximize)
+
+    def maximize(self):
+        try:
+            if IS_WIN:
+                self.state("zoomed")
+            else:
+                self.attributes("-zoomed", True)
+        except Exception:
+            pass
+
+    def is_maximized(self):
+        try:
+            if IS_WIN:
+                return self.state() == "zoomed"
+            return bool(self.attributes("-zoomed"))
+        except Exception:
+            return False
+
     def restore_settings(self):
         s = self.settings
         pt = s.get("platform_tools_dir")
@@ -368,8 +408,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             lang=LANG,
         )
         try:
-            if self.state() == "normal":
-                self.settings["geometry"] = f"{self.winfo_width()}x{self.winfo_height()}"
+            maximized = self.is_maximized()
+            self.settings["maximized"] = maximized
+            if not maximized and self.state() == "normal":
+                # winfo_width 是實際像素；存成「未縮放」的大小，否則高 DPI 螢幕每次開啟都會變大
+                w = self._reverse_window_scaling(self.winfo_width())
+                h = self._reverse_window_scaling(self.winfo_height())
+                self.settings["geometry"] = f"{w}x{h}"
         except Exception:
             pass
         try:
@@ -526,12 +571,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def setup_ui(self):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
-        self.grid_rowconfigure(5, weight=0, minsize=150)
+        self.grid_rowconfigure(5, weight=0, minsize=90 if self.compact else 150)
 
         self.build_header()
         self.build_status_panel()
 
-        self.tabs = ctk.CTkTabview(self, height=420)
+        self.tabs = ctk.CTkTabview(self, height=280 if self.compact else 420)
         self.tabs.grid(row=2, column=0, padx=16, pady=(0, 4), sticky="nsew")
         self.tab_flash = self.tabs.add(T("⚡ 刷機"))
         self.tab_tools = self.tabs.add(T("🧰 裝置工具"))
@@ -574,7 +619,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.clear_log,
         ).grid(row=0, column=2)
 
-        self.log_box = ctk.CTkTextbox(self, height=150, font=ctk.CTkFont(family="Consolas", size=13))
+        self.log_box = ctk.CTkTextbox(self, height=90 if self.compact else 150, font=ctk.CTkFont(family="Consolas", size=13))
         self.log_box.grid(row=5, column=0, padx=20, pady=(4, 4), sticky="nsew")
 
         self.setup_command_bar()
@@ -596,11 +641,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkLabel(
             head, text=T("Android 刷機與 Root 工具箱"), font=ctk.CTkFont(size=22, weight="bold")
         ).grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(
-            head,
-            text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列"),
-            text_color=C_ACCENT,
-        ).grid(row=1, column=0, sticky="w")
+        if not self.compact:  # 小螢幕省略副標題，把空間留給操作區
+            ctk.CTkLabel(
+                head,
+                text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列"),
+                text_color=C_ACCENT,
+            ).grid(row=1, column=0, sticky="w")
 
         right = ctk.CTkFrame(head, fg_color="transparent")
         right.grid(row=0, column=1, rowspan=2, sticky="e")
@@ -649,13 +695,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             ("bootloader", "Bootloader"),
             ("build", T("版本")),
         ]
+        self.info_titles = dict(fields)
         for i, (key, title) in enumerate(fields):
             info.grid_columnconfigure(i, weight=1)
-            ctk.CTkLabel(info, text=title, text_color=C_MUTED, font=ctk.CTkFont(size=11)).grid(
-                row=0, column=i, sticky="w", padx=4
-            )
-            lbl = ctk.CTkLabel(info, text="—", font=ctk.CTkFont(size=13, weight="bold"), anchor="w")
-            lbl.grid(row=1, column=i, sticky="w", padx=4)
+            if self.compact:
+                # 小螢幕：標題和數值放同一行，省掉一整列高度
+                lbl = ctk.CTkLabel(info, text=f"{title} —", font=ctk.CTkFont(size=12, weight="bold"), anchor="w")
+                lbl.grid(row=0, column=i, sticky="w", padx=4)
+            else:
+                ctk.CTkLabel(info, text=title, text_color=C_MUTED, font=ctk.CTkFont(size=11)).grid(
+                    row=0, column=i, sticky="w", padx=4
+                )
+                lbl = ctk.CTkLabel(info, text="—", font=ctk.CTkFont(size=13, weight="bold"), anchor="w")
+                lbl.grid(row=1, column=i, sticky="w", padx=4)
             self.info_labels[key] = lbl
 
     def section_label(self, parent, text, row, columnspan=3):
@@ -1173,7 +1225,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 val = {True: T("🔓 已解鎖"), False: T("🔒 已上鎖")}.get(val, "—")
             elif key == "slot" and val:
                 val = val.upper()
-            lbl.configure(text=val or "—")
+            text = val or "—"
+            if self.compact:
+                text = f"{self.info_titles[key]} {text}"
+            lbl.configure(text=text)
         slot = info.get("slot")
         self.slot_title.configure(
             text=T("🔀 槽位管理（需 Fastboot 模式）") + (T("　目前：{s} 槽", s=slot.upper()) if slot else "")

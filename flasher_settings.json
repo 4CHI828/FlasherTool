@@ -1,0 +1,26 @@
+{
+  "platform_tools_dir": "/tmp/t/bin",
+  "paths": {
+    "boot": "",
+    "init_boot": "",
+    "vendor_boot": "",
+    "dtbo": "",
+    "recovery": "",
+    "rom": "",
+    "addon": "",
+    "patched": ""
+  },
+  "root_partition": "boot",
+  "backup_parts": {
+    "boot": true,
+    "init_boot": true,
+    "vendor_boot": false,
+    "dtbo": false,
+    "vbmeta": true,
+    "recovery": false
+  },
+  "theme": "dark",
+  "lang": "zh",
+  "maximized": false,
+  "geometry": "920x990"
+}
