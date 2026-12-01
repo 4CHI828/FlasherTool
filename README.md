@@ -6,6 +6,13 @@
 
 ![刷機小幫手介面截圖](docs/screenshot.png)
 
+<details><summary>更多截圖：裝置工具 / App 管理</summary>
+
+![裝置工具](docs/screenshot-tools.png)
+![App 管理](docs/screenshot-apps.png)
+
+</details>
+
 ## 功能
 
 - **一鍵完整刷機**：刷前置鏡像 → 重啟 Recovery → Sideload ROM → 刷 Magisk / KSU → 開機，需要手動操作時才跳提示
