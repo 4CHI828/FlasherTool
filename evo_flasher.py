@@ -791,7 +791,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         avail_w = max(480, sw - 24)
         avail_h = max(400, sh - 90)  # 預留工作列與標題列
         self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
-        w, h = 920, 980  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
+        w, h = 920, 1100  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
         m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
         if m:
             w, h = int(m.group(1)), int(m.group(2))
