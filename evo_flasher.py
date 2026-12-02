@@ -4481,7 +4481,8 @@ class ApkQueueWindow(ctk.CTkToplevel):
         self.opt_d = ctk.CTkCheckBox(opts, text=T("允許降版安裝 (-d)"))
         self.opt_g = ctk.CTkCheckBox(opts, text=T("自動授予權限 (-g)"))
         self.opt_t = ctk.CTkCheckBox(opts, text=T("允許測試版 (-t)"))
-        for c in (self.opt_d, self.opt_g, self.opt_t):
+        self.opt_v = ctk.CTkCheckBox(opts, text=T("暫時關閉安裝驗證"))
+        for c in (self.opt_d, self.opt_g, self.opt_t, self.opt_v):
             c.pack(side="left", padx=(0, 14))
 
         foot = ctk.CTkFrame(self, fg_color="transparent")
@@ -4662,8 +4663,48 @@ class ApkQueueWindow(ctk.CTkToplevel):
                 pass
         self.app.ui(apply)
 
+    INSTALL_HINTS = {
+        "VERIFICATION_FAILURE": "手機的安裝驗證擋下了這個 APK。小米 / Redmi：開發人員選項 → 開啟「USB 安裝」（需登入小米帳號）並關閉「MIUI/HyperOS 最佳化」；或勾選下方「暫時關閉安裝驗證」再試一次；也可能是 Play 安全防護，到 Play 商店關閉「掃描應用程式」。",
+        "UPDATE_INCOMPATIBLE": "簽章與手機上已安裝的版本不同，需要先解除安裝舊版（資料會一併清除）。",
+        "VERSION_DOWNGRADE": "手機上的版本比較新；勾選「允許降版安裝 (-d)」再試。",
+        "TEST_ONLY": "這是測試版 APK；勾選「允許測試版 (-t)」再試。",
+        "INSUFFICIENT_STORAGE": "手機儲存空間不足。",
+        "NO_MATCHING_ABIS": "APK 的 CPU 架構與手機不符（例如只有 x86 版）。",
+        "OLDER_SDK": "手機的 Android 版本太舊，裝不了這個 APK。",
+        "USER_RESTRICTED": "手機的使用者限制禁止了安裝（小米請開啟「USB 安裝」）。",
+    }
+
+    def verifier_prepare(self):
+        """暫時關閉 ADB 安裝驗證，回傳原本的設定值供還原"""
+        app = self.app
+        saved = {}
+        for key in ("verifier_verify_adb_installs", "package_verifier_enable"):
+            r = app.run_capture(app.adb("shell", "settings", "get", "global", key), timeout=15)
+            saved[key] = (r.stdout or "").strip()
+            app.run_capture(app.adb("shell", "settings", "put", "global", key, "0"), timeout=15)
+        app.tlog(T("🛡️ 已暫時關閉安裝驗證（裝完會還原）"))
+        return saved
+
+    def verifier_restore(self, saved):
+        app = self.app
+        for key, val in saved.items():
+            try:
+                if val in ("", "null"):
+                    app.run_capture(app.adb("shell", "settings", "delete", "global", key), timeout=15)
+                else:
+                    app.run_capture(app.adb("shell", "settings", "put", "global", key, val), timeout=15)
+            except Exception:
+                pass
+        app.tlog(T("🛡️ 已還原安裝驗證設定"))
+
     def worker(self, flags):
         app = self.app
+        saved_verifier = None
+        if self.opt_v.get():
+            try:
+                saved_verifier = self.verifier_prepare()
+            except Exception as e:
+                app.tlog(T("⚠️ 無法關閉安裝驗證：{e}", e=e))
         todo = [it for it in self.items if it["status"] == "wait"]
         ok = fail = 0
         self.done_bytes = 0
@@ -4694,11 +4735,17 @@ class ApkQueueWindow(ctk.CTkToplevel):
                     fail += 1
                     m = re.search(r"INSTALL_[A-Z_]+|Failure \[([^\]]+)\]", out or "")
                     self._set(it, "fail", (m.group(0) if m else T("失敗")).replace("INSTALL_FAILED_", ""))
+                    for k, hint in self.INSTALL_HINTS.items():
+                        if k in (out or ""):
+                            app.tlog("💡 " + T(hint))
+                            break
                 app.tlog(T("⏱ 用時 {t}，平均速度 {s}", t=fmt_duration(dt), s=fmt_speed(it["size"] / max(dt, 0.001))))
             except Exception as e:
                 fail += 1
                 app.tlog(T("❌ 安裝失敗：{e}", e=e))
                 self._set(it, "fail", T("失敗"))
+        if saved_verifier is not None:
+            self.verifier_restore(saved_verifier)
         self.tracker.finish()
         app.tprogress(100, T("✅ 安裝完成"), self.tracker)
         app.tlog(T("📦 安裝完成：成功 {o} / 共 {n}　{line}", o=ok, n=ok + fail, line=self.tracker.line()))
@@ -4972,6 +5019,18 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "暫時關閉安裝驗證": "Temporarily disable install verification",
+    "🛡️ 已暫時關閉安裝驗證（裝完會還原）": "🛡️ Install verification turned off temporarily (restored afterwards)",
+    "🛡️ 已還原安裝驗證設定": "🛡️ Install verification settings restored",
+    "⚠️ 無法關閉安裝驗證：{e}": "⚠️ Could not turn off install verification: {e}",
+    "手機的安裝驗證擋下了這個 APK。小米 / Redmi：開發人員選項 → 開啟「USB 安裝」（需登入小米帳號）並關閉「MIUI/HyperOS 最佳化」；或勾選下方「暫時關閉安裝驗證」再試一次；也可能是 Play 安全防護，到 Play 商店關閉「掃描應用程式」。": "The phone's install verification blocked this APK. Xiaomi / Redmi: Developer options → turn on \"Install via USB\" (needs a Mi account) and turn off \"MIUI/HyperOS optimization\"; or tick \"Temporarily disable install verification\" below and retry; it can also be Play Protect — turn off \"Scan apps\" in the Play Store.",
+    "簽章與手機上已安裝的版本不同，需要先解除安裝舊版（資料會一併清除）。": "The signature differs from the installed version; uninstall the old one first (its data will be erased).",
+    "手機上的版本比較新；勾選「允許降版安裝 (-d)」再試。": "The phone has a newer version; tick \"Allow downgrade (-d)\" and retry.",
+    "這是測試版 APK；勾選「允許測試版 (-t)」再試。": "This is a test-only APK; tick \"Allow test packages (-t)\" and retry.",
+    "手機儲存空間不足。": "Not enough storage on the phone.",
+    "APK 的 CPU 架構與手機不符（例如只有 x86 版）。": "The APK's CPU architecture does not match the phone (e.g. x86 only).",
+    "手機的 Android 版本太舊，裝不了這個 APK。": "The phone's Android version is too old for this APK.",
+    "手機的使用者限制禁止了安裝（小米請開啟「USB 安裝」）。": "A user restriction on the phone blocks installs (Xiaomi: turn on \"Install via USB\").",
     "⏱ 用時 {t}，平均速度 {s}": "⏱ Took {t}, average {s}",
     "批次安裝 APK": "Batch install APK",
     "➕ 加入 APK（可多選）": "➕ Add APKs (multi-select)",
