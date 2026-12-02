@@ -1489,7 +1489,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._btn(ck, T("🔍 檢查 ADB 連線與版本"), self.check_adb, "#3B8ED0", None, 1, 1)
         self._btn(ck, T("🔌 檢查 / 安裝 USB 驅動（偵測不到手機時）"), self.check_usb_driver, "#7C3AED", None, 2, 0, colspan=2)
         self._btn(ck, T("🔄 重新掃描裝置 / 從 Windows Update 找驅動"), self.rescan_usb_devices, "#6D28D9", None, 3, 0, colspan=2)
-        self._btn(ck, T("📦 安裝小米 / 其他品牌驅動（選驅動資料夾）"), self.install_driver_folder, "#5B21B6", None, 4, 0, colspan=2)
+        self._btn(ck, T("📦 安裝小米驅動（xiaomi_usb_driver.rar）/ 其他品牌選資料夾"), self.install_driver_folder, "#5B21B6", None, 4, 0, colspan=2)
         ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=5, column=0)
 
     def build_apps_tab(self, tab):
@@ -2723,7 +2723,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         "小米手機的驅動提示：\n"
         "• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n"
         "• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n"
-        "• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），再按「📦 安裝小米 / 其他品牌驅動」選它的 Driver 資料夾"
+        "• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），或把 xiaomi_usb_driver.rar 放在程式資料夾，再按「📦 安裝小米驅動」"
     )
 
     def run_elevated(self, command, name="elevated"):
@@ -2756,13 +2756,82 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         r"C:\Program Files (x86)\XiaoMiFlash\Driver",
     )
 
+    XIAOMI_DRIVER_ARCHIVES = ("xiaomi_usb_driver.rar", "xiaomi_usb_driver.zip", "xiaomi_usb_driver.7z")
+
+    def find_xiaomi_archive(self):
+        """程式資料夾裡有沒有放小米驅動壓縮檔 (xiaomi_usb_driver.rar)"""
+        for name in self.XIAOMI_DRIVER_ARCHIVES:
+            path = os.path.join(get_exe_dir(), name)
+            if os.path.isfile(path):
+                return path
+        return ""
+
+    def extract_archive(self, archive, dest):
+        """解壓縮 zip / rar / 7z 到 dest；回傳 (是否成功, 說明)。rar 需要 7-Zip、WinRAR 或 Windows 內建 tar"""
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest, exist_ok=True)
+        if archive.lower().endswith(".zip"):
+            try:
+                with zipfile.ZipFile(archive) as zf:
+                    zf.extractall(dest)
+                return True, "zipfile"
+            except Exception as e:
+                return False, str(e)
+        pf = [os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")]
+        candidates = []
+        for exe in ("7z", "7za", "7zr"):
+            w = shutil.which(exe)
+            if w:
+                candidates.append(("7z", [w, "x", "-y", f"-o{dest}", archive]))
+        for base in pf:
+            candidates.append(("7-Zip", [os.path.join(base, "7-Zip", "7z.exe"), "x", "-y", f"-o{dest}", archive]))
+        for base in pf:
+            candidates.append(("UnRAR", [os.path.join(base, "WinRAR", "UnRAR.exe"), "x", "-y", archive, dest + os.sep]))
+            candidates.append(("WinRAR", [os.path.join(base, "WinRAR", "WinRAR.exe"), "x", "-y", "-ibck", archive, dest + os.sep]))
+        w = shutil.which("unrar")
+        if w:
+            candidates.append(("unrar", [w, "x", "-y", archive, dest + os.sep]))
+        w = shutil.which("tar") or shutil.which("bsdtar")
+        if w:
+            candidates.append(("tar", [w, "-xf", archive, "-C", dest]))
+        last = T("找不到可以解壓縮的工具")
+        for name, cmd in candidates:
+            if os.path.isabs(cmd[0]) and not os.path.isfile(cmd[0]):
+                continue
+            try:
+                r = self.run_capture(cmd, timeout=180)
+            except Exception as e:
+                last = f"{name}: {e}"
+                continue
+            has_inf = any(n.lower().endswith(".inf") for _r, _d, fs in os.walk(dest) for n in fs)
+            if r.returncode == 0 and has_inf:
+                return True, name
+            last = f"{name}: {(r.stderr or r.stdout or '').strip()[:200] or r.returncode}"
+        return False, last
+
     def install_driver_folder(self):
-        """安裝使用者提供的原廠驅動資料夾 (例如 Mi Flash 附的 Driver 資料夾)：pnputil /add-driver <資料夾>\\*.inf /subdirs /install"""
+        """安裝原廠驅動：優先用程式資料夾的 xiaomi_usb_driver.rar；其次 Mi Flash 的 Driver 資料夾；最後讓使用者自己選資料夾"""
         if not IS_WIN:
             messagebox.showinfo(T("USB 驅動"), T("USB 驅動只有 Windows 需要處理。\nLinux / macOS 通常免驅動，Linux 若偵測不到請設定 udev 規則。"))
             return
         if self.is_busy():
             messagebox.showinfo(T("USB 驅動"), T("目前有程序在執行，請稍後再試。"))
+            return
+        archive = self.find_xiaomi_archive()
+        if archive:
+            def task_archive():
+                with self.busy():
+                    self.tlog(T("\n=== 安裝小米 USB 驅動 ==="))
+                    dest = os.path.join(get_exe_dir(), "drivers", "xiaomi_usb_driver")
+                    self.tlog(T("📦 解壓縮 {a}", a=archive))
+                    ok, info = self.extract_archive(archive, dest)
+                    if not ok:
+                        self.tlog(T("❌ 解壓縮失敗：{e}", e=info))
+                        self.tlog(T("   rar 需要安裝 7-Zip 或 WinRAR（Windows 內建的 tar 有時也能解）。也可以自己解壓縮後，再按這顆按鈕選那個資料夾。"))
+                        return
+                    self.tlog(T("✅ 已解壓縮到 {d}（使用 {t}）", d=dest, t=info))
+                    self._install_folder_task(dest)
+            threading.Thread(target=task_archive, daemon=True).start()
             return
         folder = next((d for d in self.MIFLASH_DRIVER_DIRS if os.path.isdir(d)), "")
         if folder:
@@ -2771,48 +2840,51 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not folder:
             if not messagebox.askokcancel(
                 T("選擇驅動資料夾"),
-                T("請選擇放有原廠驅動 (.inf) 的資料夾。\n\n小米：先安裝官方 Mi Flash 工具，驅動在它的 Driver 資料夾（常見位置 C:\\XiaoMi\\MiFlash\\Driver）。\n其他品牌：解壓縮原廠驅動後選那個資料夾。\n\n程式只會安裝你選的資料夾，不會自己從網路下載來路不明的驅動。")):
+                T("找不到 xiaomi_usb_driver.rar。\n\n你可以：\n• 把 xiaomi_usb_driver.rar 放在程式（FlasherTool）的同一個資料夾，再按一次這顆按鈕\n• 或現在選擇放有原廠驅動 (.inf) 的資料夾（小米 Mi Flash 的 Driver 資料夾也可以）\n\n程式只會安裝你提供的驅動，不會自己從網路下載來路不明的驅動。")):
                 return
             folder = filedialog.askdirectory(title=T("選擇驅動資料夾"))
             if not folder:
                 return
-        infs = [os.path.join(r, n) for r, _d, fs in os.walk(folder) for n in fs if n.lower().endswith(".inf")]
-        if not infs:
+        if not any(n.lower().endswith(".inf") for _r, _d, fs in os.walk(folder) for n in fs):
             messagebox.showinfo(T("安裝原廠驅動"), T("這個資料夾裡找不到 .inf 驅動檔：\n{d}", d=folder))
             return
+        threading.Thread(target=lambda: self._install_folder_task_busy(folder), daemon=True).start()
 
-        def task():
-            with self.busy():
-                self.tlog(T("\n=== 安裝原廠驅動 ==="))
-                self.tlog(T("📁 {d}（{n} 個 .inf）", d=folder, n=len(infs)))
-                self.tlog(T("🔐 即將安裝驅動，請在 Windows 跳出的視窗按「是」..."))
-                try:
-                    rc, text = self.run_elevated(f'pnputil /add-driver "{os.path.join(folder, "*.inf")}" /subdirs /install', "install_folder")
-                except Exception as e:
-                    self.tlog(T("❌ 安裝驅動失敗: {e}", e=e))
-                    return
-                if text:
-                    self.tlog(text[-1500:])
-                if rc not in (0, 3010):
-                    if not text:
-                        self.tlog(T("❌ 沒有完成安裝（可能在 Windows 視窗按了「否」）。返回碼 {rc}", rc=rc))
-                    else:
-                        self.tlog(T("⚠️ 部分驅動沒有安裝成功（返回碼 {rc}）；其他品牌的驅動不適用於這台電腦是正常的，繼續檢查手機。", rc=rc))
-                self.tlog(T("⏳ 等待 Windows 套用驅動（最多約 20 秒）..."))
-                left = self.find_driver_problems()
-                for _ in range(10):
-                    if not left:
-                        break
-                    time.sleep(2)
-                    left = self.find_driver_problems()
-                if not left:
-                    mode, _ = self.detect_device()
-                    self.tlog(T("🎉 Windows 已經替手機配好驅動！目前偵測結果：{m}", m=self.mode_text(mode)))
-                    return
-                self.tlog(T("⚠️ 驅動已裝進系統，但手機還沒綁上：{d}", d="；".join(f"{p['name']} (VID {p['vid']} / PID {p['pid']})" for p in left)))
-                self.tlog(T("   請重新插拔手機；還是不行，按「🔄 重新掃描裝置」，或在裝置管理員對「Android」→ 更新驅動程式 →「讓我從清單中挑選」手動選這個品牌的驅動。"))
+    def _install_folder_task_busy(self, folder):
+        with self.busy():
+            self.tlog(T("\n=== 安裝原廠驅動 ==="))
+            self._install_folder_task(folder)
 
-        threading.Thread(target=task, daemon=True).start()
+    def _install_folder_task(self, folder):
+        """把資料夾裡所有 .inf 用 pnputil 裝進系統，再確認手機是否綁上驅動（在背景執行緒、busy 狀態下呼叫）"""
+        infs = [os.path.join(r, n) for r, _d, fs in os.walk(folder) for n in fs if n.lower().endswith(".inf")]
+        self.tlog(T("📁 {d}（{n} 個 .inf）", d=folder, n=len(infs)))
+        self.tlog(T("🔐 即將安裝驅動，請在 Windows 跳出的視窗按「是」..."))
+        try:
+            rc, text = self.run_elevated(f'pnputil /add-driver "{os.path.join(folder, "*.inf")}" /subdirs /install', "install_folder")
+        except Exception as e:
+            self.tlog(T("❌ 安裝驅動失敗: {e}", e=e))
+            return
+        if text:
+            self.tlog(text[-1500:])
+        if rc not in (0, 3010):
+            if not text:
+                self.tlog(T("❌ 沒有完成安裝（可能在 Windows 視窗按了「否」）。返回碼 {rc}", rc=rc))
+                return
+            self.tlog(T("⚠️ 部分驅動沒有安裝成功（返回碼 {rc}）；其他品牌的驅動不適用於這台電腦是正常的，繼續檢查手機。", rc=rc))
+        self.tlog(T("⏳ 等待 Windows 套用驅動（最多約 20 秒）..."))
+        left = self.find_driver_problems()
+        for _ in range(10):
+            if not left:
+                break
+            time.sleep(2)
+            left = self.find_driver_problems()
+        if not left:
+            mode, _ = self.detect_device()
+            self.tlog(T("🎉 Windows 已經替手機配好驅動！目前偵測結果：{m}", m=self.mode_text(mode)))
+            return
+        self.tlog(T("⚠️ 驅動已裝進系統，但手機還沒綁上：{d}", d="；".join(f"{p['name']} (VID {p['vid']} / PID {p['pid']})" for p in left)))
+        self.tlog(T("   請重新插拔手機；還是不行，按「🔄 重新掃描裝置」，或在裝置管理員對「Android」→ 更新驅動程式 →「讓我從清單中挑選」手動選這個品牌的驅動。"))
 
     def rescan_usb_devices(self):
         """請 Windows 重新掃描硬體並重新配對驅動 (pnputil /scan-devices)，Windows 會自己去 Windows Update 找驅動"""
@@ -4484,6 +4556,13 @@ Tips:
 
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
+    "找不到可以解壓縮的工具": "No tool found to extract the archive",
+    "\n=== 安裝小米 USB 驅動 ===": "\n=== Installing Xiaomi USB driver ===",
+    "📦 解壓縮 {a}": "📦 Extracting {a}",
+    "❌ 解壓縮失敗：{e}": "❌ Extraction failed: {e}",
+    "   rar 需要安裝 7-Zip 或 WinRAR（Windows 內建的 tar 有時也能解）。也可以自己解壓縮後，再按這顆按鈕選那個資料夾。": "   A .rar needs 7-Zip or WinRAR (Windows' built-in tar can sometimes do it). You can also extract it yourself and press this button to pick the folder.",
+    "✅ 已解壓縮到 {d}（使用 {t}）": "✅ Extracted to {d} (using {t})",
+    "找不到 xiaomi_usb_driver.rar。\n\n你可以：\n• 把 xiaomi_usb_driver.rar 放在程式（FlasherTool）的同一個資料夾，再按一次這顆按鈕\n• 或現在選擇放有原廠驅動 (.inf) 的資料夾（小米 Mi Flash 的 Driver 資料夾也可以）\n\n程式只會安裝你提供的驅動，不會自己從網路下載來路不明的驅動。": "xiaomi_usb_driver.rar not found.\n\nYou can:\n• Put xiaomi_usb_driver.rar in the same folder as the program (FlasherTool) and press this button again\n• Or choose a folder with vendor driver (.inf) files now (Mi Flash's Driver folder works too)\n\nThe tool only installs drivers you provide; it never downloads unknown drivers by itself.",
     "手機目前的模式": "Phone's current mode",
     "手機現在是停在 Fastboot (Bootloader) 畫面嗎？\n\n是：綁定 Android Bootloader Interface\n否：綁定 Android ADB Interface（系統或 Recovery）": "Is the phone on the Fastboot (Bootloader) screen right now?\n\nYes: bind Android Bootloader Interface\nNo: bind Android ADB Interface (system or Recovery)",
     "❌ 找不到 android_winusb.inf，請先按「🔌 檢查 / 安裝 USB 驅動」下載驅動。": "❌ android_winusb.inf not found; press \"🔌 Check / install USB driver\" to download it first.",
@@ -4495,7 +4574,7 @@ EN = {
     "要讓程式自動把驅動綁到這支手機嗎？\n（等同在裝置管理員手動「從磁片安裝」，會跳出 Windows「是否允許變更」視窗）": "Let the tool bind the driver to this phone automatically?\n(Same as Device Manager's \"Have Disk\"; Windows will ask for permission)",
     "🎉 驅動已綁定！目前偵測結果：{m}": "🎉 Driver bound! Detection now: {m}",
     "⚠️ 自動綁定沒有成功，改用手動步驟。": "⚠️ Auto-bind didn't work; falling back to the manual steps.",
-    "📦 安裝小米 / 其他品牌驅動（選驅動資料夾）": "📦 Install Xiaomi / other vendor driver (choose driver folder)",
+    "📦 安裝小米驅動（xiaomi_usb_driver.rar）/ 其他品牌選資料夾": "📦 Install Xiaomi driver (xiaomi_usb_driver.rar) / pick a folder for other brands",
     "找到 Mi Flash 的驅動資料夾：\n{d}\n\n要安裝這個資料夾裡的驅動嗎？\n（選「否」可改選別的資料夾）": "Found the Mi Flash driver folder:\n{d}\n\nInstall the drivers in it?\n(Choose No to pick another folder)",
     "安裝原廠驅動": "Install vendor driver",
     "選擇驅動資料夾": "Choose driver folder",
@@ -4507,7 +4586,7 @@ EN = {
     "⚠️ 驅動已裝進系統，但手機還沒綁上：{d}": "⚠️ The drivers are in the system, but the phone isn't bound yet: {d}",
     "   請重新插拔手機；還是不行，按「🔄 重新掃描裝置」，或在裝置管理員對「Android」→ 更新驅動程式 →「讓我從清單中挑選」手動選這個品牌的驅動。": "   Replug the phone; if that fails, press \"🔄 Rescan devices\", or in Device Manager right-click \"Android\" → Update driver → \"Let me pick\" and choose this vendor's driver.",
     "🔄 重新掃描裝置 / 從 Windows Update 找驅動": "🔄 Rescan devices / find driver via Windows Update",
-    "小米手機的驅動提示：\n• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），再按「📦 安裝小米 / 其他品牌驅動」選它的 Driver 資料夾": "Xiaomi driver tips:\n• In Fastboot it can usually be bound to Google's \"Android Bootloader Interface\" (see manual binding above)\n• Some Xiaomi drivers come from Windows Update: press \"🔄 Rescan devices / find driver via Windows Update\" and make sure Windows may download device drivers\n• Still no luck: install the official Mi Flash tool (it bundles Xiaomi's ADB / Fastboot drivers), then press \"📦 Install Xiaomi / other vendor driver\" and pick its Driver folder",
+    "小米手機的驅動提示：\n• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），或把 xiaomi_usb_driver.rar 放在程式資料夾，再按「📦 安裝小米驅動」": "Xiaomi driver tips:\n• In Fastboot it can usually be bound to Google's \"Android Bootloader Interface\" (see manual binding above)\n• Some Xiaomi drivers come from Windows Update: press \"🔄 Rescan devices / find driver via Windows Update\" and make sure Windows may download device drivers\n• Still no luck: install the official Mi Flash tool (it bundles Xiaomi's ADB / Fastboot drivers), or put xiaomi_usb_driver.rar next to the program and press \"📦 Install Xiaomi driver\"",
     "\n=== 重新掃描裝置並讓 Windows 找驅動 ===": "\n=== Rescanning devices and letting Windows find drivers ===",
     "🔐 即將請 Windows 重新掃描硬體，請在跳出的視窗按「是」...": "🔐 Asking Windows to rescan hardware; press Yes in the window that appears...",
     "❌ 重新掃描失敗: {e}": "❌ Rescan failed: {e}",
