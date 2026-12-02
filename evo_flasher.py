@@ -717,6 +717,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.title(f"{APP_TITLE}  v{APP_VERSION}")
         self.set_window_icon()
         self.fit_to_screen()
+        self._res_job = None
+        self.bind("<Configure>", self._on_root_configure, add="+")
         self.font_size = self.settings.get("font_size") if self.settings.get("font_size") in FONT_SCALES else "m"
 
         self.dnd_ok = False
@@ -775,6 +777,33 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.cleanup_old_exe()
 
     # ------------------------------------------------------------------ 設定
+    def resolution_text(self):
+        """目前視窗與螢幕的實際像素解析度，以及 Windows 縮放比例"""
+        try:
+            scale = ctk.ScalingTracker.get_window_scaling(self) or 1.0
+        except Exception:
+            scale = 1.0
+        text = T("視窗 {w}×{h}", w=self.winfo_width(), h=self.winfo_height())
+        text += T(" · 螢幕 {w}×{h}", w=self.winfo_screenwidth(), h=self.winfo_screenheight())
+        if abs(scale - 1.0) > 0.01:
+            text += T(" · 縮放 {p}%", p=round(scale * 100))
+        return text
+
+    def update_resolution_label(self):
+        self._res_job = None
+        lbl = getattr(self, "res_label", None)
+        if lbl is None:
+            return
+        try:
+            lbl.configure(text=f"{self._subtitle_base}  ·  {self.resolution_text()}")
+        except Exception:
+            pass
+
+    def _on_root_configure(self, event):
+        if event.widget is not self or getattr(self, "_res_job", None) is not None:
+            return
+        self._res_job = self.after(150, self.update_resolution_label)
+
     def screen_area(self):
         """可用螢幕大小（已扣除 Windows 縮放比例，單位與 geometry() 相同）"""
         try:
@@ -1118,18 +1147,21 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkLabel(
             head, text=T("Android 刷機與 Root 工具箱"), font=ctk.CTkFont(size=22, weight="bold")
         ).grid(row=0, column=0, sticky="w")
+        self.res_label = None
         if not self.compact:  # 小螢幕省略副標題，把空間留給操作區
-            ctk.CTkLabel(
-                head,
-                text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列")
-                + f"  ·  v{APP_VERSION}",
-                text_color=C_ACCENT, anchor="w",
-            ).grid(row=1, column=0, columnspan=2, sticky="w")
+            self._subtitle_base = (
+                T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列")
+                + f"  ·  v{APP_VERSION}"
+            )
+            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_ACCENT, anchor="w")
+            self.res_label.grid(row=1, column=0, columnspan=2, sticky="w")
 
         right = ctk.CTkFrame(head, fg_color="transparent")
         right.grid(row=0, column=1, sticky="e")
         if self.compact:
-            ctk.CTkLabel(right, text=f"v{APP_VERSION}", text_color=C_MUTED).pack(side="left", padx=(0, 6))
+            self._subtitle_base = f"v{APP_VERSION}"
+            self.res_label = ctk.CTkLabel(right, text=self._subtitle_base, text_color=C_MUTED)
+            self.res_label.pack(side="left", padx=(0, 6))
         self.btn_update = ctk.CTkButton(
             right, text=T("🔄 檢查更新"), width=100, height=28,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
@@ -3846,6 +3878,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         else:
             tb.mark_set("lastline", "end-1c")
             tb.mark_gravity("lastline", "left")
+        if message.strip():  # 時間戳放在開頭換行之後；進度列覆寫時也會更新時間
+            body = message.lstrip("\n")
+            message = message[: len(message) - len(body)] + time.strftime("[%H:%M:%S] ") + body
         tb.insert("end", message + "\n")
         tb.see("end")
 
@@ -4556,6 +4591,9 @@ Tips:
 
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
+    "視窗 {w}×{h}": "Window {w}×{h}",
+    " · 螢幕 {w}×{h}": " · Screen {w}×{h}",
+    " · 縮放 {p}%": " · Scale {p}%",
     "找不到可以解壓縮的工具": "No tool found to extract the archive",
     "\n=== 安裝小米 USB 驅動 ===": "\n=== Installing Xiaomi USB driver ===",
     "📦 解壓縮 {a}": "📦 Extracting {a}",
