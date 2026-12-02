@@ -4496,6 +4496,36 @@ class ApkQueueWindow(ctk.CTkToplevel):
                       fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER).grid(row=0, column=2)
         self.refresh_count()
         self.after(100, self.lift)
+        self.after(150, self.register_drop)
+
+    def register_drop(self):
+        """這個視窗也能直接拖放：一個檔案一個檔案拖進來都會累加到清單"""
+        if not getattr(self.app, "dnd_ok", False):
+            return
+
+        def reg(widget):
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self.on_drop)
+            except Exception:
+                pass
+            for c in widget.winfo_children():
+                if not isinstance(c, (ctk.CTkToplevel, tk.Toplevel, tk.Menu)):
+                    reg(c)
+
+        try:
+            if self.winfo_exists():
+                reg(self)
+        except Exception:
+            pass
+
+    def on_drop(self, event):
+        try:
+            paths = list(self.app.tk.splitlist(event.data))
+        except Exception:
+            paths = [event.data]
+        self.after(10, self.add_files, paths)
+        return getattr(event, "action", "copy")
 
     # ---- 清單
     def pick_files(self):
@@ -4566,6 +4596,8 @@ class ApkQueueWindow(ctk.CTkToplevel):
             ctk.CTkButton(self.list_frame, text="✕", width=28, height=24, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
                           command=lambda it=it: self.remove(it)).grid(row=r, column=3, padx=(0, 2))
         self.refresh_count()
+        if hasattr(self, "list_frame") and getattr(self.app, "dnd_ok", False):
+            self.after(50, self.register_drop)
 
     def refresh_count(self):
         n = len(self.items)
