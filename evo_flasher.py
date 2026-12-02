@@ -1159,15 +1159,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             w.bind("<Double-Button-1>", lambda _e: self.toggle_log_maximize())
         ctk.CTkLabel(log_head, text=T("執行日誌 (Console Output):"), anchor="w").grid(row=1, column=0, sticky="w")
         small = dict(height=24, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER)
-        ctk.CTkButton(log_head, text=T("➕ 加大"), width=64, command=lambda: self.resize_log(+80), **small).grid(
-            row=1, column=1, padx=(4, 0))
-        ctk.CTkButton(log_head, text=T("➖ 縮小"), width=64, command=lambda: self.resize_log(-80), **small).grid(
+        self.btn_copy = ctk.CTkButton(log_head, text=T("📋 複製"), width=72, command=self.copy_log, **small)
+        self.btn_copy.grid(row=1, column=1, padx=(4, 0))
+        ctk.CTkButton(log_head, text=T("📌 貼上"), width=64, command=self.paste_to_cmd, **small).grid(
             row=1, column=2, padx=(4, 0))
+        ctk.CTkButton(log_head, text=T("➕ 加大"), width=64, command=lambda: self.resize_log(+80), **small).grid(
+            row=1, column=3, padx=(4, 0))
+        ctk.CTkButton(log_head, text=T("➖ 縮小"), width=64, command=lambda: self.resize_log(-80), **small).grid(
+            row=1, column=4, padx=(4, 0))
         self.btn_log_max = ctk.CTkButton(log_head, text=T("⛶ 最大化"), width=80, command=self.toggle_log_maximize, **small)
-        self.btn_log_max.grid(row=1, column=3, padx=(4, 0))
+        self.btn_log_max.grid(row=1, column=5, padx=(4, 0))
         ctk.CTkButton(log_head, text=T("💾 匯出日誌"), width=96, command=self.export_log, **small).grid(
-            row=1, column=4, padx=4)
-        ctk.CTkButton(log_head, text=T("🧹 清空"), width=70, command=self.clear_log, **small).grid(row=1, column=5)
+            row=1, column=6, padx=4)
+        ctk.CTkButton(log_head, text=T("🧹 清空"), width=70, command=self.clear_log, **small).grid(row=1, column=7)
 
         self.log_box = ctk.CTkTextbox(self, height=self.log_height, font=ctk.CTkFont(family="Consolas", size=13))
         self.log_box.grid(row=5, column=0, padx=20, pady=(4, 4), sticky="nsew")
@@ -3967,6 +3971,37 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         tb.insert("end", message + "\n")
         tb.see("end")
 
+    def copy_log(self):
+        """複製日誌：有選取文字就複製選取的部分，否則複製整份日誌"""
+        tb = self.log_box._textbox
+        try:
+            text = tb.get("sel.first", "sel.last")
+        except tk.TclError:
+            text = tb.get("1.0", "end-1c")
+        if not text.strip():
+            return
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update_idletasks()
+        self.btn_copy.configure(text=T("✅ 已複製"))
+        self.after(1200, lambda: self.btn_copy.configure(text=T("📋 複製")))
+
+    def paste_to_cmd(self):
+        """把剪貼簿內容貼到下方命令列（多行會合併成一行）"""
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            return
+        text = " ".join(text.split())
+        if not text:
+            return
+        try:
+            self.cmd_entry.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+        self.cmd_entry.insert("insert", text)
+        self.cmd_entry.focus_set()
+
     def clear_log(self):
         self.log_box.delete("1.0", "end")
         try:
@@ -4675,6 +4710,9 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "📋 複製": "📋 Copy",
+    "📌 貼上": "📌 Paste",
+    "✅ 已複製": "✅ Copied",
     "❔ 未知（進 Fastboot 確認）": "❔ Unknown (check in Fastboot)",
     "（Fastboot 記錄）": " (from Fastboot)",
     "🔎 Bootloader 判斷依據：vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}": "🔎 Bootloader detection: vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}",
