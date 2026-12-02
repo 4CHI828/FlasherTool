@@ -17,6 +17,7 @@
 
 - **一鍵完整刷機**：刷前置鏡像 → 重啟 Recovery → Sideload ROM → 刷 Magisk / KSU → 開機，需要手動操作時才跳提示
 - **裝置資訊面板**：自動偵測連線狀態（系統 / Recovery / Sideload / Fastboot），顯示型號、代號、Android 版本、目前槽位、Bootloader 鎖定狀態
+- **USB 驅動偵測與安裝（Windows）**：偵測不到手機時自動判斷是否缺驅動，一鍵下載 Google USB 驅動並安裝；不在 Google 支援名單的品牌會帶你到原廠驅動頁面
 - **機型防呆**：從 ROM 讀取適用機型，跟手機代號不符時警告
 - **分割區備份 / 還原**：刷機前備份 boot、init_boot、vendor_boot、dtbo、vbmeta、recovery（需 Root 或 Recovery），附 SHA-256；可一鍵刷回
 - **槽位管理**：切換 A / B 槽，重新啟動到系統 / Bootloader / Recovery / Fastbootd

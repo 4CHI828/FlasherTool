@@ -11,3 +11,4 @@ dist/
 bin/
 extracted_images/
 .flasher_history
+drivers/

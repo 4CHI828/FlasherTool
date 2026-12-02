@@ -243,6 +243,58 @@ def parse_getvar_all(text):
     return vars_
 
 
+# ---- Windows USB 驅動（Fastboot / ADB 偵測不到手機的常見原因）
+GOOGLE_USB_DRIVER_URL = "https://dl.google.com/android/repository/usb_driver_r13-windows.zip"
+OEM_DRIVER_PAGE = "https://developer.android.com/studio/run/oem-usb"
+# USB 廠商編號 (VID) → (品牌, 原廠驅動頁面；None 代表改用網頁搜尋)
+USB_VENDORS = {
+    "18D1": ("Google", None),
+    "04E8": ("Samsung", "https://developer.samsung.com/galaxy/others/android-usb-driver-for-windows"),
+    "2717": ("Xiaomi", None),
+    "22B8": ("Motorola", "https://motorola-global-portal.custhelp.com/app/answers/detail/a_id/88481/"),
+    "0B05": ("ASUS", "https://www.asus.com/support/Download-Center/"),
+    "12D1": ("Huawei", "https://consumer.huawei.com/en/support/index.htm"),
+    "1004": ("LG", "https://www.lg.com/us/support/software-firmware"),
+    "054C": ("Sony", None),
+    "0BB4": ("HTC", "https://www.htc.com/support"),
+    "19D2": ("ZTE", None),
+    "0502": ("Acer", "https://www.acer.com/worldwide/support/"),
+    "22D9": ("OPPO / Realme", None),
+    "2A70": ("OnePlus", None),
+    "2D95": ("vivo", None),
+}
+DRIVER_NAME_RE = re.compile(r"android|fastboot|bootloader|adb|composite", re.I)
+
+
+def parse_usb_problem_devices(text):
+    """解析 PowerShell 輸出的 JSON，回傳「手機相關、且驅動有問題」的 USB 裝置清單"""
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out = []
+    for d in data if isinstance(data, list) else []:
+        pnp = str(d.get("PNPDeviceID") or "")
+        m = re.search(r"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})", pnp)
+        try:
+            code = int(d.get("ConfigManagerErrorCode") or 0)
+        except (TypeError, ValueError):
+            code = 0
+        if not m or code == 0:  # 0 = 驅動正常
+            continue
+        vid = m.group(1).upper()
+        name = str(d.get("Name") or "")
+        if vid not in USB_VENDORS and not DRIVER_NAME_RE.search(name):
+            continue  # 不是手機的 USB 裝置（滑鼠、隨身碟等有問題也不要誤報）
+        out.append({"name": name or "Unknown", "vid": vid, "pid": m.group(2).upper(), "code": code, "id": pnp})
+    return out
+
+
 HELPER_JAR = "flasher_helper.jar"
 HELPER_REMOTE = "/data/local/tmp/flasher_helper.jar"
 OLD_INSTALL_MS = 1262304000000  # 2010-01-01：系統 App 常顯示 1970/2009 這種假日期，視為未知
@@ -1017,7 +1069,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.section_label(ck, T("🔍 連線檢查"), 0, columnspan=2)
         self._btn(ck, T("🔍 檢查 Fastboot 連線"), self.check_fastboot, "#3B8ED0", None, 1, 0)
         self._btn(ck, T("🔍 檢查 ADB 連線與版本"), self.check_adb, "#3B8ED0", None, 1, 1)
-        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=2, column=0)
+        self._btn(ck, T("🔌 檢查 / 安裝 USB 驅動（偵測不到手機時）"), self.check_usb_driver, "#7C3AED", None, 2, 0, colspan=2)
+        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=3, column=0)
 
     def build_apps_tab(self, tab):
         tab.grid_rowconfigure(0, weight=0)
@@ -1418,6 +1471,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.tlog(T("   …仍在等待（目前偵測：{m}）", m=self.mode_text(mode)))
                 for line in getattr(self, "detect_debug", []):
                     self.tlog("   " + line)
+                if IS_WIN and not getattr(self, "_driver_hinted", False):
+                    self._driver_hinted = True
+                    problems = self.find_driver_problems()
+                    if problems:
+                        self.tlog(self.driver_problem_text(problems))
             time.sleep(1.5)
         return None
 
@@ -1433,12 +1491,24 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         def loop():
             last = ("init", None)
+            none_count = 0
+            checked = False
             while not self._closing:
                 if not self.is_busy():
                     mode, serial = self.detect_device()
                     if (mode, serial) != last and not self.is_busy():
                         last = (mode, serial)
                         self.ui(self.on_device_change, mode, serial, True)
+                    # 連續幾次偵測不到裝置時，順便檢查是不是 Windows 缺驅動（每次斷線只檢查一次）
+                    if mode is None:
+                        none_count += 1
+                        if IS_WIN and none_count >= 3 and not checked and not self.is_busy():
+                            checked = True
+                            problems = self.find_driver_problems()
+                            if problems:
+                                self.ui(self.show_driver_problem, problems)
+                    else:
+                        none_count, checked = 0, False
                 time.sleep(MONITOR_INTERVAL)
 
         threading.Thread(target=loop, daemon=True).start()
@@ -1933,6 +2003,150 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def check_fastboot(self):
         self.run_command_async([self.get_tool_cmd("fastboot"), "devices"], T("Fastboot 連線檢查完畢"))
 
+    # ------------------------------------------------------------------ Windows USB 驅動
+    def find_driver_problems(self):
+        """Windows：找出已插上、但沒有驅動的手機 USB 裝置；其他系統回傳 []"""
+        if not IS_WIN:
+            return []
+        ps = (
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+            "$d = @(Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -like 'USB\\VID_*' "
+            "-and $_.ConfigManagerErrorCode -ne 0 } | Select-Object Name,PNPDeviceID,ConfigManagerErrorCode); "
+            "if ($d.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $d -Compress }"
+        )
+        try:
+            r = self.run_capture(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                timeout=40,
+            )
+            return parse_usb_problem_devices(r.stdout)
+        except Exception:
+            return []
+
+    def driver_problem_text(self, problems):
+        names = "、".join(f"{p['name']} (VID {p['vid']}:{p['pid']})" for p in problems)
+        return T("⚠️ 偵測到手機的 USB 裝置，但 Windows 沒有它的驅動：{n}\n   → 請到「🧰 裝置工具」按「🔌 檢查 / 安裝 USB 驅動」", n=names)
+
+    def show_driver_problem(self, problems):
+        self.log(self.driver_problem_text(problems))
+        self.status_label.configure(text=self.mode_text(None) + T("  ·  ⚠️ 缺少 USB 驅動"))
+
+    def check_usb_driver(self):
+        if not IS_WIN:
+            messagebox.showinfo(T("USB 驅動"), T("USB 驅動只有 Windows 需要處理。\nLinux / macOS 通常免驅動，Linux 若偵測不到請設定 udev 規則。"))
+            return
+        if self.is_busy():
+            messagebox.showinfo(T("USB 驅動"), T("目前有程序在執行，請稍後再試。"))
+            return
+
+        def task():
+            with self.busy():
+                self.tlog(T("\n=== 檢查手機 USB 驅動 ==="))
+                problems = self.find_driver_problems()
+                if not problems:
+                    self.tlog(T("✅ 沒有發現缺少驅動的手機 USB 裝置。"))
+                    self.tlog(T("   若手機仍偵測不到：換一條能傳資料的 USB 線、改接電腦後方 USB 2.0 孔、不要經過集線器。"))
+                    mode, _ = self.detect_device()
+                    self.tlog(T("   目前偵測結果：{m}", m=self.mode_text(mode)))
+                    return
+                for p in problems:
+                    self.tlog(f"⚠️ {p['name']}  (VID {p['vid']} / PID {p['pid']}, {T('錯誤代碼')} {p['code']})")
+                brand = next((USB_VENDORS[p["vid"]][0] for p in problems if p["vid"] in USB_VENDORS), None)
+                msg = T("偵測到 {n} 個缺少驅動的手機 USB 裝置：\n\n{l}\n\n要下載 Google USB 驅動並安裝嗎？\n（會跳出 Windows 的「是否允許變更」視窗，請按「是」）",
+                        n=len(problems), l="\n".join(f"• {p['name']}  (VID {p['vid']})" for p in problems[:6]))
+                if not self.ask_main(messagebox.askyesno, T("安裝 USB 驅動"), msg):
+                    self.tlog(T("ℹ️ 已取消。"))
+                    return
+                if not self.install_google_driver():
+                    return  # 下載失敗或你在 Windows 視窗按了「否」：不再追問
+                time.sleep(3)
+                left = self.find_driver_problems()
+                if not left:
+                    self.tlog(T("🎉 驅動安裝成功，已偵測到手機！請重新按一次要執行的功能。"))
+                    return
+                if left[0]["vid"] == "18D1":
+                    self.tlog(T("⚠️ 驅動已安裝，但 Windows 還沒套用。請重新插拔手機（或重新開機）後再試。"))
+                    return
+                self.tlog(T("⚠️ Google 驅動已安裝，但這支手機仍缺驅動（它不在 Google 驅動的支援名單內）。"))
+                self.offer_oem_driver(brand, left)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def offer_oem_driver(self, brand, problems):
+        vid = problems[0]["vid"] if problems else ""
+        name, page = USB_VENDORS.get(vid, (brand, None))
+        if page is None:
+            from urllib.parse import quote_plus
+            q = quote_plus(f"{name or T('手機品牌')} USB driver Windows adb fastboot")
+            page = f"https://www.google.com/search?q={q}"
+        label = name or T("手機原廠")
+        if self.ask_main(messagebox.askyesno, T("需要原廠驅動"),
+                         T("這支手機需要 {b} 的原廠 USB 驅動。\n\n要開啟下載頁面嗎？\n（安裝原廠驅動後，再重新插拔手機）", b=label)):
+            self.tlog(T("🌐 已開啟 {b} 驅動頁面：{u}", b=label, u=page))
+            webbrowser.open(page)
+        else:
+            self.tlog(T("ℹ️ 其他品牌驅動清單：{u}", u=OEM_DRIVER_PAGE))
+
+    def install_google_driver(self):
+        """下載 Google USB 驅動並用 pnputil 安裝（需要使用者在 UAC 視窗按「是」）；回傳是否安裝成功"""
+        drv_dir = os.path.join(get_exe_dir(), "drivers")
+        zip_path = os.path.join(drv_dir, "google_usb_driver.zip")
+        extract = os.path.join(drv_dir, "google_usb_driver")
+        try:
+            os.makedirs(drv_dir, exist_ok=True)
+            self.tlog(T("🌐 正在從 Google 下載 USB 驅動: {u}", u=GOOGLE_USB_DRIVER_URL))
+            self.update_progress_ui(0, T("下載 USB 驅動"))
+            urllib.request.urlretrieve(GOOGLE_USB_DRIVER_URL, zip_path, reporthook=self._make_reporthook(T("下載 USB 驅動")))
+            shutil.rmtree(extract, ignore_errors=True)
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(extract)
+            inf = None
+            for root, _d, files in os.walk(extract):
+                if "android_winusb.inf" in files:
+                    inf = os.path.join(root, "android_winusb.inf")
+                    break
+            if not inf:
+                raise RuntimeError(T("壓縮檔裡找不到 android_winusb.inf"))
+            self.tlog(T("📦 驅動已解壓縮：{p}", p=inf))
+        except Exception as e:
+            self.tlog(T("❌ 下載驅動失敗: {e}", e=e))
+            return False
+
+        log = os.path.join(drv_dir, "install_log.txt")
+        bat = os.path.join(drv_dir, "install_driver.bat")
+        try:
+            if os.path.exists(log):
+                os.remove(log)
+            with open(bat, "w", encoding=SHELL_ENCODING, newline="\r\n") as f:
+                f.write(f'@echo off\npnputil /add-driver "{inf}" /install > "{log}" 2>&1\nexit /b %errorlevel%\n')
+            self.tlog(T("🔐 即將安裝驅動，請在 Windows 跳出的視窗按「是」..."))
+            r = self.run_capture(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                 f"$p = Start-Process -FilePath '{bat}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode"],
+                timeout=180,
+            )
+        except Exception as e:
+            self.tlog(T("❌ 安裝驅動失敗: {e}", e=e))
+            return False
+        text = ""
+        try:
+            with open(log, encoding=SHELL_ENCODING, errors="replace") as f:
+                text = f.read().strip()
+        except Exception:
+            pass
+        if text:
+            self.tlog(text)
+        if r.returncode in (0, 3010):  # 3010 = 成功，但需要重新開機
+            self.tprogress(100, T("✅ 驅動安裝完成"))
+            if r.returncode == 3010:
+                self.tlog(T("ℹ️ Windows 表示需要重新開機才能完成安裝。"))
+            return True
+        if not text:
+            self.tlog(T("❌ 沒有完成安裝（可能在 Windows 視窗按了「否」）。返回碼 {rc}", rc=r.returncode))
+        else:
+            self.tlog(T("❌ 驅動安裝失敗，返回碼 {rc}", rc=r.returncode))
+        return False
+
     def check_adb(self):
         adb = self.get_tool_cmd("adb")
 
@@ -2283,6 +2497,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.tprogress(0, label)
             return label
 
+        self._driver_hinted = False
         self.tlog(T("\n🚀 === 開始一鍵完整刷機流程 ==="))
         mode, _ = self.detect_device()
         self.dev_mode = mode or self.dev_mode
@@ -3670,6 +3885,40 @@ EN = {
     "🔧 ADB 工具目錄: {d}": "🔧 ADB tools folder: {d}",
     "📂 目前工作目錄: {d}": "📂 Working folder: {d}",
     "   …仍在等待（目前偵測：{m}）": "   …still waiting (detected: {m})",
+    "⚠️ 偵測到手機的 USB 裝置，但 Windows 沒有它的驅動：{n}\n   → 請到「🧰 裝置工具」按「🔌 檢查 / 安裝 USB 驅動」": "⚠️ A phone USB device was found but Windows has no driver for it: {n}\n   → Open \"🧰 Device tools\" and click \"🔌 Check / install USB driver\"",
+    "  ·  ⚠️ 缺少 USB 驅動": "  ·  ⚠️ USB driver missing",
+    "USB 驅動": "USB driver",
+    "USB 驅動只有 Windows 需要處理。\nLinux / macOS 通常免驅動，Linux 若偵測不到請設定 udev 規則。": "USB drivers are only needed on Windows.\nLinux / macOS usually need none; on Linux set up udev rules if the phone isn't detected.",
+    "目前有程序在執行，請稍後再試。": "Something is running, try again later.",
+    "\n=== 檢查手機 USB 驅動 ===": "\n=== Checking phone USB driver ===",
+    "✅ 沒有發現缺少驅動的手機 USB 裝置。": "✅ No phone USB device with a missing driver was found.",
+    "   若手機仍偵測不到：換一條能傳資料的 USB 線、改接電腦後方 USB 2.0 孔、不要經過集線器。": "   If the phone is still not detected: use a data-capable USB cable, a rear USB 2.0 port, and no hub.",
+    "   目前偵測結果：{m}": "   Current detection: {m}",
+    "錯誤代碼": "error code",
+    "偵測到 {n} 個缺少驅動的手機 USB 裝置：\n\n{l}\n\n要下載 Google USB 驅動並安裝嗎？\n（會跳出 Windows 的「是否允許變更」視窗，請按「是」）": "{n} phone USB device(s) without a driver:\n\n{l}\n\nDownload and install the Google USB driver?\n(Windows will ask for permission; click Yes)",
+    "安裝 USB 驅動": "Install USB driver",
+    "ℹ️ 已取消。": "ℹ️ Cancelled.",
+    "🎉 驅動安裝成功，已偵測到手機！請重新按一次要執行的功能。": "🎉 Driver installed and the phone is detected! Run the feature again.",
+    "⚠️ Google 驅動已安裝，但這支手機仍缺驅動（它不在 Google 驅動的支援名單內）。": "⚠️ The Google driver is installed but this phone still has no driver (it isn't on Google's supported list).",
+    "手機品牌": "phone brand",
+    "手機原廠": "the phone maker's",
+    "需要原廠驅動": "OEM driver needed",
+    "這支手機需要 {b} 的原廠 USB 驅動。\n\n要開啟下載頁面嗎？\n（安裝原廠驅動後，再重新插拔手機）": "This phone needs the {b} OEM USB driver.\n\nOpen the download page?\n(Replug the phone after installing it)",
+    "🌐 已開啟 {b} 驅動頁面：{u}": "🌐 Opened the {b} driver page: {u}",
+    "ℹ️ 其他品牌驅動清單：{u}": "ℹ️ Other brands' drivers: {u}",
+    "🌐 正在從 Google 下載 USB 驅動: {u}": "🌐 Downloading the USB driver from Google: {u}",
+    "下載 USB 驅動": "Downloading USB driver",
+    "壓縮檔裡找不到 android_winusb.inf": "android_winusb.inf not found in the archive",
+    "📦 驅動已解壓縮：{p}": "📦 Driver extracted: {p}",
+    "❌ 下載驅動失敗: {e}": "❌ Driver download failed: {e}",
+    "🔐 即將安裝驅動，請在 Windows 跳出的視窗按「是」...": "🔐 Installing the driver; click Yes in the Windows prompt...",
+    "❌ 安裝驅動失敗: {e}": "❌ Driver install failed: {e}",
+    "✅ 驅動安裝完成": "✅ Driver installed",
+    "ℹ️ Windows 表示需要重新開機才能完成安裝。": "ℹ️ Windows says a restart is needed to finish the install.",
+    "❌ 沒有完成安裝（可能在 Windows 視窗按了「否」）。返回碼 {rc}": "❌ Install not completed (maybe you clicked No in the Windows prompt). Exit code {rc}",
+    "❌ 驅動安裝失敗，返回碼 {rc}": "❌ Driver install failed, exit code {rc}",
+    "🔌 檢查 / 安裝 USB 驅動（偵測不到手機時）": "🔌 Check / install USB driver (when the phone isn't detected)",
+    "⚠️ 驅動已安裝，但 Windows 還沒套用。請重新插拔手機（或重新開機）後再試。": "⚠️ The driver is installed but Windows hasn't applied it yet. Replug the phone (or restart) and try again.",
     "💡 歡迎使用 Android 刷機與 Root 工具箱！": "💡 Welcome to the Android flashing & root toolbox!",
     "🔎 搜尋 App 名稱或套件名稱...": "🔎 Search app name or package...",
     "App 名稱": "App name",
