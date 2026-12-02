@@ -716,12 +716,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         avail_w = max(480, sw - 24)
         avail_h = max(400, sh - 90)  # 預留工作列與標題列
         self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
-        w, h = 920, 1000
+        w, h = 1280, 800  # 預設視窗大小
         m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
         if m:
             w, h = int(m.group(1)), int(m.group(2))
         w = min(max(w, 760), avail_w)
         h = min(max(h, 560), avail_h)
+        self.compact = self.compact or h < 860  # 視窗不高時也縮小日誌區與分頁預設高度
         x = max(0, int((sw - w) / 2 * scale))
         y = max(0, int((sh - 40 - h) / 2 * scale))
         self.minsize(min(760, avail_w), min(560, avail_h))
