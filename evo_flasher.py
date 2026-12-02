@@ -2117,12 +2117,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     )
                     info["android"] = p.get("ro.build.version.release")
                     info["slot"] = (p.get("ro.boot.slot_suffix") or "").lstrip("_") or None
+                    # ro.boot.flash.locked 在不少機型（小米等）、自訂 Recovery 或 Root 後會固定回報 1，
+                    # 不可靠；以 vbmeta 裝置狀態與驗證開機狀態為優先，其餘只在沒有更好資訊時才參考
+                    state = (p.get("ro.boot.vbmeta.device_state") or "").lower()
+                    vbs = (p.get("ro.boot.verifiedbootstate") or "").lower()
                     locked = p.get("ro.boot.flash.locked")
-                    vbs = p.get("ro.boot.verifiedbootstate")
-                    if locked in ("0", "1"):
-                        info["bootloader"] = locked == "0"
-                    elif vbs:
-                        info["bootloader"] = vbs == "orange"
+                    if state in ("locked", "unlocked"):
+                        info["bootloader"] = state == "unlocked"
+                    elif vbs == "orange":
+                        info["bootloader"] = True
+                    elif vbs in ("green", "yellow", "red") and locked == "1":
+                        info["bootloader"] = False
+                    elif locked == "0":
+                        info["bootloader"] = True
                     info["build"] = p.get("ro.build.id") or p.get("ro.build.display.id")
                 elif mode == "fastboot":
                     r = self.run_capture(self.fastboot("getvar", "all"), timeout=20)
@@ -2132,6 +2139,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     info["slot"] = v.get("current-slot") or None
                     if v.get("unlocked") in ("yes", "no"):
                         info["bootloader"] = v.get("unlocked") == "yes"
+                    elif v.get("securestate"):
+                        info["bootloader"] = v.get("securestate").lower() not in ("secure", "locked")
                     info["build"] = v.get("version-bootloader")
                     if v.get("is-userspace") == "yes":
                         info["android"] = "fastbootd"
