@@ -1412,7 +1412,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._btn(ck, T("🔍 檢查 Fastboot 連線"), self.check_fastboot, "#3B8ED0", None, 1, 0)
         self._btn(ck, T("🔍 檢查 ADB 連線與版本"), self.check_adb, "#3B8ED0", None, 1, 1)
         self._btn(ck, T("🔌 檢查 / 安裝 USB 驅動（偵測不到手機時）"), self.check_usb_driver, "#7C3AED", None, 2, 0, colspan=2)
-        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=3, column=0)
+        self._btn(ck, T("🔄 重新掃描裝置 / 從 Windows Update 找驅動"), self.rescan_usb_devices, "#6D28D9", None, 3, 0, colspan=2)
+        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=4, column=0)
 
     def build_apps_tab(self, tab):
         tab.grid_rowconfigure(0, weight=0)
@@ -2634,6 +2635,85 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         threading.Thread(target=task, daemon=True).start()
 
+    XIAOMI_TIP = (
+        "小米手機的驅動提示：\n"
+        "• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n"
+        "• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n"
+        "• 還是不行：安裝官方 Mi Flash 工具，它會附上小米的 ADB / Fastboot 驅動"
+    )
+
+    def run_elevated(self, command, name="elevated"):
+        """用 UAC 以系統管理員執行一行 cmd 指令；回傳 (返回碼, 輸出文字)。使用者按「否」時返回碼非 0 且沒有輸出"""
+        drv_dir = os.path.join(get_exe_dir(), "drivers")
+        os.makedirs(drv_dir, exist_ok=True)
+        log = os.path.join(drv_dir, f"{name}_log.txt")
+        bat = os.path.join(drv_dir, f"{name}.bat")
+        if os.path.exists(log):
+            os.remove(log)
+        with open(bat, "w", encoding=SHELL_ENCODING, newline="\r\n") as f:
+            f.write(f'@echo off\n{command} > "{log}" 2>&1\nexit /b %errorlevel%\n')
+        r = self.run_capture(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+             f"$p = Start-Process -FilePath '{bat}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode"],
+            timeout=180,
+        )
+        text = ""
+        try:
+            with open(log, encoding=SHELL_ENCODING, errors="replace") as f:
+                text = f.read().strip()
+        except Exception:
+            pass
+        return r.returncode, text
+
+    def rescan_usb_devices(self):
+        """請 Windows 重新掃描硬體並重新配對驅動 (pnputil /scan-devices)，Windows 會自己去 Windows Update 找驅動"""
+        if not IS_WIN:
+            messagebox.showinfo(T("USB 驅動"), T("USB 驅動只有 Windows 需要處理。\nLinux / macOS 通常免驅動，Linux 若偵測不到請設定 udev 規則。"))
+            return
+        if self.is_busy():
+            messagebox.showinfo(T("USB 驅動"), T("目前有程序在執行，請稍後再試。"))
+            return
+
+        def task():
+            with self.busy():
+                self.tlog(T("\n=== 重新掃描裝置並讓 Windows 找驅動 ==="))
+                before = self.find_driver_problems()
+                for p in before:
+                    self.tlog(f"⚠️ {p['name']}  (VID {p['vid']} / PID {p['pid']}, {T('錯誤代碼')} {p['code']})")
+                if any(p["vid"] == "2717" for p in before):
+                    self.tlog(T(self.XIAOMI_TIP))
+                self.tlog(T("🔐 即將請 Windows 重新掃描硬體，請在跳出的視窗按「是」..."))
+                try:
+                    rc, text = self.run_elevated("pnputil /scan-devices", "rescan")
+                except Exception as e:
+                    self.tlog(T("❌ 重新掃描失敗: {e}", e=e))
+                    return
+                if text:
+                    self.tlog(text)
+                if rc != 0 and not text:
+                    self.tlog(T("❌ 沒有完成掃描（可能在 Windows 視窗按了「否」）。返回碼 {rc}", rc=rc))
+                    return
+                self.tlog(T("⏳ 等待 Windows 套用驅動（最多約 20 秒）..."))
+                left = before
+                for _ in range(10):
+                    time.sleep(2)
+                    left = self.find_driver_problems()
+                    if not left:
+                        break
+                if not left:
+                    mode, _ = self.detect_device()
+                    self.tlog(T("🎉 Windows 已經替手機配好驅動！目前偵測結果：{m}", m=self.mode_text(mode)))
+                    return
+                self.tlog(T("⚠️ 掃描完了，但手機仍缺驅動。可以到 Windows Update 的「進階選項 → 選用更新」看有沒有驅動程式更新，或用「🔌 檢查 / 安裝 USB 驅動」手動綁定。"))
+                if self.ask_main(messagebox.askyesno, T("到 Windows Update 找驅動"),
+                                 T("Windows 還沒替手機找到驅動。\n\n要開啟 Windows Update 的「選用更新」頁面嗎？\n（若有「驅動程式更新」，勾選並安裝；之後重新插拔手機）")):
+                    try:
+                        os.startfile("ms-settings:windowsupdate-optionalupdates")
+                    except Exception as e:
+                        self.tlog(T("❌ 無法開啟設定：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
     def manual_bind_guide(self, problems):
         """驅動已在系統裡但沒自動配對時，帶使用者在裝置管理員用「從磁片安裝」手動綁定"""
         inf = getattr(self, "google_inf", "") or ""
@@ -2650,6 +2730,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             "4. 型號選「Android Bootloader Interface」（Fastboot 用）；系統裡用 ADB 則選「Android ADB Interface」\n"
             "5. 出現警告按「是」，完成後輸入 fastboot devices 確認", inf=inf)
         self.tlog(T("🧭 手動綁定步驟：") + "\n" + steps)
+        if any(p["vid"] == "2717" for p in problems):
+            self.tlog(T(self.XIAOMI_TIP))
         if not self.ask_main(messagebox.askyesno, T("手動綁定驅動"), steps + "\n\n" + T("要幫你開啟「裝置管理員」和驅動資料夾嗎？")):
             return
         if inf:
@@ -4210,6 +4292,18 @@ Tips:
 
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
+    "🔄 重新掃描裝置 / 從 Windows Update 找驅動": "🔄 Rescan devices / find driver via Windows Update",
+    "小米手機的驅動提示：\n• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n• 還是不行：安裝官方 Mi Flash 工具，它會附上小米的 ADB / Fastboot 驅動": "Xiaomi driver tips:\n• In Fastboot it can usually be bound to Google's \"Android Bootloader Interface\" (see manual binding above)\n• Some Xiaomi drivers come from Windows Update: press \"🔄 Rescan devices / find driver via Windows Update\" and make sure Windows may download device drivers\n• Still no luck: install the official Mi Flash tool, which bundles Xiaomi's ADB / Fastboot drivers",
+    "\n=== 重新掃描裝置並讓 Windows 找驅動 ===": "\n=== Rescanning devices and letting Windows find drivers ===",
+    "🔐 即將請 Windows 重新掃描硬體，請在跳出的視窗按「是」...": "🔐 Asking Windows to rescan hardware; press Yes in the window that appears...",
+    "❌ 重新掃描失敗: {e}": "❌ Rescan failed: {e}",
+    "❌ 沒有完成掃描（可能在 Windows 視窗按了「否」）。返回碼 {rc}": "❌ Scan not completed (maybe you pressed No in the Windows window). Return code {rc}",
+    "⏳ 等待 Windows 套用驅動（最多約 20 秒）...": "⏳ Waiting for Windows to apply drivers (up to ~20 s)...",
+    "🎉 Windows 已經替手機配好驅動！目前偵測結果：{m}": "🎉 Windows matched a driver for the phone! Detection now: {m}",
+    "⚠️ 掃描完了，但手機仍缺驅動。可以到 Windows Update 的「進階選項 → 選用更新」看有沒有驅動程式更新，或用「🔌 檢查 / 安裝 USB 驅動」手動綁定。": "⚠️ Scan finished but the phone still lacks a driver. Check Windows Update → Advanced options → Optional updates for driver updates, or bind manually via \"🔌 Check / install USB driver\".",
+    "到 Windows Update 找驅動": "Find a driver in Windows Update",
+    "Windows 還沒替手機找到驅動。\n\n要開啟 Windows Update 的「選用更新」頁面嗎？\n（若有「驅動程式更新」，勾選並安裝；之後重新插拔手機）": "Windows hasn't found a driver for the phone yet.\n\nOpen the Windows Update \"Optional updates\" page?\n(If a driver update is listed, tick and install it, then replug the phone)",
+    "❌ 無法開啟設定：{e}": "❌ Couldn't open Settings: {e}",
     "⚠️ 驅動已放進 Windows，但這支手機還沒綁上驅動：{d}": "⚠️ The driver is in Windows, but the phone isn't bound to it yet: {d}",
     "   先試試重新插拔手機（或重新開機）；還是不行就照下面的步驟手動綁定。": "   Try replugging the phone (or rebooting); if that fails, bind it manually with the steps below.",
     "   這支手機的 USB 識別碼不在 Google 驅動的自動配對名單內，需要手動綁定，或改用原廠驅動。": "   This phone's USB ID isn't in the Google driver's auto-match list; bind it manually or use the vendor driver.",
