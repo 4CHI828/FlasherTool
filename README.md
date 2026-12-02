@@ -23,13 +23,14 @@
 - **槽位管理**：切換 A / B 槽，重新啟動到系統 / Bootloader / Recovery / Fastbootd
 - **App 管理**：表格顯示 App 名稱、套件名稱、版本、APK 大小、安裝日期、類型，可排序與搜尋；安裝 APK（可多選）、備份 APK、移除（App 名稱由 `helper/flasher_helper.jar` 在手機上讀取，不需要 Root）
 - **截圖 / 錄影 / Logcat**：手機截圖、螢幕錄影，Logcat 檢視器可依等級與關鍵字篩選
-- **拖放檔案**：把 img / zip / apk 拖進視窗，自動判斷放到對應欄位
+- **鏡像拖放區**：把 img / zip / apk 或整個資料夾拖進視窗，依檔名與檔案內容自動歸類（boot / init_boot / vendor_boot / dtbo / recovery / ROM / Magisk），清單即時顯示已放入與缺少的檔案；含鏡像的壓縮檔可一鍵解出
 - **記住設定**：檔案路徑、Root 分割區、備份勾選、視窗大小下次自動帶入
 - **字體大小 小 / 中 / 大**、**淺色 / 深色主題**、**繁體中文 / English 介面**
 - **日誌區**：加大 / 縮小 / 最大化，或拖曳上方分割線調整大小；可匯出日誌
 - **ADB / Fastboot 自動部署**：一鍵下載 Google 官方最新 Platform-Tools（支援 Windows / macOS / Linux）
 - **前置鏡像刷入**：boot / init_boot / vendor_boot / dtbo / recovery，選了哪些就刷哪些，刷入前會確認
-- **ADB Sideload**：刷入 ROM 主系統與 Magisk / KernelSU，附即時進度條
+- **ADB Sideload**：刷入 ROM 主系統與 Magisk / KernelSU；內建「Sideload 說明」，並依手機目前模式提示下一步
+- **進度資訊**：進度條下方顯示已用時間、剩餘時間與傳輸速度（fastboot 刷入另顯示傳送 / 寫入速度）
 - **payload.bin 提取**：從 ROM 包直接抽出 boot 或 init_boot（自動下載 payload-dumper-go）
 - **Root 修補流程**：推送鏡像到手機 → 用 Magisk / KernelSU / APatch App 修補 → 自動拉回並刷入
 - **自動更新**：開啟時檢查 GitHub 新版，驗證 SHA-256 後自動替換 EXE 並重新啟動
