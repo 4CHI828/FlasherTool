@@ -2140,11 +2140,24 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.refresh_device_info()
 
     def set_info(self, info):
+        if info.get("bl_src") == "fastboot" and info.get("bootloader") is not None and self.dev_serial:
+            try:
+                self.settings.setdefault("bl_state", {})[self.dev_serial] = bool(info["bootloader"])
+                self.save_settings()
+            except Exception:
+                pass
         self.device_info = info
         for key, lbl in self.info_labels.items():
             val = info.get(key)
             if key == "bootloader":
-                val = {True: T("🔓 已解鎖"), False: T("🔒 已上鎖")}.get(val, "—")
+                src = info.get("bl_src")
+                base = {True: T("🔓 已解鎖"), False: T("🔒 已上鎖")}.get(val)
+                if base is None:
+                    val = T("❔ 未知（進 Fastboot 確認）") if src == "unverified" else "—"
+                elif src == "saved":
+                    val = base + T("（Fastboot 記錄）")
+                else:
+                    val = base
             elif key == "slot" and val:
                 val = val.upper()
             text = val or "—"
@@ -2177,14 +2190,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     state = (p.get("ro.boot.vbmeta.device_state") or "").lower()
                     vbs = (p.get("ro.boot.verifiedbootstate") or "").lower()
                     locked = p.get("ro.boot.flash.locked")
-                    if state in ("locked", "unlocked"):
-                        info["bootloader"] = state == "unlocked"
-                    elif vbs == "orange":
-                        info["bootloader"] = True
-                    elif vbs in ("green", "yellow", "red") and locked == "1":
-                        info["bootloader"] = False
-                    elif locked == "0":
-                        info["bootloader"] = True
+                    saved = (self.settings.get("bl_state") or {}).get(serial)
+                    if vbs == "orange" or locked == "0" or state == "unlocked":
+                        info["bootloader"] = True  # 系統回報「已解鎖」基本可信（偽裝只會往「已上鎖」偽裝）
+                    elif saved is not None:
+                        info["bootloader"], info["bl_src"] = saved, "saved"
+                    elif vbs or state or locked:
+                        # 系統回報上鎖／驗證正常，但自訂 ROM 或隱藏 Root 模組會偽裝這些值，不能當作確定結果
+                        info["bl_src"] = "unverified"
                     self.tlog(T("🔎 Bootloader 判斷依據：vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}",
                                 a=state or "—", b=vbs or "—", c=locked or "—"))
                     info["build"] = p.get("ro.build.id") or p.get("ro.build.display.id")
@@ -2198,6 +2211,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         info["bootloader"] = v.get("unlocked") == "yes"
                     elif v.get("securestate"):
                         info["bootloader"] = v.get("securestate").lower() not in ("secure", "locked")
+                    if info.get("bootloader") is not None:
+                        info["bl_src"] = "fastboot"
                     self.tlog(T("🔎 Bootloader 判斷依據：unlocked={a} · securestate={b}",
                                 a=v.get("unlocked") or "—", b=v.get("securestate") or "—"))
                     info["build"] = v.get("version-bootloader")
@@ -4660,6 +4675,8 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "❔ 未知（進 Fastboot 確認）": "❔ Unknown (check in Fastboot)",
+    "（Fastboot 記錄）": " (from Fastboot)",
     "🔎 Bootloader 判斷依據：vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}": "🔎 Bootloader detection: vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}",
     "🔎 Bootloader 判斷依據：unlocked={a} · securestate={b}": "🔎 Bootloader detection: unlocked={a} · securestate={b}",
     "📐 一鍵調整解析度": "📐 Resize window",
