@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.2"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.3"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1354,7 +1354,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkFrame(af, fg_color="transparent", height=4).grid(row=9, column=0)
 
     def build_tools_tab(self, tab):
-        box = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        box = self.tools_scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
         box.grid(row=0, column=0, sticky="nsew")
         box.grid_columnconfigure(0, weight=1)
 
