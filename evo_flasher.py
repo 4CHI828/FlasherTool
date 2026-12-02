@@ -263,6 +263,81 @@ USB_VENDORS = {
     "2A70": ("OnePlus", None),
     "2D95": ("vivo", None),
 }
+AUTO_BIND_PS = r'''
+param([string]$Inf, [string]$Ids, [string]$Want)
+$ErrorActionPreference = 'Continue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class Binder {
+  [StructLayout(LayoutKind.Sequential)] public struct DEVINFO { public uint cbSize; public Guid ClassGuid; public uint DevInst; public IntPtr Reserved; }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct INSTALLPARAMS {
+    public uint cbSize; public uint Flags; public uint FlagsEx; public IntPtr hwndParent; public IntPtr InstallMsgHandler;
+    public IntPtr InstallMsgHandlerContext; public IntPtr FileQueue; public UIntPtr ClassInstallReserved; public uint Reserved;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string DriverPath; }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct DRVINFO {
+    public uint cbSize; public uint DriverType; public UIntPtr Reserved;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string Description;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string MfgName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst=256)] public string ProviderName;
+    public uint DateLow; public uint DateHigh; public ulong DriverVersion; }
+  [DllImport("setupapi.dll", SetLastError=true)] static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr cls, IntPtr hwnd);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool SetupDiOpenDeviceInfo(IntPtr set, string id, IntPtr hwnd, uint flags, ref DEVINFO d);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiSetSelectedDevice(IntPtr set, ref DEVINFO d);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool SetupDiGetDeviceInstallParams(IntPtr set, ref DEVINFO d, ref INSTALLPARAMS p);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool SetupDiSetDeviceInstallParams(IntPtr set, ref DEVINFO d, ref INSTALLPARAMS p);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiBuildDriverInfoList(IntPtr set, ref DEVINFO d, uint type);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool SetupDiEnumDriverInfo(IntPtr set, ref DEVINFO d, uint type, uint idx, ref DRVINFO drv);
+  [DllImport("setupapi.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool SetupDiSetSelectedDriver(IntPtr set, ref DEVINFO d, ref DRVINFO drv);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiCallClassInstaller(uint fn, IntPtr set, ref DEVINFO d);
+  [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+  [DllImport("newdev.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern bool UpdateDriverForPlugAndPlayDevicesW(IntPtr hwnd, string hwid, string inf, uint flags, out bool reboot);
+
+  public static string UpdateByHwid(string hwid, string inf) {
+    bool reboot; bool ok = UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hwid, inf, 1, out reboot);
+    return ok ? "OK" + (reboot ? " (reboot needed)" : "") : "FAIL err=" + Marshal.GetLastWin32Error();
+  }
+
+  public static string ForceBind(string instanceId, string inf, string want) {
+    Guid android = new Guid("3F966BD9-FA04-4ec5-991C-D326973B5128");
+    IntPtr set = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+    if (set == (IntPtr)(-1)) return "FAIL CreateDeviceInfoList err=" + Marshal.GetLastWin32Error();
+    try {
+      DEVINFO d = new DEVINFO(); d.cbSize = (uint)Marshal.SizeOf(typeof(DEVINFO));
+      if (!SetupDiOpenDeviceInfo(set, instanceId, IntPtr.Zero, 0, ref d)) return "FAIL OpenDeviceInfo err=" + Marshal.GetLastWin32Error();
+      d.ClassGuid = android;
+      if (!SetupDiSetSelectedDevice(set, ref d)) return "FAIL SetSelectedDevice err=" + Marshal.GetLastWin32Error();
+      INSTALLPARAMS p = new INSTALLPARAMS(); p.cbSize = (uint)Marshal.SizeOf(typeof(INSTALLPARAMS));
+      if (!SetupDiGetDeviceInstallParams(set, ref d, ref p)) return "FAIL GetInstallParams err=" + Marshal.GetLastWin32Error();
+      p.Flags |= 0x00010000; p.DriverPath = inf;
+      if (!SetupDiSetDeviceInstallParams(set, ref d, ref p)) return "FAIL SetInstallParams err=" + Marshal.GetLastWin32Error();
+      if (!SetupDiBuildDriverInfoList(set, ref d, 1)) return "FAIL BuildDriverInfoList err=" + Marshal.GetLastWin32Error();
+      DRVINFO pick = new DRVINFO(); bool found = false; string names = "";
+      for (uint i = 0; ; i++) {
+        DRVINFO drv = new DRVINFO(); drv.cbSize = (uint)Marshal.SizeOf(typeof(DRVINFO)); drv.DriverType = 1;
+        if (!SetupDiEnumDriverInfo(set, ref d, 1, i, ref drv)) break;
+        if (names.Length < 300) names += drv.Description + "; ";
+        if (!found && drv.Description != null && drv.Description.IndexOf(want, StringComparison.OrdinalIgnoreCase) >= 0) { pick = drv; found = true; }
+      }
+      if (!found) return "FAIL no model matching '" + want + "' in INF. Models: " + names;
+      if (!SetupDiSetSelectedDriver(set, ref d, ref pick)) return "FAIL SetSelectedDriver err=" + Marshal.GetLastWin32Error();
+      if (!SetupDiCallClassInstaller(2, set, ref d)) return "FAIL InstallDevice err=" + Marshal.GetLastWin32Error();
+      return "OK bound: " + pick.Description;
+    } finally { SetupDiDestroyDeviceInfoList(set); }
+  }
+}
+'@
+Write-Output "INF: $Inf"
+foreach ($id in ($Ids -split '\|')) {
+  if (-not $id) { continue }
+  Write-Output "== $id"
+  $hwid = ($id -split '\\')[0..1] -join '\'
+  Write-Output ("  [A] UpdateDriver (hwid $hwid): " + [Binder]::UpdateByHwid($hwid, $Inf))
+  Write-Output ("  [B] ForceBind ($Want): " + [Binder]::ForceBind($id, $Inf, $Want))
+}
+'''
+
+
 DRIVER_NAME_RE = re.compile(r"android|fastboot|bootloader|adb|composite", re.I)
 
 
@@ -2631,6 +2706,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     self.tlog(T("   先試試重新插拔手機（或重新開機）；還是不行就照下面的步驟手動綁定。"))
                 else:
                     self.tlog(T("   這支手機的 USB 識別碼不在 Google 驅動的自動配對名單內，需要手動綁定，或改用原廠驅動。"))
+                if self.ask_main(messagebox.askyesno, T("自動綁定驅動"),
+                                 T("要讓程式自動把驅動綁到這支手機嗎？\n（等同在裝置管理員手動「從磁片安裝」，會跳出 Windows「是否允許變更」視窗）")):
+                    if self.auto_bind_driver(left):
+                        mode, _ = self.detect_device()
+                        self.tlog(T("🎉 驅動已綁定！目前偵測結果：{m}", m=self.mode_text(mode)))
+                        return
+                    self.tlog(T("⚠️ 自動綁定沒有成功，改用手動步驟。"))
                 self.manual_bind_guide(left)
                 if left[0]["vid"] != "18D1":
                     self.offer_oem_driver(brand, left)
@@ -2780,6 +2862,49 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         self.tlog(T("❌ 無法開啟設定：{e}", e=e))
 
         threading.Thread(target=task, daemon=True).start()
+
+    def auto_bind_driver(self, problems):
+        """用 SetupAPI 強制把 Google INF 綁到缺驅動的手機 (等同裝置管理員「從磁片安裝」)；回傳是否已解決。在背景執行緒呼叫"""
+        inf = getattr(self, "google_inf", "") or ""
+        if not inf:
+            for root, _d, files in os.walk(os.path.join(get_exe_dir(), "drivers")):
+                if "android_winusb.inf" in files:
+                    inf = os.path.join(root, "android_winusb.inf")
+                    break
+        if not inf:
+            self.tlog(T("❌ 找不到 android_winusb.inf，請先按「🔌 檢查 / 安裝 USB 驅動」下載驅動。"))
+            return False
+        fastboot = self.ask_main(
+            messagebox.askyesno, T("手機目前的模式"),
+            T("手機現在是停在 Fastboot (Bootloader) 畫面嗎？\n\n是：綁定 Android Bootloader Interface\n否：綁定 Android ADB Interface（系統或 Recovery）"))
+        want = "Bootloader" if fastboot else "ADB Interface"
+        drv_dir = os.path.join(get_exe_dir(), "drivers")
+        os.makedirs(drv_dir, exist_ok=True)
+        ps1 = os.path.join(drv_dir, "auto_bind.ps1")
+        with open(ps1, "w", encoding="utf-8-sig") as f:
+            f.write(AUTO_BIND_PS)
+        ids = "|".join(p["id"] for p in problems)
+        self.tlog(T("🪄 自動綁定驅動：{w}", w=want))
+        self.tlog(T("🔐 即將綁定驅動，請在 Windows 跳出的視窗按「是」..."))
+        try:
+            rc, text = self.run_elevated(
+                f'powershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}" -Inf "{inf}" -Ids "{ids}" -Want "{want}"', "auto_bind")
+        except Exception as e:
+            self.tlog(T("❌ 自動綁定失敗: {e}", e=e))
+            return False
+        if text:
+            self.tlog(text[-2500:])
+        elif rc != 0:
+            self.tlog(T("❌ 沒有完成綁定（可能在 Windows 視窗按了「否」）。返回碼 {rc}", rc=rc))
+            return False
+        self.tlog(T("⏳ 等待 Windows 套用驅動（最多約 20 秒）..."))
+        left = self.find_driver_problems()
+        for _ in range(10):
+            if not left:
+                break
+            time.sleep(2)
+            left = self.find_driver_problems()
+        return not left
 
     def manual_bind_guide(self, problems):
         """驅動已在系統裡但沒自動配對時，帶使用者在裝置管理員用「從磁片安裝」手動綁定"""
@@ -4359,6 +4484,17 @@ Tips:
 
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
+    "手機目前的模式": "Phone's current mode",
+    "手機現在是停在 Fastboot (Bootloader) 畫面嗎？\n\n是：綁定 Android Bootloader Interface\n否：綁定 Android ADB Interface（系統或 Recovery）": "Is the phone on the Fastboot (Bootloader) screen right now?\n\nYes: bind Android Bootloader Interface\nNo: bind Android ADB Interface (system or Recovery)",
+    "❌ 找不到 android_winusb.inf，請先按「🔌 檢查 / 安裝 USB 驅動」下載驅動。": "❌ android_winusb.inf not found; press \"🔌 Check / install USB driver\" to download it first.",
+    "🪄 自動綁定驅動：{w}": "🪄 Auto-binding driver: {w}",
+    "🔐 即將綁定驅動，請在 Windows 跳出的視窗按「是」...": "🔐 About to bind the driver; press Yes in the Windows window...",
+    "❌ 自動綁定失敗: {e}": "❌ Auto-bind failed: {e}",
+    "❌ 沒有完成綁定（可能在 Windows 視窗按了「否」）。返回碼 {rc}": "❌ Binding not completed (maybe you pressed No). Return code {rc}",
+    "自動綁定驅動": "Auto-bind driver",
+    "要讓程式自動把驅動綁到這支手機嗎？\n（等同在裝置管理員手動「從磁片安裝」，會跳出 Windows「是否允許變更」視窗）": "Let the tool bind the driver to this phone automatically?\n(Same as Device Manager's \"Have Disk\"; Windows will ask for permission)",
+    "🎉 驅動已綁定！目前偵測結果：{m}": "🎉 Driver bound! Detection now: {m}",
+    "⚠️ 自動綁定沒有成功，改用手動步驟。": "⚠️ Auto-bind didn't work; falling back to the manual steps.",
     "📦 安裝小米 / 其他品牌驅動（選驅動資料夾）": "📦 Install Xiaomi / other vendor driver (choose driver folder)",
     "找到 Mi Flash 的驅動資料夾：\n{d}\n\n要安裝這個資料夾裡的驅動嗎？\n（選「否」可改選別的資料夾）": "Found the Mi Flash driver folder:\n{d}\n\nInstall the drivers in it?\n(Choose No to pick another folder)",
     "安裝原廠驅動": "Install vendor driver",
