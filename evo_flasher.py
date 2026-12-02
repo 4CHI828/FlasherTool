@@ -2623,13 +2623,45 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 if not left:
                     self.tlog(T("🎉 驅動安裝成功，已偵測到手機！請重新按一次要執行的功能。"))
                     return
+                self.tlog(T("⚠️ 驅動已放進 Windows，但這支手機還沒綁上驅動：{d}", d="；".join(f"{p['name']} (VID {p['vid']} / PID {p['pid']})" for p in left)))
                 if left[0]["vid"] == "18D1":
-                    self.tlog(T("⚠️ 驅動已安裝，但 Windows 還沒套用。請重新插拔手機（或重新開機）後再試。"))
-                    return
-                self.tlog(T("⚠️ Google 驅動已安裝，但這支手機仍缺驅動（它不在 Google 驅動的支援名單內）。"))
-                self.offer_oem_driver(brand, left)
+                    self.tlog(T("   先試試重新插拔手機（或重新開機）；還是不行就照下面的步驟手動綁定。"))
+                else:
+                    self.tlog(T("   這支手機的 USB 識別碼不在 Google 驅動的自動配對名單內，需要手動綁定，或改用原廠驅動。"))
+                self.manual_bind_guide(left)
+                if left[0]["vid"] != "18D1":
+                    self.offer_oem_driver(brand, left)
 
         threading.Thread(target=task, daemon=True).start()
+
+    def manual_bind_guide(self, problems):
+        """驅動已在系統裡但沒自動配對時，帶使用者在裝置管理員用「從磁片安裝」手動綁定"""
+        inf = getattr(self, "google_inf", "") or ""
+        if not inf:  # 之前已經下載過
+            for root, _d, files in os.walk(os.path.join(get_exe_dir(), "drivers")):
+                if "android_winusb.inf" in files:
+                    inf = os.path.join(root, "android_winusb.inf")
+                    break
+        steps = T(
+            "在「裝置管理員」找到帶黃色驚嘆號的「Android」，依序操作：\n"
+            "1. 按右鍵 →「更新驅動程式」→「瀏覽我的電腦以尋找驅動程式」→「讓我從清單中挑選」\n"
+            "2. 選「Android Device」（沒有就選「顯示所有裝置」），按「從磁片安裝」\n"
+            "3. 瀏覽並選這個檔案（路徑已複製，可直接貼上）：\n   {inf}\n"
+            "4. 型號選「Android Bootloader Interface」（Fastboot 用）；系統裡用 ADB 則選「Android ADB Interface」\n"
+            "5. 出現警告按「是」，完成後輸入 fastboot devices 確認", inf=inf)
+        self.tlog(T("🧭 手動綁定步驟：") + "\n" + steps)
+        if not self.ask_main(messagebox.askyesno, T("手動綁定驅動"), steps + "\n\n" + T("要幫你開啟「裝置管理員」和驅動資料夾嗎？")):
+            return
+        if inf:
+            self.ui(lambda: (self.clipboard_clear(), self.clipboard_append(inf)))
+            try:
+                os.startfile(os.path.dirname(inf))
+            except Exception:
+                pass
+        try:
+            subprocess.Popen(["mmc.exe", "devmgmt.msc"])
+        except Exception as e:
+            self.tlog(T("❌ 無法開啟裝置管理員：{e}", e=e))
 
     def offer_oem_driver(self, brand, problems):
         vid = problems[0]["vid"] if problems else ""
@@ -2667,6 +2699,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             if not inf:
                 raise RuntimeError(T("壓縮檔裡找不到 android_winusb.inf"))
             self.tlog(T("📦 驅動已解壓縮：{p}", p=inf))
+            self.google_inf = inf
         except Exception as e:
             self.tlog(T("❌ 下載驅動失敗: {e}", e=e))
             return False
@@ -4177,6 +4210,14 @@ Tips:
 
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
+    "⚠️ 驅動已放進 Windows，但這支手機還沒綁上驅動：{d}": "⚠️ The driver is in Windows, but the phone isn't bound to it yet: {d}",
+    "   先試試重新插拔手機（或重新開機）；還是不行就照下面的步驟手動綁定。": "   Try replugging the phone (or rebooting); if that fails, bind it manually with the steps below.",
+    "   這支手機的 USB 識別碼不在 Google 驅動的自動配對名單內，需要手動綁定，或改用原廠驅動。": "   This phone's USB ID isn't in the Google driver's auto-match list; bind it manually or use the vendor driver.",
+    "🧭 手動綁定步驟：": "🧭 Manual binding steps:",
+    "在「裝置管理員」找到帶黃色驚嘆號的「Android」，依序操作：\n1. 按右鍵 →「更新驅動程式」→「瀏覽我的電腦以尋找驅動程式」→「讓我從清單中挑選」\n2. 選「Android Device」（沒有就選「顯示所有裝置」），按「從磁片安裝」\n3. 瀏覽並選這個檔案（路徑已複製，可直接貼上）：\n   {inf}\n4. 型號選「Android Bootloader Interface」（Fastboot 用）；系統裡用 ADB 則選「Android ADB Interface」\n5. 出現警告按「是」，完成後輸入 fastboot devices 確認": "In Device Manager find \"Android\" with the yellow warning, then:\n1. Right-click → Update driver → Browse my computer → Let me pick from a list\n2. Choose \"Android Device\" (or \"Show all devices\") and click Have Disk\n3. Browse to this file (path already copied, just paste):\n   {inf}\n4. Pick \"Android Bootloader Interface\" (for Fastboot); for ADB in the system pick \"Android ADB Interface\"\n5. Press Yes at the warning, then run fastboot devices to confirm",
+    "手動綁定驅動": "Bind driver manually",
+    "要幫你開啟「裝置管理員」和驅動資料夾嗎？": "Open Device Manager and the driver folder for you?",
+    "❌ 無法開啟裝置管理員：{e}": "❌ Couldn't open Device Manager: {e}",
     "✅ 必要檔案齊全，可以開始刷機": "✅ All required files are ready",
     "剛剛拖入 {t} 個檔案：{o} 個已歸類": "Just dropped {t} file(s): {o} sorted",
     "❌ 還缺少：{n}": "❌ Still missing: {n}",
