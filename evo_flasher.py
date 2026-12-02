@@ -834,6 +834,50 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if self.settings.get("maximized"):
             self.after(100, self.maximize)
 
+    RES_PRESETS = [(920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
+
+    def set_window_size(self, w, h):
+        """一鍵調整視窗大小：超出螢幕就縮小，並置中"""
+        sw, sh, scale = self.screen_area()
+        w = min(max(w, 760), max(480, sw - 24))
+        h = min(max(h, 560), max(400, sh - 90))
+        try:
+            if self.is_maximized():
+                self.state("normal") if IS_WIN else self.attributes("-zoomed", False)
+        except Exception:
+            pass
+        x = max(0, int((sw - w) / 2 * scale))
+        y = max(0, int((sh - 40 - h) / 2 * scale))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.after(200, self.update_resolution_label)
+
+    def best_window_size(self):
+        sw, sh, _ = self.screen_area()
+        return min(1000, sw - 24), sh - 90
+
+    def show_resolution_menu(self, event=None):
+        sw, sh, _ = self.screen_area()
+        menu = tk.Menu(self, tearoff=0)
+        bw, bh = self.best_window_size()
+        menu.add_command(label=T("✨ 自動最佳（{w}×{h}）", w=bw, h=bh), command=lambda: self.set_window_size(bw, bh))
+        menu.add_separator()
+        for w, h in self.RES_PRESETS:
+            fits = w <= sw - 24 and h <= sh - 90
+            menu.add_command(
+                label=f"{w}×{h}" + ("" if fits else T("（螢幕放不下，會自動縮小）")),
+                command=lambda w=w, h=h: self.set_window_size(w, h),
+            )
+        menu.add_separator()
+        menu.add_command(label=T("⛶ 最大化視窗"), command=self.maximize)
+        menu.add_command(label=T("↩ 還原預設（920×1100）"), command=lambda: self.set_window_size(920, 1100))
+        try:
+            if event is not None:
+                menu.tk_popup(event.x_root, event.y_root)
+            else:
+                menu.tk_popup(self.btn_res.winfo_rootx(), self.btn_res.winfo_rooty() + self.btn_res.winfo_height())
+        finally:
+            menu.grab_release()
+
     def maximize(self):
         try:
             if IS_WIN:
@@ -1149,15 +1193,26 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ).grid(row=0, column=0, sticky="w")
         self.res_label = None
         if not self.compact:  # 小螢幕省略副標題，把空間留給操作區
-            self._subtitle_base = (
-                T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列")
-                + f"  ·  v{APP_VERSION}"
-            )
-            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_ACCENT, anchor="w")
-            self.res_label.grid(row=1, column=0, columnspan=2, sticky="w")
+            ctk.CTkLabel(
+                head,
+                text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列"),
+                text_color=C_ACCENT, anchor="w",
+            ).grid(row=1, column=0, columnspan=2, sticky="w")
+            self._subtitle_base = f"v{APP_VERSION}"
+            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_MUTED, anchor="w")
+            self.res_label.grid(row=2, column=0, sticky="w")
 
         right = ctk.CTkFrame(head, fg_color="transparent")
         right.grid(row=0, column=1, sticky="e")
+        self.btn_res = ctk.CTkButton(
+            head if not self.compact else right, text=T("📐 一鍵調整解析度"), width=130, height=24,
+            fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.show_resolution_menu,
+        )
+        if self.compact:
+            self.btn_res.configure(text=T("📐 解析度"), width=84, height=28)
+            self.btn_res.pack(side="left", padx=2)
+        else:
+            self.btn_res.grid(row=2, column=1, sticky="e", pady=(2, 0))
         if self.compact:
             self._subtitle_base = f"v{APP_VERSION}"
             self.res_label = ctk.CTkLabel(right, text=self._subtitle_base, text_color=C_MUTED)
@@ -4601,6 +4656,12 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "📐 一鍵調整解析度": "📐 Resize window",
+    "📐 解析度": "📐 Size",
+    "✨ 自動最佳（{w}×{h}）": "✨ Best fit ({w}×{h})",
+    "（螢幕放不下，會自動縮小）": " (too big for this screen, will shrink)",
+    "⛶ 最大化視窗": "⛶ Maximize window",
+    "↩ 還原預設（920×1100）": "↩ Restore default (920×1100)",
     " · 螢幕 {w}×{h}": " · Screen {w}×{h}",
     " · 縮放 {p}%": " · Scale {p}%",
     "找不到可以解壓縮的工具": "No tool found to extract the archive",
