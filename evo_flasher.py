@@ -1368,37 +1368,56 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         }.get(mode, str(mode))
 
     def detect_device(self):
-        """回傳 (mode, serial)；在背景執行緒呼叫"""
+        """回傳 (mode, serial)；在背景執行緒呼叫。偵測細節存在 self.detect_debug 供診斷"""
+        dbg = []
+        adb_hit = None
         try:
-            out = self.run_capture([self.get_tool_cmd("adb"), "devices"], timeout=8).stdout or ""
-            devs = parse_adb_devices(out)
+            r = self.run_capture([self.get_tool_cmd("adb"), "devices"], timeout=15)
+            out = (r.stdout or "") + (r.stderr or "")
+            dbg.append("adb devices → " + (out.strip().replace("\n", " | ") or "(空)"))
+            devs = parse_adb_devices(r.stdout or "")
             if devs:
                 serial, state = devs[0]
                 mode = {"device": "adb", "host": "adb"}.get(state, state)
                 if mode in ("adb", "recovery", "sideload", "unauthorized", "offline", "rescue"):
-                    return (mode if mode != "rescue" else "recovery"), serial
-        except Exception:
-            pass
+                    adb_hit = ((mode if mode != "rescue" else "recovery"), serial)
+        except Exception as e:
+            dbg.append(f"adb devices 失敗：{e}")
+        # adb 看到可用裝置就直接用；離線 / 未授權時 fastboot 可能才是真正的狀態，繼續檢查
+        if adb_hit and adb_hit[0] in ("adb", "recovery", "sideload"):
+            self.detect_debug = dbg
+            return adb_hit
         try:
-            out = self.run_capture([self.get_tool_cmd("fastboot"), "devices"], timeout=8).stdout or ""
+            r = self.run_capture([self.get_tool_cmd("fastboot"), "devices"], timeout=15)
+            out = (r.stdout or "") + (r.stderr or "")
+            dbg.append("fastboot devices → " + (out.strip().replace("\n", " | ") or "(空)"))
             devs = parse_fastboot_devices(out)
             if devs:
+                self.detect_debug = dbg
                 return "fastboot", devs[0][0]
-        except Exception:
-            pass
-        return None, None
+        except Exception as e:
+            dbg.append(f"fastboot devices 失敗：{e}")
+        self.detect_debug = dbg
+        return adb_hit if adb_hit else (None, None)
 
     def wait_for_mode(self, modes, timeout=90, label=None):
         """背景執行緒中等待裝置進入指定模式"""
         if label:
             self.tlog(label)
-        end = time.time() + timeout
+        start = time.time()
+        end = start + timeout
+        next_report = start + 12
         while time.time() < end and not self._closing:
             mode, serial = self.detect_device()
             if mode in modes:
                 self.dev_mode, self.dev_serial = mode, serial
                 self.ui(self.on_device_change, mode, serial, False)
                 return mode
+            if time.time() >= next_report:
+                next_report += 12
+                self.tlog(T("   …仍在等待（目前偵測：{m}）", m=self.mode_text(mode)))
+                for line in getattr(self, "detect_debug", []):
+                    self.tlog("   " + line)
             time.sleep(1.5)
         return None
 
@@ -3650,6 +3669,7 @@ EN = {
     "(尚未下載，執行 6a 時自動下載)": "(not downloaded yet; 6a downloads it automatically)",
     "🔧 ADB 工具目錄: {d}": "🔧 ADB tools folder: {d}",
     "📂 目前工作目錄: {d}": "📂 Working folder: {d}",
+    "   …仍在等待（目前偵測：{m}）": "   …still waiting (detected: {m})",
     "💡 歡迎使用 Android 刷機與 Root 工具箱！": "💡 Welcome to the Android flashing & root toolbox!",
     "🔎 搜尋 App 名稱或套件名稱...": "🔎 Search app name or package...",
     "App 名稱": "App name",
