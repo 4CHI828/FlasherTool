@@ -1957,9 +1957,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if any(ok for _, _, ok in results):
             self.tabs.set(T("⚡ 刷機"))
         if apks:
-            names = "\n".join(os.path.basename(a) for a in apks)
-            if messagebox.askyesno(T("安裝 APK"), T("要把以下 APK 安裝到手機嗎？\n\n{n}", n=names)):
-                self.install_apks(apks)
+            self.install_apks(apks)  # 加入批次安裝清單，由使用者按「開始安裝」
 
     def report_drop(self, results):
         """把這次拖入的辨識結果寫到日誌與拖放區"""
@@ -3632,35 +3630,20 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
     # ------------------------------------------------------------------ App 管理
     def choose_and_install_apks(self):
-        paths = filedialog.askopenfilenames(
-            initialdir=get_exe_dir(), title=T("選擇要安裝的 APK"), filetypes=[("APK", "*.apk")]
-        )
-        if paths:
-            self.install_apks(list(paths))
+        """開啟 APK 安裝清單（可批次加入，再一次安裝）"""
+        self.install_apks([])
 
     def install_apks(self, paths):
-        if not self.require_mode(("adb",), T("安裝 APK")):
-            return
-
-        def task():
-            ok = 0
-            for i, p in enumerate(paths):
-                self.tprogress(int(i * 100 / len(paths)), T("安裝 APK"))
-                self.tlog(T("\n📥 安裝 {n} ...", n=os.path.basename(p)))
-                try:
-                    r = self.run_capture(self.adb("install", "-r", p), timeout=600)
-                    out = self.proc_output(r)
-                    self.tlog(out)
-                    if r.returncode == 0 and "Success" in out:
-                        ok += 1
-                except Exception as e:
-                    self.tlog(T("❌ 安裝失敗：{e}", e=e))
-            self.tprogress(100, T("✅ 安裝完成"))
-            self.tlog(T("📦 安裝完成：成功 {o} / 共 {n}", o=ok, n=len(paths)))
-            if ok:
-                self.ui(self.refresh_packages)
-
-        threading.Thread(target=task, daemon=True).start()
+        win = getattr(self, "_apk_win", None)
+        try:
+            alive = win is not None and win.winfo_exists()
+        except Exception:
+            alive = False
+        if not alive:
+            win = self._apk_win = ApkQueueWindow(self)
+        win.add_files(paths)
+        win.lift()
+        win.focus_force()
 
     # ---- App 名稱快取（沒有手機端小程式時，至少顯示以前查過的名稱）
     def _label_cache_path(self):
@@ -4455,6 +4438,253 @@ def sideload_guide_sections():
     ]
 
 
+class ApkQueueWindow(ctk.CTkToplevel):
+    """APK 安裝清單：先批次加入（多選檔案、整個資料夾、拖進視窗），再一個接一個安裝"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(T("批次安裝 APK"))
+        w, h = 700, 560
+        try:
+            w, h = min(w, self.winfo_screenwidth() - 80), min(h, self.winfo_screenheight() - 120)
+        except Exception:
+            pass
+        self.geometry(f"{w}x{h}")
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.items = []  # {"path","size","status","row","icon"}
+        self.running = False
+        self.stop_flag = False
+
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.grid(row=0, column=0, padx=12, pady=(12, 4), sticky="ew")
+        ctk.CTkButton(bar, text=T("➕ 加入 APK（可多選）"), width=150, command=self.pick_files,
+                      fg_color="#10B981", hover_color="#059669").pack(side="left")
+        ctk.CTkButton(bar, text=T("📁 加入資料夾"), width=110, command=self.pick_folder).pack(side="left", padx=6)
+        ctk.CTkButton(bar, text=T("🧹 清空清單"), width=100, command=self.clear,
+                      fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER).pack(side="left")
+        self.count_label = ctk.CTkLabel(bar, text="", text_color=C_MUTED)
+        self.count_label.pack(side="right")
+
+        self.list_frame = ctk.CTkScrollableFrame(self)
+        self.list_frame.grid(row=1, column=0, padx=12, pady=4, sticky="nsew")
+        self.list_frame.grid_columnconfigure(1, weight=1)
+        self.empty_label = ctk.CTkLabel(
+            self.list_frame, text_color=C_MUTED, justify="center",
+            text=T("清單是空的\n按「➕ 加入 APK」多選檔案，或把 APK / 資料夾拖進程式視窗"),
+        )
+        self.empty_label.grid(row=0, column=0, columnspan=4, pady=40)
+
+        opts = ctk.CTkFrame(self, fg_color="transparent")
+        opts.grid(row=2, column=0, padx=12, pady=(2, 0), sticky="ew")
+        self.opt_d = ctk.CTkCheckBox(opts, text=T("允許降版安裝 (-d)"))
+        self.opt_g = ctk.CTkCheckBox(opts, text=T("自動授予權限 (-g)"))
+        self.opt_t = ctk.CTkCheckBox(opts, text=T("允許測試版 (-t)"))
+        for c in (self.opt_d, self.opt_g, self.opt_t):
+            c.pack(side="left", padx=(0, 14))
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=3, column=0, padx=12, pady=10, sticky="ew")
+        foot.grid_columnconfigure(0, weight=1)
+        self.status_label = ctk.CTkLabel(foot, text="", anchor="w", justify="left", text_color=C_MUTED)
+        self.status_label.grid(row=0, column=0, sticky="w")
+        self.btn_start = ctk.CTkButton(foot, text=T("▶ 開始安裝"), width=120, command=self.start,
+                                       fg_color="#10B981", hover_color="#059669")
+        self.btn_start.grid(row=0, column=1, padx=4)
+        ctk.CTkButton(foot, text=T("關閉"), width=80, command=self.destroy,
+                      fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER).grid(row=0, column=2)
+        self.refresh_count()
+        self.after(100, self.lift)
+
+    # ---- 清單
+    def pick_files(self):
+        paths = filedialog.askopenfilenames(
+            parent=self, initialdir=get_exe_dir(), title=T("選擇要安裝的 APK"), filetypes=[("APK", "*.apk")]
+        )
+        self.add_files(list(paths))
+
+    def pick_folder(self):
+        d = filedialog.askdirectory(parent=self, initialdir=get_exe_dir(), title=T("選擇含有 APK 的資料夾"))
+        if not d:
+            return
+        found = []
+        for root, _dirs, files in os.walk(d):
+            found += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(".apk")]
+        if not found:
+            messagebox.showinfo(T("批次安裝 APK"), T("這個資料夾裡沒有 .apk 檔案"), parent=self)
+        self.add_files(found)
+
+    def add_files(self, paths):
+        have = {os.path.normcase(os.path.abspath(i["path"])) for i in self.items}
+        for p in paths:
+            if os.path.isdir(p):
+                sub = []
+                for root, _d, files in os.walk(p):
+                    sub += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(".apk")]
+                self.add_files(sub)
+                continue
+            if not p.lower().endswith(".apk") or not os.path.isfile(p):
+                continue
+            key = os.path.normcase(os.path.abspath(p))
+            if key in have:
+                continue
+            have.add(key)
+            self.items.append({"path": p, "size": os.path.getsize(p), "status": "wait"})
+        self.rebuild()
+
+    def remove(self, item):
+        if self.running:
+            return
+        if item in self.items:
+            self.items.remove(item)
+        self.rebuild()
+
+    def clear(self):
+        if self.running:
+            return
+        self.items.clear()
+        self.rebuild()
+
+    ICONS = {"wait": "⏳", "run": "⏬", "ok": "✅", "fail": "❌", "skip": "⏹"}
+
+    def rebuild(self):
+        for w in self.list_frame.winfo_children():
+            if w is not self.empty_label:
+                w.destroy()
+        if not self.items:
+            self.empty_label.grid(row=0, column=0, columnspan=4, pady=40)
+        else:
+            self.empty_label.grid_forget()
+        for r, it in enumerate(self.items):
+            it["icon"] = ctk.CTkLabel(self.list_frame, text=self.ICONS[it["status"]], width=26)
+            it["icon"].grid(row=r, column=0, padx=(2, 4), pady=2)
+            it["name"] = ctk.CTkLabel(self.list_frame, text=os.path.basename(it["path"]), anchor="w")
+            it["name"].grid(row=r, column=1, sticky="ew", pady=2)
+            it["info"] = ctk.CTkLabel(self.list_frame, text=f"{it['size'] / 1048576:.1f} MB", text_color=C_MUTED, width=170)
+            it["info"].grid(row=r, column=2, padx=4)
+            ctk.CTkButton(self.list_frame, text="✕", width=28, height=24, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                          command=lambda it=it: self.remove(it)).grid(row=r, column=3, padx=(0, 2))
+        self.refresh_count()
+
+    def refresh_count(self):
+        n = len(self.items)
+        total = sum(i["size"] for i in self.items) / 1048576
+        self.count_label.configure(text=T("共 {n} 個 · {m:.1f} MB", n=n, m=total) if n else "")
+        self.btn_start.configure(state="normal" if n and not self.running else "disabled")
+
+    # ---- 安裝
+    def start(self):
+        if self.running:
+            return
+        if not self.app.require_mode(("adb",), T("安裝 APK")):
+            return
+        for it in self.items:
+            if it["status"] != "ok":
+                it["status"] = "wait"
+        self.rebuild()
+        self.running = True
+        self.stop_flag = False
+        self.tracker = ProgressTracker(sum(i["size"] for i in self.items))
+        self.cur = None
+        self.after(500, self._tick)
+        self.btn_start.configure(text=T("⏹ 停止"), state="normal", command=self.stop,
+                                 fg_color="#EF4444", hover_color="#DC2626")
+        flags = []
+        if self.opt_d.get():
+            flags.append("-d")
+        if self.opt_g.get():
+            flags.append("-g")
+        if self.opt_t.get():
+            flags.append("-t")
+        threading.Thread(target=self.worker, args=(flags,), daemon=True).start()
+
+    def stop(self):
+        self.stop_flag = True
+        self.btn_start.configure(state="disabled", text=T("停止中..."))
+
+    def _tick(self):
+        """安裝中每秒更新：整體已用時間、速度、剩餘時間，以及目前這個 APK 的已用時間"""
+        if not self.running:
+            return
+        try:
+            cur = self.cur
+            if cur and cur[0].get("status") == "run":
+                it, t0 = cur
+                it["info"].configure(text=f"⏱ {fmt_duration(time.time() - t0)}", text_color=C_MUTED)
+            self.status_label.configure(text=self.status_text + "\n" + self.tracker.line())
+        except Exception:
+            pass
+        self.after(1000, self._tick)
+
+    status_text = ""
+
+    def _set(self, it, status, info=None):
+        def apply():
+            it["status"] = status
+            try:
+                it["icon"].configure(text=self.ICONS[status])
+                if info is not None:
+                    it["info"].configure(text=info[:22], text_color=C_MUTED if status != "fail" else "#F87171")
+            except Exception:
+                pass
+        self.app.ui(apply)
+
+    def worker(self, flags):
+        app = self.app
+        todo = [it for it in self.items if it["status"] == "wait"]
+        ok = fail = 0
+        self.done_bytes = 0
+        self.tracker = ProgressTracker(sum(i["size"] for i in todo))
+        for i, it in enumerate(todo):
+            if self.stop_flag:
+                for rest in todo[i:]:
+                    self._set(rest, "skip")
+                break
+            name = os.path.basename(it["path"])
+            self._set(it, "run")
+            t0 = time.time()
+            self.cur = (it, t0)
+            self.status_text = f"({i + 1}/{len(todo)}) {name}"
+            app.tprogress(int(i * 100 / len(todo)), T("安裝 APK"), self.tracker)
+            app.tlog(T("\n📥 安裝 {n} ...", n=name))
+            try:
+                r = app.run_capture(app.adb("install", "-r", *flags, it["path"]), timeout=900)
+                out = app.proc_output(r)
+                app.tlog(out)
+                dt = time.time() - t0
+                self.done_bytes += it["size"]
+                self.tracker.update(self.done_bytes)
+                if r.returncode == 0 and "Success" in out:
+                    ok += 1
+                    self._set(it, "ok", f"{fmt_duration(dt)} · {fmt_speed(it['size'] / max(dt, 0.001))}")
+                else:
+                    fail += 1
+                    m = re.search(r"INSTALL_[A-Z_]+|Failure \[([^\]]+)\]", out or "")
+                    self._set(it, "fail", (m.group(0) if m else T("失敗")).replace("INSTALL_FAILED_", ""))
+                app.tlog(T("⏱ 用時 {t}，平均速度 {s}", t=fmt_duration(dt), s=fmt_speed(it["size"] / max(dt, 0.001))))
+            except Exception as e:
+                fail += 1
+                app.tlog(T("❌ 安裝失敗：{e}", e=e))
+                self._set(it, "fail", T("失敗"))
+        self.tracker.finish()
+        app.tprogress(100, T("✅ 安裝完成"), self.tracker)
+        app.tlog(T("📦 安裝完成：成功 {o} / 共 {n}　{line}", o=ok, n=ok + fail, line=self.tracker.line()))
+
+        def done():
+            self.running = False
+            try:
+                self.btn_start.configure(text=T("▶ 開始安裝"), command=self.start,
+                                         fg_color="#10B981", hover_color="#059669")
+                self.status_label.configure(text=T("完成：成功 {o}，失敗 {f}", o=ok, f=fail) + "\n" + self.tracker.line())
+                self.refresh_count()
+            except Exception:
+                pass
+            if ok:
+                app.refresh_packages()
+        app.ui(done)
+
+
 class SideloadGuide(ctk.CTkToplevel):
     def __init__(self, app):
         super().__init__(app)
@@ -4710,6 +4940,24 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "⏱ 用時 {t}，平均速度 {s}": "⏱ Took {t}, average {s}",
+    "批次安裝 APK": "Batch install APK",
+    "➕ 加入 APK（可多選）": "➕ Add APKs (multi-select)",
+    "📁 加入資料夾": "📁 Add folder",
+    "🧹 清空清單": "🧹 Clear list",
+    "清單是空的\n按「➕ 加入 APK」多選檔案，或把 APK / 資料夾拖進程式視窗": "The list is empty\nPress \"➕ Add APKs\" to multi-select files, or drag APKs / a folder onto the program window",
+    "允許降版安裝 (-d)": "Allow downgrade (-d)",
+    "自動授予權限 (-g)": "Grant all permissions (-g)",
+    "允許測試版 (-t)": "Allow test packages (-t)",
+    "▶ 開始安裝": "▶ Start install",
+    "⏹ 停止": "⏹ Stop",
+    "停止中...": "Stopping...",
+    "選擇含有 APK 的資料夾": "Choose a folder containing APKs",
+    "這個資料夾裡沒有 .apk 檔案": "No .apk files in this folder",
+    "共 {n} 個 · {m:.1f} MB": "{n} files · {m:.1f} MB",
+    "成功": "Success",
+    "失敗": "Failed",
+    "完成：成功 {o}，失敗 {f}": "Done: {o} succeeded, {f} failed",
     "📋 複製": "📋 Copy",
     "📌 貼上": "📌 Paste",
     "✅ 已複製": "✅ Copied",
@@ -5007,6 +5255,7 @@ EN = {
     "請在 Recovery 選單選擇「Reboot system now」開機。": "Choose \"Reboot system now\" in the Recovery menu.",
     "選擇要安裝的 APK": "Choose APKs to install",
     "✅ 安裝完成": "✅ Install done",
+    "📦 安裝完成：成功 {o} / 共 {n}　{line}": "📦 Install finished: {o} succeeded / {n} total  {line}",
     "📦 安裝完成：成功 {o} / 共 {n}": "📦 Installed {o} of {n}",
     "載入中...": "Loading...",
     "備份 APK": "Back up APKs",
