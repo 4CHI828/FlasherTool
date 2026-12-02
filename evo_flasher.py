@@ -2185,6 +2185,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         info["bootloader"] = False
                     elif locked == "0":
                         info["bootloader"] = True
+                    self.tlog(T("🔎 Bootloader 判斷依據：vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}",
+                                a=state or "—", b=vbs or "—", c=locked or "—"))
                     info["build"] = p.get("ro.build.id") or p.get("ro.build.display.id")
                 elif mode == "fastboot":
                     r = self.run_capture(self.fastboot("getvar", "all"), timeout=20)
@@ -2196,6 +2198,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         info["bootloader"] = v.get("unlocked") == "yes"
                     elif v.get("securestate"):
                         info["bootloader"] = v.get("securestate").lower() not in ("secure", "locked")
+                    self.tlog(T("🔎 Bootloader 判斷依據：unlocked={a} · securestate={b}",
+                                a=v.get("unlocked") or "—", b=v.get("securestate") or "—"))
                     info["build"] = v.get("version-bootloader")
                     if v.get("is-userspace") == "yes":
                         info["android"] = "fastbootd"
@@ -4656,6 +4660,8 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "🔎 Bootloader 判斷依據：vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}": "🔎 Bootloader detection: vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}",
+    "🔎 Bootloader 判斷依據：unlocked={a} · securestate={b}": "🔎 Bootloader detection: unlocked={a} · securestate={b}",
     "📐 一鍵調整解析度": "📐 Resize window",
     "📐 解析度": "📐 Size",
     "✨ 自動最佳（{w}×{h}）": "✨ Best fit ({w}×{h})",
