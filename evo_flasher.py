@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import sqlite3
 import threading
 import time
 import tkinter as tk
@@ -34,7 +35,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.15"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.16"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -374,6 +375,80 @@ def parse_usb_problem_devices(text):
 HELPER_JAR = "flasher_helper.jar"
 HELPER_REMOTE = "/data/local/tmp/flasher_helper.jar"
 OLD_INSTALL_MS = 1262304000000  # 2010-01-01：系統 App 常顯示 1970/2009 這種假日期，視為未知
+
+
+# ---- 自動分類規則與桌面整理
+# 每條規則：(分類名稱, 完整套件名稱, 關鍵字)。依序比對，先符合的勝出。
+# 關鍵字比對「使用者 App」的套件名稱與 App 名稱（不分大小寫）；系統 App 只看完整套件名稱，
+# 避免幾百個系統元件被關鍵字誤分。程式旁放 launcher_categories.json 可覆寫這份內建規則。
+CAT_RULES_FILE = "launcher_categories.json"
+DEFAULT_CAT_RULES = [
+    ("市場", ["co.tech.apkgames", "com.apkpure.aegon", "com.liteapks.androidapps", "com.android.vending",
+            "com.revanced.net.revancedmanager"],
+     ["apk", "store", "market", "revanced", "商店", "市集"]),
+    ("系統", ["ccc71.at.free", "com.catalinagroup.callrecorder", "com.catalinagroup.callrecorder.helper",
+            "com.chiller3.bcr", "com.topjohnwu.magisk", "me.weishu.kernelsu", "me.bmax.apatch",
+            "io.chaldeaprjkt.gamespace", "org.lunaris.dolby", "com.android.axion.sandbox",
+            "com.google.android.apps.safetyhub"],
+     ["magisk", "kernelsu", "apatch", "root", "battery", "recorder", "dolby", "安全", "電池", "錄音"]),
+    ("影音", ["com.hgplayer.app", "cc.astron.player", "com.codex.publicmediadownloader",
+            "com.google.android.apps.photos", "com.android.camera", "com.caf.fmradio",
+            "com.google.android.youtube"],
+     ["player", "video", "music", "camera", "photo", "gallery", "radio", "youtube", "播放", "影音", "音樂", "相機", "相簿"]),
+    ("網路", ["alook.browser", "com.google.android.googlequicksearchbox", "com.google.android.apps.bard",
+            "org.zwanoo.android.speedtest", "com.overlook.android.fing", "com.idea.share"],
+     ["browser", "speedtest", "wifi", "vpn", "share", "瀏覽器", "網路"]),
+    ("導航天氣", ["com.kingwaytek.naviking3d", "tw.com.ainvest.outpack", "de.mdiener.rain.usa",
+              "com.droid27.sensev2flipclockweather", "com.google.android.apps.weather", "com.t11.skyview",
+              "com.google.android.apps.maps"],
+     ["navi", "map", "weather", "rain", "導航", "天氣", "氣象", "測速"]),
+    ("社群", ["com.facebook.katana", "com.instagram.android", "com.phantom.checker", "jp.naver.line.android",
+            "com.facebook.orca", "org.telegram.messenger", "com.whatsapp", "com.discord"],
+     ["facebook", "instagram", "whatsapp", "telegram", "messenger", "threads", "twitter", "discord"]),
+    ("工具", ["com.estrongs.android.pop", "com.google.android.apps.nbu.files", "com.google.android.calculator",
+            "com.google.android.calendar", "com.google.android.deskclock", "com.google.android.contacts",
+            "com.clover.daysmatter"],
+     ["file", "calculator", "calendar", "clock", "contacts", "notes", "檔案", "計算機", "日曆", "時鐘"]),
+]
+# 整理桌面時不放進資料夾、直接擺在桌面的 App
+HOME_STANDALONE = ("com.android.settings",)
+LAUNCHER_TMP_REMOTE = "/sdcard/Download/_flasher_launcher.db"
+LAUNCHER_INTENT = ("#Intent;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;"
+                   "launchFlags=0x10200000;component={c};end")
+
+
+def load_cat_rules():
+    """讀取程式旁的 launcher_categories.json（格式：{"folders":[{"name","packages","keywords"}]}），沒有就用內建規則"""
+    path = os.path.join(get_exe_dir(), CAT_RULES_FILE)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        rules = [(str(x["name"]), list(x.get("packages") or []), list(x.get("keywords") or []))
+                 for x in data.get("folders", []) if x.get("name")]
+        if rules:
+            return rules
+    except Exception:
+        pass
+    return DEFAULT_CAT_RULES
+
+
+def guess_category(pkg, label, system, rules):
+    """依規則猜分類；猜不到回傳空字串"""
+    for name, pkgs, _kw in rules:
+        if pkg in pkgs:
+            return name
+    if system:
+        return ""
+    text = f"{pkg}\n{label}".lower()
+    for name, _pkgs, kws in rules:
+        for k in kws:
+            try:
+                if k and re.search(k.lower(), text):
+                    return name
+            except re.error:
+                if k.lower() in text:
+                    return name
+    return ""
 
 
 def find_helper_jar():
@@ -1699,10 +1774,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         bottom.grid_columnconfigure(0, weight=1)
         self.app_count = ctk.CTkLabel(bottom, text=T("按「重新整理清單」載入手機上的 App"), text_color=C_MUTED, anchor="w")
         self.app_count.grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(bottom, text=T("🗂 整理桌面"), width=110, command=self.arrange_home_screen,
+                      fg_color="#7C3AED", hover_color="#6D28D9").grid(row=0, column=1, padx=4)
         ctk.CTkButton(bottom, text=T("💾 備份所選 APK"), width=130, command=self.backup_selected_apps,
-                      fg_color="#0284C7", hover_color="#0369A1").grid(row=0, column=1, padx=4)
+                      fg_color="#0284C7", hover_color="#0369A1").grid(row=0, column=2, padx=4)
         ctk.CTkButton(bottom, text=T("🗑 移除所選"), width=110, command=self.uninstall_selected_apps,
-                      fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=2, padx=(4, 0))
+                      fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=3, padx=(4, 0))
 
     def apply_listbox_theme(self):
         """App 表格 (ttk.Treeview) 跟著深淺色與縮放比例調整"""
@@ -4166,6 +4243,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 dele.add_command(label=c, command=lambda c=c: self.ask_delete_category(c))
             menu.add_cascade(label=T("✏️ 重新命名分類"), menu=ren)
             menu.add_cascade(label=T("🗑 刪除分類（App 保留）"), menu=dele)
+        menu.add_separator()
+        menu.add_command(label=T("🤖 自動分類未分類的 App"), command=self.auto_categorize_apps)
+        menu.add_command(label=T("🗂 依分類整理手機桌面（需 Root）"), command=self.arrange_home_screen)
+        menu.add_command(label=T("↩️ 還原桌面備份..."), command=self.restore_home_backup)
         try:
             if event is not None:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -4201,6 +4282,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         names = "、".join(self._apps.get(p, {}).get("label", p) for p in pkgs)
         messagebox.showinfo(
             T("桌面資料夾"),
+            T("💡 手機有 Root 的話，可以把這些 App 設成同一個分類，再按「🗂 整理桌面」自動建立資料夾。") + "\n\n" +
             T("自動拖曳合併資料夾的功能，在實機測試中會讓圖示從桌面消失"
               "（App 不會被移除安裝，捷徑通常會回到「往上滑的抽屜」裡），換了兩種不同的模擬拖曳方式結果都一樣，"
               "所以這個功能改成手動教學，不會再自動對手機操作：\n\n"
@@ -4210,6 +4292,243 @@ class FlasherApp(ctk.CTk, *_DnDBase):
               "3. 再把其他圖示依序拖進同一個資料夾\n"
               "4. 點開資料夾可以自行命名", n=names),
         )
+
+    # ---- 自動分類 / 依分類整理桌面
+    def auto_categorize_apps(self):
+        """依規則替「未分類」的 App 設定分類（已手動分類的不動）"""
+        if not self._apps:
+            messagebox.showinfo(T("自動分類"), T("請先按「🔄 重新整理清單」載入手機上的 App。"))
+            return
+        rules = load_cat_rules()
+        store = self._cat_store()
+        guess = {}
+        for p, a in self._apps.items():
+            if store.get(p):
+                continue
+            c = guess_category(p, a.get("label", p), a.get("system", False), rules)
+            if c:
+                guess[p] = c
+        if not guess:
+            messagebox.showinfo(T("自動分類"), T("沒有可以自動分類的 App（規則都沒對到，或都已經分類過了）。"))
+            return
+        counts = {}
+        for c in guess.values():
+            counts[c] = counts.get(c, 0) + 1
+        summary = "\n".join(f"  {c}：{n}" for c, n in sorted(counts.items(), key=lambda x: -x[1]))
+        if not messagebox.askyesno(
+            T("自動分類"),
+            T("將替 {n} 個未分類的 App 設定分類：\n\n{s}\n\n已經手動分類的 App 不會被改動。要繼續嗎？", n=len(guess), s=summary),
+        ):
+            return
+        store.update(guess)
+        self.refresh_cat_menu()
+        self.apply_app_filter()
+        self.save_settings()
+        self.sync_categories_to_phone()
+        self.log(T("🤖 已自動分類 {n} 個 App", n=len(guess)))
+
+    def arrange_home_screen(self):
+        """依 FlasherTool 的分類，直接改寫手機桌面程式的資料庫，把 App 排成資料夾（需要 Root）"""
+        if not self.require_mode(("adb",), T("整理桌面")):
+            return
+        if not any(self._cat_store().values()):
+            messagebox.showinfo(
+                T("整理桌面"),
+                T("目前這支手機還沒有任何 App 分類。\n\n請先在清單選取 App →「🏷 分類」設定分類，"
+                  "或用「🏷 分類」→「🤖 自動分類未分類的 App」。"),
+            )
+            return
+        if not messagebox.askyesno(
+            T("整理桌面"),
+            T("將依目前的分類重新排列手機桌面：\n\n"
+              "• 每個分類變成一個資料夾（只有 1 個 App 的分類直接放圖示）\n"
+              "• 沒有分類的 App 放進「其他」資料夾\n"
+              "• 下方固定列不動；App 本身不會被移除，抽屜裡都還在\n"
+              "• 會先把目前的桌面備份到程式旁的 launcher_backups，可用「↩️ 還原桌面備份」還原\n\n"
+              "需要 Root（Magisk / KSU 要允許「Shell」的超級使用者請求）。要繼續嗎？"),
+        ):
+            return
+
+        def task():
+            try:
+                with self.busy():
+                    self._do_arrange_home()
+            except Exception as e:
+                self.tlog(T("❌ 整理桌面失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _launcher_target(self, prefix):
+        """找出桌面程式與它的資料庫；回傳 dict 或 None（並寫日誌說明原因）"""
+        r = self.run_capture(self.adb("shell", "cmd package resolve-activity --brief "
+                                      "-a android.intent.action.MAIN -c android.intent.category.HOME"), timeout=20)
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if "/" in ln]
+        if not lines:
+            self.tlog(T("❌ 找不到手機的桌面程式"))
+            return None
+        pkg = lines[-1].split("/")[0]
+        r = self.run_capture(self.adb("shell", self._as_root(prefix, f"ls -t /data/data/{pkg}/databases/")), timeout=20)
+        names = [ln.strip() for ln in (r.stdout or "").splitlines() if re.match(r"^launcher.*\.db$", ln.strip())]
+        if not names:
+            self.tlog(T("❌ 桌面程式 {p} 不是 Launcher3 系列（找不到 launcher*.db），目前不支援", p=pkg))
+            return None
+        db = f"/data/data/{pkg}/databases/{names[0]}"
+        owner = (self.run_capture(self.adb("shell", self._as_root(prefix, f"stat -c %u:%g {db}")),
+                                  timeout=20).stdout or "").strip().splitlines()
+        if not owner or not re.match(r"^\d+:\d+$", owner[-1]):
+            self.tlog(T("❌ 無法讀取桌面資料庫的擁有者"))
+            return None
+        cols, rows = 4, 5
+        m = re.match(r"launcher_(\d+)_by_(\d+)\.db", names[0])
+        if m:
+            cols, rows = int(m.group(1)), int(m.group(2))
+        return {"pkg": pkg, "db": db, "name": names[0], "owner": owner[-1], "cols": cols, "rows": rows}
+
+    def _push_launcher_db(self, prefix, t, local):
+        r = self.run_capture(self.adb("push", local, LAUNCHER_TMP_REMOTE), timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(self.proc_output(r))
+        db = t["db"]
+        self.run_capture(self.adb("shell", self._as_root(
+            prefix,
+            f"am force-stop {t['pkg']}; cat {LAUNCHER_TMP_REMOTE} > {db}; rm -f {db}-journal {db}-wal {db}-shm; "
+            f"chown {t['owner']} {db}; chmod 660 {db}; restorecon {db} 2>/dev/null; rm -f {LAUNCHER_TMP_REMOTE}",
+        )), timeout=30)
+        self.run_capture(self.adb("shell", "input keyevent KEYCODE_HOME"), timeout=15)
+
+    def _do_arrange_home(self):
+        self.tlog(T("\n=== 依分類整理手機桌面 ==="))
+        prefix = self._root_prefix()
+        if prefix is None:
+            self.tlog(T("❌ 沒有 Root 權限。請在 Magisk →「超級使用者」→ ＋ → 顯示系統應用程式 → 勾選「Shell」後再試一次。"))
+            return
+        t = self._launcher_target(prefix)
+        if not t:
+            return
+        self.tlog(T("🏠 桌面程式：{p}（{n}，{c}×{r}）", p=t["pkg"], n=t["name"], c=t["cols"], r=t["rows"]))
+
+        # 可以從桌面開啟的 App
+        r = self.run_capture(self.adb("shell", "cmd package query-activities --brief "
+                                      "-a android.intent.action.MAIN -c android.intent.category.LAUNCHER"), timeout=60)
+        comps = {}
+        for ln in (r.stdout or "").splitlines():
+            ln = ln.strip()
+            if re.match(r"^[\w.]+/[\w.$]+$", ln):
+                comps.setdefault(ln.split("/")[0], ln)
+
+        # 取出資料庫並備份
+        work = tempfile.mkdtemp(prefix="flasher_launcher_")
+        local = os.path.join(work, "launcher.db")
+        self.run_capture(self.adb("shell", self._as_root(prefix, f"am force-stop {t['pkg']}; cp {t['db']} {LAUNCHER_TMP_REMOTE}")), timeout=30)
+        r = self.run_capture(self.adb("pull", LAUNCHER_TMP_REMOTE, local), timeout=60)
+        self.run_capture(self.adb("shell", f"rm -f {LAUNCHER_TMP_REMOTE}"), timeout=15)
+        if r.returncode != 0 or not os.path.isfile(local):
+            self.tlog(T("❌ 無法取得桌面資料庫：{e}", e=self.proc_output(r)))
+            return
+        bdir = os.path.join(get_exe_dir(), "launcher_backups")
+        os.makedirs(bdir, exist_ok=True)
+        backup = os.path.join(bdir, f"{self.dev_serial or 'device'}_{t['name']}_{timestamp()}.bak")
+        shutil.copy2(local, backup)
+        self.tlog(T("💾 已備份目前的桌面：{p}", p=backup))
+
+        con = sqlite3.connect(local)
+        try:
+            cur = con.cursor()
+            cur.execute("SELECT intent FROM favorites WHERE container=-101 AND intent IS NOT NULL")
+            hotseat = set()
+            for (intent,) in cur.fetchall():
+                m = re.search(r"component=([^;/]+)/", intent or "")
+                if m:
+                    hotseat.add(m.group(1))
+
+            # 分組：分類 → App；沒分類的進「其他」
+            store = self._cat_store()
+            other = T("其他")
+            rule_order = [name for name, _p, _k in load_cat_rules()]
+            groups, standalone = {}, []
+            for pkg, comp in comps.items():
+                if pkg == t["pkg"] or pkg in hotseat:
+                    continue
+                a = self._apps.get(pkg) or {}
+                label = a.get("label") or self._label_cache.get(pkg) or pkg.split(".")[-1]
+                entry = (label, comp)
+                cat = store.get(pkg, "")
+                if not cat and pkg in HOME_STANDALONE:
+                    standalone.append(entry)
+                else:
+                    groups.setdefault(cat or other, []).append(entry)
+            order = sorted(groups, key=lambda c: (c == other, rule_order.index(c) if c in rule_order else len(rule_order), c))
+
+            items = []  # (title, [(label, comp)...])；title 為 None 代表單一圖示
+            for c in order:
+                apps = sorted(groups[c], key=lambda x: x[0].lower())
+                items.append((c, apps) if len(apps) >= 2 else (None, apps))
+            items += [(None, [e]) for e in sorted(standalone)]
+
+            start_row = 1  # 第 0 列通常是 Google 小工具（日期/天氣）
+            per_screen = t["cols"] * max(1, t["rows"] - start_row)
+            now = int(time.time() * 1000)
+            ins = ("INSERT INTO favorites(_id,title,intent,container,screen,cellX,cellY,spanX,spanY,itemType,modified,rank) "
+                   "VALUES (?,?,?,?,?,?,?,1,1,?,?,?)")
+            cur.execute("DELETE FROM favorites WHERE container <> -101")
+            cur.execute("SELECT COALESCE(MAX(_id), 0) FROM favorites")
+            next_id = max(1000, cur.fetchone()[0] + 1)
+            for slot, (title, apps) in enumerate(items):
+                screen, pos = divmod(slot, per_screen)
+                x, y = pos % t["cols"], start_row + pos // t["cols"]
+                if title:
+                    fid = next_id
+                    next_id += 1
+                    cur.execute(ins, (fid, title, None, -100, screen, x, y, 2, now, 0))
+                    for rank, (label, comp) in enumerate(apps):
+                        cur.execute(ins, (next_id, label, LAUNCHER_INTENT.format(c=comp), fid, 0,
+                                          rank % 4, rank // 4, 0, now, rank))
+                        next_id += 1
+                    self.tlog(T("  📁 {t}（{n}）：{a}", t=title, n=len(apps), a="、".join(l for l, _c in apps)))
+                else:
+                    label, comp = apps[0]
+                    cur.execute(ins, (next_id, label, LAUNCHER_INTENT.format(c=comp), -100, screen, x, y, 0, now, 0))
+                    next_id += 1
+                    self.tlog(T("  ▫️ {a}", a=label))
+            con.commit()
+            ok = cur.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            con.close()
+        if ok != "ok":
+            self.tlog(T("❌ 資料庫檢查失敗（{e}），手機沒有被修改", e=ok))
+            return
+
+        self._push_launcher_db(prefix, t, local)
+        shutil.rmtree(work, ignore_errors=True)
+        self.tlog(T("✅ 桌面整理完成，共 {n} 個 App。不滿意可用「🏷 分類」→「↩️ 還原桌面備份」還原。", n=sum(len(a) for _t, a in items)))
+
+    def restore_home_backup(self):
+        if not self.require_mode(("adb",), T("還原桌面備份")):
+            return
+        bdir = os.path.join(get_exe_dir(), "launcher_backups")
+        path = filedialog.askopenfilename(
+            title=T("選擇要還原的桌面備份"), initialdir=bdir if os.path.isdir(bdir) else get_exe_dir(),
+            filetypes=[(T("桌面備份"), "*.bak *.db"), (T("所有檔案"), "*.*")],
+        )
+        if not path:
+            return
+
+        def task():
+            try:
+                with self.busy():
+                    prefix = self._root_prefix()
+                    if prefix is None:
+                        self.tlog(T("❌ 沒有 Root 權限。請在 Magisk →「超級使用者」→ ＋ → 顯示系統應用程式 → 勾選「Shell」後再試一次。"))
+                        return
+                    t = self._launcher_target(prefix)
+                    if not t:
+                        return
+                    self._push_launcher_db(prefix, t, path)
+                    self.tlog(T("✅ 已還原桌面：{p}", p=os.path.basename(path)))
+            except Exception as e:
+                self.tlog(T("❌ 還原桌面失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
 
     def sync_categories_to_phone(self):
         """把目前這支手機的分類寫到手機，換電腦或重新安裝程式後可以還原"""
@@ -6459,6 +6778,39 @@ EN = {
     "➖ 縮小": "➖ Smaller",
     "⛶ 最大化": "⛶ Maximize",
     "🗗 還原": "🗗 Restore",
+    "🤖 自動分類未分類的 App": "🤖 Auto-categorize uncategorized apps",
+    "🗂 依分類整理手機桌面（需 Root）": "🗂 Arrange home screen by category (root)",
+    "↩️ 還原桌面備份...": "↩️ Restore home screen backup...",
+    "🗂 整理桌面": "🗂 Arrange home",
+    "自動分類": "Auto-categorize",
+    "請先按「🔄 重新整理清單」載入手機上的 App。": "Press \"🔄 Refresh list\" first to load the phone's apps.",
+    "沒有可以自動分類的 App（規則都沒對到，或都已經分類過了）。": "No apps to auto-categorize (no rule matched, or all are already categorized).",
+    "將替 {n} 個未分類的 App 設定分類：\n\n{s}\n\n已經手動分類的 App 不會被改動。要繼續嗎？": "Set categories for {n} uncategorized apps:\n\n{s}\n\nApps you already categorized are left alone. Continue?",
+    "🤖 已自動分類 {n} 個 App": "🤖 Auto-categorized {n} app(s)",
+    "整理桌面": "Arrange home screen",
+    "目前這支手機還沒有任何 App 分類。\n\n請先在清單選取 App →「🏷 分類」設定分類，或用「🏷 分類」→「🤖 自動分類未分類的 App」。": "This phone has no app categories yet.\n\nSelect apps → \"🏷 Category\" to set one, or use \"🏷 Category\" → \"🤖 Auto-categorize uncategorized apps\".",
+    "將依目前的分類重新排列手機桌面：\n\n• 每個分類變成一個資料夾（只有 1 個 App 的分類直接放圖示）\n• 沒有分類的 App 放進「其他」資料夾\n• 下方固定列不動；App 本身不會被移除，抽屜裡都還在\n• 會先把目前的桌面備份到程式旁的 launcher_backups，可用「↩️ 還原桌面備份」還原\n\n需要 Root（Magisk / KSU 要允許「Shell」的超級使用者請求）。要繼續嗎？": "The phone's home screen will be rearranged by category:\n\n• Each category becomes a folder (a category with 1 app stays a single icon)\n• Uncategorized apps go into an \"Other\" folder\n• The dock is kept; no app is uninstalled, all stay in the app drawer\n• The current home screen is backed up to launcher_backups next to this program; use \"↩️ Restore home screen backup\" to undo\n\nRequires root (allow \"Shell\" in Magisk / KSU). Continue?",
+    "❌ 整理桌面失敗：{e}": "❌ Arranging the home screen failed: {e}",
+    "❌ 找不到手機的桌面程式": "❌ Couldn't find the phone's launcher",
+    "❌ 桌面程式 {p} 不是 Launcher3 系列（找不到 launcher*.db），目前不支援": "❌ Launcher {p} isn't Launcher3-based (no launcher*.db), not supported",
+    "❌ 無法讀取桌面資料庫的擁有者": "❌ Couldn't read the owner of the launcher database",
+    "\n=== 依分類整理手機桌面 ===": "\n=== Arrange home screen by category ===",
+    "❌ 沒有 Root 權限。請在 Magisk →「超級使用者」→ ＋ → 顯示系統應用程式 → 勾選「Shell」後再試一次。": "❌ No root. In Magisk → Superuser → ＋ → show system apps → tick \"Shell\", then try again.",
+    "🏠 桌面程式：{p}（{n}，{c}×{r}）": "🏠 Launcher: {p} ({n}, {c}×{r})",
+    "❌ 無法取得桌面資料庫：{e}": "❌ Couldn't fetch the launcher database: {e}",
+    "💾 已備份目前的桌面：{p}": "💾 Current home screen backed up: {p}",
+    "其他": "Other",
+    "  📁 {t}（{n}）：{a}": "  📁 {t} ({n}): {a}",
+    "  ▫️ {a}": "  ▫️ {a}",
+    "❌ 資料庫檢查失敗（{e}），手機沒有被修改": "❌ Database check failed ({e}); the phone was not changed",
+    "✅ 桌面整理完成，共 {n} 個 App。不滿意可用「🏷 分類」→「↩️ 還原桌面備份」還原。": "✅ Home screen arranged ({n} apps). To undo: \"🏷 Category\" → \"↩️ Restore home screen backup\".",
+    "還原桌面備份": "Restore home screen backup",
+    "選擇要還原的桌面備份": "Choose a home screen backup to restore",
+    "桌面備份": "Home screen backup",
+    "所有檔案": "All files",
+    "✅ 已還原桌面：{p}": "✅ Home screen restored: {p}",
+    "❌ 還原桌面失敗：{e}": "❌ Restoring the home screen failed: {e}",
+    "💡 手機有 Root 的話，可以把這些 App 設成同一個分類，再按「🗂 整理桌面」自動建立資料夾。": "💡 With root, give these apps the same category and press \"🗂 Arrange home\" to build the folder automatically.",
 }
 
 
