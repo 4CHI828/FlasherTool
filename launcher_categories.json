@@ -1,0 +1,48 @@
+{
+  "_說明": "整理桌面用的分類規則。folders 依順序擺放；每個 App 依序比對，先符合的資料夾勝出。packages = 完整套件名稱；keywords = 套件名稱或 App 名稱包含的關鍵字（不分大小寫，可用正規表示式）。",
+  "startRow": 1,
+  "standalone": [
+    "com.android.settings"
+  ],
+  "otherFolder": "其他",
+  "labels": {
+    "app.morphe.android.apps.photos": "相簿 Morphe"
+  },
+  "folders": [
+    {
+      "name": "市場",
+      "packages": ["co.tech.apkgames", "com.apkpure.aegon", "com.liteapks.androidapps", "com.android.vending", "com.revanced.net.revancedmanager"],
+      "keywords": ["apk", "store", "market", "revanced", "商店", "市集"]
+    },
+    {
+      "name": "系統",
+      "packages": ["ccc71.at.free", "com.catalinagroup.callrecorder", "com.catalinagroup.callrecorder.helper", "com.chiller3.bcr", "com.topjohnwu.magisk", "io.chaldeaprjkt.gamespace", "org.lunaris.dolby", "com.android.axion.sandbox", "com.google.android.apps.safetyhub"],
+      "keywords": ["magisk", "root", "battery", "recorder", "dolby", "安全", "電池", "錄音"]
+    },
+    {
+      "name": "影音",
+      "packages": ["com.hgplayer.app", "cc.astron.player", "com.codex.publicmediadownloader", "com.google.android.apps.photos", "com.android.camera", "com.caf.fmradio"],
+      "keywords": ["player", "video", "music", "camera", "photo", "gallery", "radio", "youtube", "播放", "影音", "音樂", "相機", "相簿"]
+    },
+    {
+      "name": "網路",
+      "packages": ["alook.browser", "com.google.android.googlequicksearchbox", "com.google.android.apps.bard", "org.zwanoo.android.speedtest", "com.overlook.android.fing", "com.idea.share"],
+      "keywords": ["browser", "speedtest", "wifi", "vpn", "share", "瀏覽器", "網路"]
+    },
+    {
+      "name": "導航天氣",
+      "packages": ["com.kingwaytek.naviking3d", "tw.com.ainvest.outpack", "de.mdiener.rain.usa", "com.droid27.sensev2flipclockweather", "com.google.android.apps.weather", "com.t11.skyview"],
+      "keywords": ["navi", "map", "weather", "rain", "導航", "天氣", "氣象", "測速"]
+    },
+    {
+      "name": "社群",
+      "packages": ["com.facebook.katana", "com.instagram.android", "com.phantom.checker", "jp.naver.line.android"],
+      "keywords": ["facebook", "instagram", "whatsapp", "telegram", "messenger", "threads", "twitter", "discord"]
+    },
+    {
+      "name": "工具",
+      "packages": ["com.estrongs.android.pop", "com.google.android.apps.nbu.files", "com.google.android.calculator", "com.google.android.calendar", "com.google.android.deskclock", "com.google.android.contacts", "com.clover.daysmatter"],
+      "keywords": ["file", "calculator", "calendar", "clock", "contacts", "notes", "檔案", "計算機", "日曆", "時鐘"]
+    }
+  ]
+}
