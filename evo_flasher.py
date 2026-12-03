@@ -4039,7 +4039,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not messagebox.askyesno(
             T("桌面資料夾"),
             T("程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n"
-              "• 只能移動「已經放在桌面這一頁」的圖示（抽屜裡的不行）\n"
+              "• 至少要有 1 個 App 的圖示已在桌面這一頁（當作資料夾的位置）；不在桌面的會到抽屜往下捲動尋找再拖過來\n"
               "• 過程中請不要碰手機，也不要讓螢幕關閉\n"
               "• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？", n=len(pkgs)),
         ):
@@ -4066,8 +4066,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     for p, lb, ic in found:
                         self.tlog(("  ✅ " if ic else "  ❌ ") + lb + (T("（在桌面上）") if ic else T("（桌面這一頁找不到）")))
                     present = [(p, lb, ic) for p, lb, ic in found if ic]
-                    if len(present) < 2:
-                        self.tlog(T("⏹ 桌面這一頁找到的圖示少於 2 個；請先在手機翻到那些圖示所在的桌面頁面，再按一次。"))
+                    missing = [(p, lb) for p, lb, ic in found if not ic]
+                    if not present:
+                        self.tlog(T("⏹ 桌面這一頁一個都找不到；請先把其中一個 App 放到桌面當作資料夾的位置（或翻到它所在的桌面頁面），再按一次。"))
                         return
                     tx, ty = present[0][2]["x"], present[0][2]["y"]
                     done = 0
@@ -4083,11 +4084,59 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                             break
                         done += 1
                         time.sleep(1.5)
+                    if missing:
+                        done += self._drag_from_drawer(missing, tx, ty, present[0][1], dump)
                     self.tlog(T("📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。", d=done))
             except Exception as e:
                 self.tlog(T("❌ 桌面整理失敗：{e}", e=e))
 
         threading.Thread(target=task, daemon=True).start()
+
+    def _screen_size(self):
+        out = self.run_capture(self.adb("shell", "wm", "size"), timeout=10).stdout or ""
+        sizes = re.findall(r"(\d+)x(\d+)", out)
+        if sizes:
+            w, h = map(int, sizes[-1])  # 有 Override size 時取最後一個
+            return w, h
+        return 1080, 2400
+
+    def _drag_from_drawer(self, missing, tx, ty, target_label, dump):
+        """桌面上沒有的 App：打開抽屜、往下捲動找圖示，再拖到桌面的資料夾位置（盡力而為）"""
+        w, h = self._screen_size()
+        done = 0
+        for p, lb in missing:
+            self.tlog(T("  🗂 到抽屜找 {n} ...", n=lb))
+            self.run_capture(self.adb("shell", "input", "keyevent", "KEYCODE_HOME"), timeout=10)
+            time.sleep(1.0)
+            self.run_capture(self.adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.9)), str(w // 2), str(int(h * 0.3)), "350"), timeout=10)
+            time.sleep(1.2)
+            ic, last = None, None
+            for _ in range(14):
+                icons = dump()
+                ic = find_icon(icons, lb)
+                names = tuple(sorted(i["label"] for i in icons))
+                if ic or names == last:
+                    break
+                last = names
+                self.run_capture(
+                    self.adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.75)), str(w // 2), str(int(h * 0.25)), "450"),
+                    timeout=10,
+                )
+                time.sleep(0.8)
+            if not ic:
+                self.tlog(T("  ❌ 抽屜裡找不到 {n}（可能名稱不同，或抽屜不是上下捲動）", n=lb))
+                continue
+            self.tlog(T("  ↪ 從抽屜拖曳 {n} → {t}", n=lb, t=target_label))
+            r = self.run_capture(
+                self.adb("shell", "input", "draganddrop", str(ic["x"]), str(ic["y"]), str(tx), str(ty), "1400"), timeout=25,
+            )
+            if r.returncode != 0:
+                self.tlog(T("❌ 拖曳指令失敗：{e}", e=self.proc_output(r)))
+                break
+            done += 1
+            time.sleep(1.8)
+        self.run_capture(self.adb("shell", "input", "keyevent", "KEYCODE_HOME"), timeout=10)
+        return done
 
     def sync_categories_to_phone(self):
         """把目前這支手機的分類寫到手機，換電腦或重新安裝程式後可以還原"""
@@ -5476,9 +5525,13 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "⏹ 桌面這一頁一個都找不到；請先把其中一個 App 放到桌面當作資料夾的位置（或翻到它所在的桌面頁面），再按一次。": "⏹ None of the apps are on this home screen page; put one of them on the home screen as the folder's spot (or swipe to its page) and try again.",
+    "  🗂 到抽屜找 {n} ...": "  🗂 Looking for {n} in the app drawer ...",
+    "  ❌ 抽屜裡找不到 {n}（可能名稱不同，或抽屜不是上下捲動）": "  ❌ {n} not found in the drawer (the name may differ, or the drawer doesn't scroll vertically)",
+    "  ↪ 從抽屜拖曳 {n} → {t}": "  ↪ Dragging {n} from the drawer → {t}",
     "桌面資料夾": "Desktop folder",
     "請先在清單選取至少 2 個 App。": "Select at least 2 apps in the list first.",
-    "程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n• 只能移動「已經放在桌面這一頁」的圖示（抽屜裡的不行）\n• 過程中請不要碰手機，也不要讓螢幕關閉\n• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？": "The tool will go to the phone's home screen and simulate finger drags to merge the icons of {n} apps into one folder.\n\n• Only icons already on the current home screen page can be moved (not ones in the app drawer)\n• Don't touch the phone and keep the screen on\n• Needs Android 12+; launchers differ a lot, so it may fail\n\nStart?",
+    "程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n• 至少要有 1 個 App 的圖示已在桌面這一頁（當作資料夾的位置）；不在桌面的會到抽屜往下捲動尋找再拖過來\n• 過程中請不要碰手機，也不要讓螢幕關閉\n• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？": "The tool will go to the phone's home screen and simulate finger drags to merge the icons of {n} apps into one folder.\n\n• At least 1 app's icon must already be on this home screen page (it becomes the folder's spot); apps not on the home screen are looked up by scrolling the app drawer and dragged over\n• Don't touch the phone and keep the screen on\n• Needs Android 12+; launchers differ a lot, so it may fail\n\nStart?",
     "❌ 這支手機是 Android {v} 以下，不支援模擬拖曳（需要 Android 12 以上）。": "❌ This phone runs Android {v} or lower; simulated dragging needs Android 12+.",
     "\n📂 === 把 {n} 個 App 圖示合併成桌面資料夾 ===": "\n📂 === Merging {n} app icons into a desktop folder ===",
     "（在桌面上）": " (on the home screen)",
