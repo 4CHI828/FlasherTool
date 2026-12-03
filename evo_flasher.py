@@ -1255,10 +1255,17 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         )
         self.status_label.grid(row=0, column=0, columnspan=2, padx=12, pady=(6, 0), sticky="w")
 
+        btns = ctk.CTkFrame(panel, fg_color="transparent")
+        btns.grid(row=0, column=2, padx=10, pady=(6, 0), sticky="e")
+        self.btn_update_pt = ctk.CTkButton(
+            btns, text="⬇️ ADB", width=70, height=26,
+            fg_color="#8E44AD", hover_color="#732D91", command=self.download_latest_platform_tools,
+        )
+        self.btn_update_pt.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            panel, text=T("🔄 重新整理"), width=90, height=26,
+            btns, text=T("🔄 重新整理"), width=90, height=26,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.refresh_device_info,
-        ).grid(row=0, column=2, padx=10, pady=(6, 0), sticky="e")
+        ).pack(side="left")
 
         info = ctk.CTkFrame(panel, fg_color="transparent")
         info.grid(row=1, column=0, columnspan=3, padx=12, pady=(2, 6), sticky="ew")
@@ -1396,10 +1403,32 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 pass
         self._check_job = self.after(200, self.update_file_check)
 
+    def toggle_files(self):
+        self.files_open = not self.files_open
+        self.settings["files_open"] = self.files_open
+        self.apply_files_open()
+
+    def apply_files_open(self):
+        if not hasattr(self, "btn_files_toggle") or not hasattr(self, "file_frame"):
+            return
+        if self.files_open:
+            self.file_frame.grid()
+        else:
+            self.file_frame.grid_remove()
+        n = 0
+        try:
+            n = sum(1 for v in list(self.img_paths.values()) + [self.rom_path, self.addon_path, self.patched_boot_path] if v.get().strip())
+        except Exception:
+            pass
+        arrow = "▼" if self.files_open else "▶"
+        hint = T("　（點一下收合）") if self.files_open else T("　（手動指定檔案、ADB 路徑、Root 分割區；平常直接拖拉即可）")
+        self.btn_files_toggle.configure(text=f"{arrow}  " + T("📁 選擇檔案（已放入 {n} 個）", n=n) + hint)
+
     def update_file_check(self):
         if not hasattr(self, "chip_labels"):
             return
         self._check_job = None
+        self.apply_files_open()
         imgs = {p: v.get() for p, v in self.img_paths.items()}
         items, summary, level = check_files(
             imgs, self.rom_path.get(), self.addon_path.get(), self.patched_boot_path.get(),
@@ -1448,8 +1477,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         self.build_drop_card(top)
 
-        file_frame = ctk.CTkFrame(top)
-        file_frame.grid(row=2, column=0, padx=8, pady=4, sticky="ew")
+        self.files_open = bool(self.settings.get("files_open", False))
+        self.btn_files_toggle = ctk.CTkButton(
+            top, text="", anchor="w", height=30, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+            command=self.toggle_files,
+        )
+        self.btn_files_toggle.grid(row=2, column=0, padx=8, pady=(4, 0), sticky="ew")
+        file_frame = self.file_frame = ctk.CTkFrame(top)
+        file_frame.grid(row=3, column=0, padx=8, pady=4, sticky="ew")
         file_frame.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(file_frame, text=T("ADB/Fastboot 路徑:"), width=175, anchor="w").grid(
@@ -1459,11 +1494,6 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkButton(file_frame, text=T("瀏覽..."), width=80, command=self.browse_pt_dir).grid(
             row=0, column=2, padx=4, pady=3
         )
-        self.btn_update_pt = ctk.CTkButton(
-            file_frame, text="⬇️ ADB", width=70,
-            fg_color="#8E44AD", hover_color="#732D91", command=self.download_latest_platform_tools,
-        )
-        self.btn_update_pt.grid(row=0, column=3, padx=(0, 12), pady=3)
 
         row = 1
         for part in FLASH_ORDER:
@@ -1501,8 +1531,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             text_color=C_MUTED,
         ).pack(side="left")
 
+        self.apply_files_open()
         af = ctk.CTkFrame(top)
-        af.grid(row=3, column=0, padx=8, pady=6, sticky="ew")
+        af.grid(row=4, column=0, padx=8, pady=6, sticky="ew")
         af.grid_columnconfigure((0, 1, 2), weight=1, uniform="col")
 
         self.section_label(af, T("【步驟 1：Fastboot 模式 (多數機型為 電源鍵 + 音量減)】"), 0)
@@ -5174,6 +5205,9 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "　（點一下收合）": "  (click to collapse)",
+    "　（手動指定檔案、ADB 路徑、Root 分割區；平常直接拖拉即可）": "  (pick files manually, ADB path, root partition; normally just drag & drop)",
+    "📁 選擇檔案（已放入 {n} 個）": "📁 Choose files ({n} set)",
     "⬇️ 自動下載": "⬇️ Auto-download",
     "要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）": "Which one should be downloaded? (latest version from the official GitHub Releases; it replaces the file currently in the field)",
     "Magisk（官方 · topjohnwu）": "Magisk (official · topjohnwu)",
