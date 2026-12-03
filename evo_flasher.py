@@ -2836,16 +2836,35 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     ):
                         self.ui(self.sideload_addon)
                 else:
-                    if self.ask_main(
-                        messagebox.askyesno, T("自動下載 Root 工具"),
-                        T("已下載 Manager App。\n\n手機目前在系統中（USB 偵錯已開啟）嗎？按「是」立即用 ADB 安裝。"),
-                    ):
-                        self.ui(self.install_apks, [path])
-                        self.tlog(T("📥 已加入批次安裝清單，請按「▶ 開始安裝」。"))
+                    self.install_downloaded_apk(path)
             except Exception as e:
                 self.tlog(T("❌ 自動下載失敗：{e}", e=e))
 
         threading.Thread(target=task, daemon=True).start()
+
+    def install_downloaded_apk(self, path):
+        """下載好的 Manager APK：確認手機在系統中，直接用 ADB 安裝（背景執行緒呼叫）"""
+        mode, _ = self.detect_device()
+        self.dev_mode = mode or self.dev_mode
+        if self.dev_mode != "adb":
+            self.tlog(T("⚠️ 手機目前不在系統（ADB）模式，沒辦法安裝。APK 已存在：{p}", p=path))
+            self.tlog(T("   開機進系統並開啟 USB 偵錯後，到「App 管理 → 安裝 APK」加入它即可。"))
+            return
+        self.tlog(T("\n📥 安裝 {n} 到手機 ...", n=os.path.basename(path)))
+        t0 = time.time()
+        r = self.run_capture(self.adb("install", "-r", path), timeout=900)
+        out = self.proc_output(r)
+        self.tlog(out)
+        dt = time.time() - t0
+        if r.returncode == 0 and "Success" in out:
+            self.tprogress(100, T("✅ 安裝完成"))
+            self.tlog(T("✅ 安裝完成（用時 {t}）。請在手機桌面或 App 清單找到它並開啟。", t=fmt_duration(dt)))
+            self.ui(self.refresh_packages)
+        else:
+            for k, hint in ApkQueueWindow.INSTALL_HINTS.items():
+                if k in (out or ""):
+                    self.tlog("💡 " + T(hint))
+                    break
 
     def _ask_choice(self, title, text, options):
         dlg = ChoiceDialog(self, title, text, options)
@@ -4874,6 +4893,12 @@ ROOT_SOURCES = [
         "mode": "recovery",
     },
     {
+        "repo": "topjohnwu/Magisk",
+        "name": "Magisk Manager App（官方 · 安裝到手機）",
+        "desc": "下載官方 Magisk APK，直接用 ADB 安裝到手機系統（已經有 Magisk Root 要更新 App、或修補 boot 用）",
+        "mode": "system",
+    },
+    {
         "repo": "tiann/KernelSU",
         "name": "KernelSU Manager（tiann）",
         "desc": "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先刷入對應的 KernelSU 核心或修補後的 boot",
@@ -5525,6 +5550,12 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "Magisk Manager App（官方 · 安裝到手機）": "Magisk Manager App (official · install to phone)",
+    "下載官方 Magisk APK，直接用 ADB 安裝到手機系統（已經有 Magisk Root 要更新 App、或修補 boot 用）": "Downloads the official Magisk APK and installs it into the phone's system via ADB (to update the app if you already have Magisk root, or to patch boot)",
+    "⚠️ 手機目前不在系統（ADB）模式，沒辦法安裝。APK 已存在：{p}": "⚠️ The phone is not in system (ADB) mode, so it can't be installed. The APK is saved at: {p}",
+    "   開機進系統並開啟 USB 偵錯後，到「App 管理 → 安裝 APK」加入它即可。": "   Boot into the system with USB debugging on, then add it in \"Apps → Install APK\".",
+    "\n📥 安裝 {n} 到手機 ...": "\n📥 Installing {n} to the phone ...",
+    "✅ 安裝完成（用時 {t}）。請在手機桌面或 App 清單找到它並開啟。": "✅ Installed (took {t}). Find and open it on the phone's home screen or app list.",
     "⏹ 桌面這一頁一個都找不到；請先把其中一個 App 放到桌面當作資料夾的位置（或翻到它所在的桌面頁面），再按一次。": "⏹ None of the apps are on this home screen page; put one of them on the home screen as the folder's spot (or swipe to its page) and try again.",
     "  🗂 到抽屜找 {n} ...": "  🗂 Looking for {n} in the app drawer ...",
     "  ❌ 抽屜裡找不到 {n}（可能名稱不同，或抽屜不是上下捲動）": "  ❌ {n} not found in the drawer (the name may differ, or the drawer doesn't scroll vertically)",
