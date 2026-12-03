@@ -1624,6 +1624,15 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._btn(ck, T("📦 安裝小米驅動（xiaomi_usb_driver.rar）/ 其他品牌選資料夾"), self.install_driver_folder, "#5B21B6", None, 4, 0, colspan=2)
         ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=5, column=0)
 
+        # Bootloader 解鎖
+        ul = ctk.CTkFrame(box)
+        ul.grid(row=5, column=0, padx=8, pady=4, sticky="ew")
+        ul.grid_columnconfigure((0, 1), weight=1, uniform="u")
+        self.section_label(ul, T("🔓 Bootloader 解鎖（會清除手機所有資料）"), 0, columnspan=2)
+        self.btn_unlock_bl = self._btn(ul, T("🔓 解鎖 Bootloader"), self.unlock_bootloader, "#DC2626", "#B91C1C", 1, 0)
+        self._btn(ul, T("📖 解鎖前須知"), self.show_unlock_guide, "#6C757D", "#5A6268", 1, 1)
+        ctk.CTkFrame(ul, fg_color="transparent", height=4).grid(row=2, column=0)
+
     def build_apps_tab(self, tab):
         tab.grid_rowconfigure(0, weight=0)
         tab.grid_rowconfigure(1, weight=1)
@@ -2234,6 +2243,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     out = self.run_capture(self.adb("shell", "getprop"), timeout=15).stdout or ""
                     p = parse_getprop(out)
                     info["model"] = p.get("ro.product.model") or p.get("ro.product.vendor.model")
+                    info["manufacturer"] = " ".join(
+                        p.get(k) or "" for k in ("ro.product.manufacturer", "ro.product.brand", "ro.soc.manufacturer")
+                    ).strip()
                     info["codename"] = (
                         p.get("ro.product.device") or p.get("ro.product.vendor.device") or p.get("ro.build.product")
                     )
@@ -2379,6 +2391,94 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.after(500, self.refresh_device_info)
 
         self.run_command_async(cmd, T("已切換開機槽位"), on_done=done)
+
+    XIAOMI_UNLOCK_URL = "http://en.miui.com/unlock/"
+
+    def is_xiaomi_device(self):
+        info = self.device_info or {}
+        text = " ".join(str(info.get(k) or "") for k in ("model", "codename", "manufacturer")).lower()
+        return any(k in text for k in ("xiaomi", "redmi", "poco"))
+
+    def unlock_guide_text(self):
+        return T(
+            "【解鎖前請先確認】\n"
+            "1. 解鎖會「清除手機所有資料」並讓原廠保固失效，請先備份。\n"
+            "2. 手機要先開機進系統：設定 → 關於手機 → 連點「版本號碼」開啟開發人員選項，再到開發人員選項開啟「OEM 解鎖」與「USB 偵錯」。\n"
+            "   （「OEM 解鎖」是灰色的，代表廠商或電信商不允許解鎖，本程式無法處理。）\n"
+            "3. 一般機型（Pixel 等）：程式會重啟到 Bootloader，執行 fastboot flashing unlock，再請你在手機上用音量鍵選「Unlock」、電源鍵確認。\n"
+            "4. 小米 / Redmi / POCO：必須使用小米官方的 Mi Unlock 工具、綁定小米帳號並等待小米規定的時間，無法由本程式代為解鎖。\n"
+            "5. 解鎖完成後第一次開機會重置資料，需要 5~10 分鐘。"
+        )
+
+    def show_unlock_guide(self):
+        messagebox.showinfo(T("解鎖 Bootloader 須知"), self.unlock_guide_text())
+
+    def unlock_bootloader(self):
+        if self.dev_mode not in ("adb", "fastboot"):
+            messagebox.showwarning(
+                T("解鎖 Bootloader"),
+                T("請先讓手機開機進系統（已開啟 USB 偵錯與 OEM 解鎖），或進入 Fastboot 模式。\n目前狀態：{now}", now=self.mode_text(self.dev_mode)),
+            )
+            return
+        if self.is_xiaomi_device():
+            if messagebox.askyesno(
+                T("小米 / Redmi / POCO 手機"),
+                T("小米的 Bootloader 只能用小米官方的 Mi Unlock 工具解鎖，需要綁定小米帳號並等待小米規定的時間，本程式無法代為解鎖。\n\n要開啟小米官方解鎖頁面嗎？\n{u}", u=self.XIAOMI_UNLOCK_URL),
+            ):
+                webbrowser.open(self.XIAOMI_UNLOCK_URL)
+            return
+        if self.device_info.get("bootloader") is True and self.dev_mode == "adb":
+            if not messagebox.askyesno(T("解鎖 Bootloader"), T("目前回報 Bootloader 已經解鎖了，仍要繼續嗎？")):
+                return
+        if not messagebox.askyesno(
+            T("⚠️ 解鎖 Bootloader"),
+            self.unlock_guide_text() + "\n\n" + T("解鎖會清除手機所有資料，確定要繼續嗎？"),
+        ):
+            return
+        if not messagebox.askyesno(T("最後確認"), T("你已經備份好資料，並且了解解鎖後無法復原（會清除資料、保固失效）？\n\n按「是」開始解鎖。")):
+            return
+        self.btn_unlock_bl.configure(state="disabled")
+
+        def task():
+            try:
+                with self.busy():
+                    self.tlog(T("\n🔓 === 開始解鎖 Bootloader ==="))
+                    if self.dev_mode == "adb":
+                        self.tlog(T("🔄 重啟到 Bootloader..."))
+                        self.run_capture(self.adb("reboot", "bootloader"), timeout=20)
+                        if not self.wait_for_mode(("fastboot",), 60, T("⏳ 等待手機進入 Fastboot 模式...")):
+                            self.tlog(T("❌ 手機沒有進入 Fastboot 模式，已中止。"))
+                            return
+                    r = self.run_capture(self.fastboot("getvar", "unlocked"), timeout=20)
+                    if re.search(r"unlocked:\s*yes", self.proc_output(r) or "", re.I):
+                        self.tlog(T("✅ Bootloader 已經是解鎖狀態，不需要再解鎖。"))
+                        return
+                    self.tlog(T("▶ fastboot flashing unlock"))
+                    self.tlog(T("👉 請看手機畫面：用音量鍵選「Unlock the bootloader」，按電源鍵確認。"))
+                    r = self.run_capture(self.fastboot("flashing", "unlock"), timeout=300)
+                    out = self.proc_output(r) or ""
+                    self.tlog(out)
+                    if r.returncode != 0 and re.search(r"unknown|not supported|invalid|unrecognized", out, re.I):
+                        self.tlog(T("↪ 這個機型不支援 flashing unlock，改試 fastboot oem unlock"))
+                        r = self.run_capture(self.fastboot("oem", "unlock"), timeout=300)
+                        out = self.proc_output(r) or ""
+                        self.tlog(out)
+                    if re.search(r"not allowed|locked|oem unlock", out, re.I) and r.returncode != 0:
+                        self.tlog(T("⚠️ 手機拒絕解鎖：請回系統到「開發人員選項」開啟「OEM 解鎖」後再試（灰色代表廠商不允許）。"))
+                        return
+                    time.sleep(3)
+                    chk = self.run_capture(self.fastboot("getvar", "unlocked"), timeout=20)
+                    if re.search(r"unlocked:\s*yes", self.proc_output(chk) or "", re.I):
+                        self.tlog(T("🎉 Bootloader 已解鎖！手機會清除資料，可按「重啟進系統」開機（首次開機約需 5~10 分鐘）。"))
+                    else:
+                        self.tlog(T("ℹ️ 還沒確認到解鎖成功。若手機仍在等你確認，請在手機上完成；之後按「🔄 重新整理」查看 Bootloader 狀態。"))
+                    self.ui(self.refresh_device_info)
+            except Exception as e:
+                self.tlog(T("❌ 解鎖失敗：{e}", e=e))
+            finally:
+                self.ui(lambda: self.btn_unlock_bl.configure(state="normal"))
+
+        threading.Thread(target=task, daemon=True).start()
 
     def reboot_to(self, target):
         mode = self.dev_mode
@@ -5550,6 +5650,32 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "🔓 Bootloader 解鎖（會清除手機所有資料）": "🔓 Bootloader unlock (erases all data on the phone)",
+    "🔓 解鎖 Bootloader": "🔓 Unlock Bootloader",
+    "📖 解鎖前須知": "📖 Before you unlock",
+    "【解鎖前請先確認】\n1. 解鎖會「清除手機所有資料」並讓原廠保固失效，請先備份。\n2. 手機要先開機進系統：設定 → 關於手機 → 連點「版本號碼」開啟開發人員選項，再到開發人員選項開啟「OEM 解鎖」與「USB 偵錯」。\n   （「OEM 解鎖」是灰色的，代表廠商或電信商不允許解鎖，本程式無法處理。）\n3. 一般機型（Pixel 等）：程式會重啟到 Bootloader，執行 fastboot flashing unlock，再請你在手機上用音量鍵選「Unlock」、電源鍵確認。\n4. 小米 / Redmi / POCO：必須使用小米官方的 Mi Unlock 工具、綁定小米帳號並等待小米規定的時間，無法由本程式代為解鎖。\n5. 解鎖完成後第一次開機會重置資料，需要 5~10 分鐘。": "[Check before unlocking]\n1. Unlocking ERASES ALL DATA on the phone and voids the factory warranty. Back up first.\n2. Boot the phone into the system: Settings → About phone → tap \"Build number\" repeatedly to enable Developer options, then turn on \"OEM unlocking\" and \"USB debugging\".\n   (If \"OEM unlocking\" is greyed out, the maker or carrier doesn't allow unlocking and this tool can't help.)\n3. Regular models (Pixel etc.): the tool reboots to the bootloader, runs fastboot flashing unlock, then asks you to pick \"Unlock\" with the volume keys and confirm with the power key.\n4. Xiaomi / Redmi / POCO: you must use Xiaomi's official Mi Unlock tool, bind a Xiaomi account and wait the required time; this tool cannot unlock for you.\n5. The first boot after unlocking resets the data and takes 5~10 minutes.",
+    "解鎖 Bootloader 須知": "Before unlocking the bootloader",
+    "解鎖 Bootloader": "Unlock Bootloader",
+    "請先讓手機開機進系統（已開啟 USB 偵錯與 OEM 解鎖），或進入 Fastboot 模式。\n目前狀態：{now}": "Boot the phone into the system (with USB debugging and OEM unlocking on), or enter Fastboot mode.\nCurrent state: {now}",
+    "小米 / Redmi / POCO 手機": "Xiaomi / Redmi / POCO phone",
+    "小米的 Bootloader 只能用小米官方的 Mi Unlock 工具解鎖，需要綁定小米帳號並等待小米規定的時間，本程式無法代為解鎖。\n\n要開啟小米官方解鎖頁面嗎？\n{u}": "Xiaomi bootloaders can only be unlocked with Xiaomi's official Mi Unlock tool, which needs a bound Xiaomi account and Xiaomi's waiting period. This tool cannot unlock it for you.\n\nOpen Xiaomi's official unlock page?\n{u}",
+    "目前回報 Bootloader 已經解鎖了，仍要繼續嗎？": "Bootloader is already reported as unlocked. Continue anyway?",
+    "⚠️ 解鎖 Bootloader": "⚠️ Unlock Bootloader",
+    "解鎖會清除手機所有資料，確定要繼續嗎？": "Unlocking erases all data on the phone. Continue?",
+    "最後確認": "Final confirmation",
+    "你已經備份好資料，並且了解解鎖後無法復原（會清除資料、保固失效）？\n\n按「是」開始解鎖。": "Have you backed up your data and do you understand this cannot be undone (data is erased, warranty voided)?\n\nPress Yes to start unlocking.",
+    "\n🔓 === 開始解鎖 Bootloader ===": "\n🔓 === Starting bootloader unlock ===",
+    "🔄 重啟到 Bootloader...": "🔄 Rebooting to the bootloader...",
+    "⏳ 等待手機進入 Fastboot 模式...": "⏳ Waiting for the phone to enter Fastboot mode...",
+    "❌ 手機沒有進入 Fastboot 模式，已中止。": "❌ The phone did not enter Fastboot mode; aborted.",
+    "✅ Bootloader 已經是解鎖狀態，不需要再解鎖。": "✅ The bootloader is already unlocked; nothing to do.",
+    "▶ fastboot flashing unlock": "▶ fastboot flashing unlock",
+    "👉 請看手機畫面：用音量鍵選「Unlock the bootloader」，按電源鍵確認。": "👉 Look at the phone: pick \"Unlock the bootloader\" with the volume keys and confirm with the power key.",
+    "↪ 這個機型不支援 flashing unlock，改試 fastboot oem unlock": "↪ This model doesn't support flashing unlock; trying fastboot oem unlock",
+    "⚠️ 手機拒絕解鎖：請回系統到「開發人員選項」開啟「OEM 解鎖」後再試（灰色代表廠商不允許）。": "⚠️ The phone refused to unlock: go back to the system, turn on \"OEM unlocking\" in Developer options and retry (greyed out means the maker doesn't allow it).",
+    "🎉 Bootloader 已解鎖！手機會清除資料，可按「重啟進系統」開機（首次開機約需 5~10 分鐘）。": "🎉 Bootloader unlocked! The phone erases its data; reboot to the system (the first boot takes 5~10 minutes).",
+    "ℹ️ 還沒確認到解鎖成功。若手機仍在等你確認，請在手機上完成；之後按「🔄 重新整理」查看 Bootloader 狀態。": "ℹ️ Unlock not confirmed yet. If the phone is still waiting for you, finish on the phone, then press \"🔄 Refresh\" to check the bootloader state.",
+    "❌ 解鎖失敗：{e}": "❌ Unlock failed: {e}",
     "Magisk Manager App（官方 · 安裝到手機）": "Magisk Manager App (official · install to phone)",
     "下載官方 Magisk APK，直接用 ADB 安裝到手機系統（已經有 Magisk Root 要更新 App、或修補 boot 用）": "Downloads the official Magisk APK and installs it into the phone's system via ADB (to update the app if you already have Magisk root, or to patch boot)",
     "⚠️ 手機目前不在系統（ADB）模式，沒辦法安裝。APK 已存在：{p}": "⚠️ The phone is not in system (ADB) mode, so it can't be installed. The APK is saved at: {p}",
