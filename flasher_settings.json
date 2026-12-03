@@ -1,5 +1,5 @@
 {
-  "platform_tools_dir": "/tmp/t/bin",
+  "platform_tools_dir": "C:\\Users\\mk168\\Downloads\\刷機小幫手",
   "paths": {
     "boot": "",
     "init_boot": "",
@@ -7,7 +7,7 @@
     "dtbo": "",
     "recovery": "",
     "rom": "",
-    "addon": "",
+    "addon": "C:\\Users\\mk168\\Downloads\\刷機小幫手\\root_downloads\\Magisk-v31.1.apk",
     "patched": ""
   },
   "root_partition": "boot",
@@ -22,7 +22,20 @@
   "theme": "dark",
   "lang": "zh",
   "font_size": "m",
-  "log_height": 90,
-  "maximized": false,
-  "geometry": "920x524"
+  "log_height": 140,
+  "maximized": true,
+  "geometry": "896x486",
+  "app_categories": {
+    "default": {},
+    "8176cf50": {
+      "co.tech.apkgames": "市場",
+      "com.apkpure.aegon": "市場",
+      "ccc71.at.free": "系統",
+      "com.catalinagroup.callrecorder": "系統",
+      "com.catalinagroup.callrecorder.helper": "系統"
+    }
+  },
+  "bl_state": {
+    "8176cf50": true
+  }
 }
