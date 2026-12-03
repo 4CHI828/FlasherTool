@@ -1300,7 +1300,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         b.grid(row=row, column=col, columnspan=colspan, padx=8, pady=3, sticky="ew")
         return b
 
-    def create_file_row(self, parent, label_text, string_var, filetypes=None, row=0):
+    def create_file_row(self, parent, label_text, string_var, filetypes=None, row=0, extra=None):
         ctk.CTkLabel(parent, text=label_text, width=175, anchor="w").grid(
             row=row, column=0, padx=(12, 5), pady=3, sticky="w"
         )
@@ -1313,9 +1313,16 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             if path:
                 string_var.set(path)
 
-        ctk.CTkButton(parent, text=T("瀏覽..."), width=80, command=browse).grid(
-            row=row, column=2, padx=(4, 4), pady=3
-        )
+        if extra:
+            box = ctk.CTkFrame(parent, fg_color="transparent")
+            box.grid(row=row, column=2, padx=(4, 4), pady=3)
+            ctk.CTkButton(box, text=T("瀏覽..."), width=70, command=browse).pack(side="left")
+            ctk.CTkButton(box, text=extra[0], width=110, command=extra[1], fg_color="#10B981",
+                          hover_color="#059669").pack(side="left", padx=(4, 0))
+        else:
+            ctk.CTkButton(parent, text=T("瀏覽..."), width=80, command=browse).grid(
+                row=row, column=2, padx=(4, 4), pady=3
+            )
         ctk.CTkButton(
             parent, text="✕", width=28, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
             command=lambda: string_var.set(""),
@@ -1473,7 +1480,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.rom_hint.grid(row=row, column=1, columnspan=3, padx=5, sticky="w")
         row += 1
         self.create_file_row(
-            file_frame, T("Magisk / KSU (.zip/.apk):"), self.addon_path, [("Root / Addon", "*.zip *.apk")], row
+            file_frame, T("Magisk / KSU (.zip/.apk):"), self.addon_path, [("Root / Addon", "*.zip *.apk")], row,
+            extra=(T("⬇️ 自動下載"), self.download_root_tool),
         )
         row += 1
         self.create_file_row(
@@ -2725,10 +2733,17 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.tlog(T("⚠️ 無法建立暫存 .zip，將直接嘗試刷入原檔: {e}", e=e))
         return addon, None
 
-    def choose_root_source(self):
+    def download_root_tool(self):
+        """欄位旁的「自動下載」按鈕：不管欄位有沒有檔案，都可以選擇要下載哪一個"""
+        src = self.choose_root_source(has_file=bool(self.addon_path.get().strip()))
+        if src:
+            self.auto_download_root(src)
+
+    def choose_root_source(self, has_file=False):
         idx = self._ask_choice(
             T("自動下載 Root 工具"),
-            T("「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）"),
+            T("要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）") if has_file
+            else T("「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）"),
             [(T(r["name"]), T(r["desc"])) for r in ROOT_SOURCES],
         )
         return None if idx is None else ROOT_SOURCES[idx]
@@ -5159,6 +5174,8 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "⬇️ 自動下載": "⬇️ Auto-download",
+    "要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）": "Which one should be downloaded? (latest version from the official GitHub Releases; it replaces the file currently in the field)",
     "Magisk（官方 · topjohnwu）": "Magisk (official · topjohnwu)",
     "下載官方 Magisk APK，在 Recovery 的 Apply from ADB 狀態直接 Sideload 刷入（最通用）": "Downloads the official Magisk APK and sideloads it from Recovery's Apply from ADB state (most universal)",
     "KernelSU Manager（tiann）": "KernelSU Manager (tiann)",
