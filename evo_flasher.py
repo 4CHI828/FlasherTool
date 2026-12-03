@@ -34,7 +34,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.14"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.15"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1261,7 +1261,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         btns.grid(row=0, column=2, padx=10, pady=(6, 0), sticky="e")
         self.btn_dl_root = ctk.CTkButton(
             btns, text=T("⬇️ Root"), width=78, height=26,
-            fg_color="#16A085", hover_color="#12876F", command=self.download_root_tool,
+            fg_color="#16A085", hover_color="#12876F", command=self.download_root_apk,
         )
         self.btn_dl_root.pack(side="left", padx=(0, 6))
         self.btn_update_pt = ctk.CTkButton(
@@ -2891,19 +2891,36 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         return addon, None
 
     def download_root_tool(self):
-        """欄位旁的「自動下載」按鈕：不管欄位有沒有檔案，都可以選擇要下載哪一個"""
+        """「Magisk / KSU」欄位旁的「自動下載」按鈕：這個欄位是給 Sideload／Recovery 刷入用的，
+        所以只列出可以刷機的 Magisk 官方 zip，不列可直接安裝的 App（那些走上面狀態列的「⬇️ Root」按鈕）。"""
         src = self.choose_root_source(has_file=bool(self.addon_path.get().strip()))
         if src:
             self.auto_download_root(src)
 
+    def download_root_apk(self):
+        """狀態列的「⬇️ Root」按鈕：只列出可直接安裝的 App（Magisk Manager / KernelSU / APatch），
+        不含刷機用的 Magisk zip；手機需已開機在系統（ADB）模式，下載後直接安裝上去，不動「Magisk / KSU」欄位。"""
+        if not self.require_mode(("adb",), T("下載 Root 工具 APK 並安裝")):
+            return
+        sources = [s for s in ROOT_SOURCES if s["mode"] == "system"]
+        idx = self._ask_choice(
+            T("下載 Root 工具 APK 並安裝"),
+            T("選擇要下載並直接安裝到目前這支手機的 App（從 GitHub 官方 Releases 取得最新版）："),
+            [(T(r["name"]), T(r["desc"])) for r in sources],
+        )
+        if idx is None:
+            return
+        self.auto_download_root(sources[idx])
+
     def choose_root_source(self, has_file=False):
+        sources = [s for s in ROOT_SOURCES if s["mode"] == "recovery"]
         idx = self._ask_choice(
             T("自動下載 Root 工具"),
             T("要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）") if has_file
             else T("「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）"),
-            [(T(r["name"]), T(r["desc"])) for r in ROOT_SOURCES],
+            [(T(r["name"]), T(r["desc"])) for r in sources],
         )
-        return None if idx is None else ROOT_SOURCES[idx]
+        return None if idx is None else sources[idx]
 
     def auto_download_root(self, src):
         def task():
@@ -4173,122 +4190,26 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.delete_category(name)
 
     def merge_icons_to_folder(self, pkgs):
-        """在手機桌面把選取 App 的圖示依序拖到第一個圖示上，合併成資料夾（模擬手指操作）。
-        拖曳改用單一條 adb shell input swipe 指令：整個「按下→移動→放開」都在手機端的 input
-        指令內一次完成，不會像先前用 input motionevent 分成十幾次獨立 adb 呼叫那樣、呼叫之間
-        有不固定的延遲，較不容易被桌面程式判定成拖曳中斷（先前曾出現圖示從桌面消失的狀況）。"""
+        """說明如何在手機桌面手動把選取的 App 合併成資料夾。
+        自動模擬拖曳（先後試過：分段 input motionevent、單一條 input swipe）在實機測試中
+        三次都讓圖示從桌面消失（App 本身沒被移除安裝，但捷徑不見了），換了兩種不同的技術手段
+        結果都一樣，代表問題出在這支手機的桌面程式如何解讀「拖曳」手勢本身，不是呼叫方式的問題，
+        已經不適合再用猜的去改，所以這裡只顯示手動操作教學，不再對手機送出任何拖曳指令。"""
         if len(pkgs) < 2:
             messagebox.showinfo(T("桌面資料夾"), T("請先在清單選取至少 2 個 App。"))
             return
-        if not self.require_mode(("adb",), T("桌面資料夾")):
-            return
-        if not messagebox.askyesno(
+        names = "、".join(self._apps.get(p, {}).get("label", p) for p in pkgs)
+        messagebox.showinfo(
             T("桌面資料夾"),
-            T("程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n"
-              "• 至少要有 1 個 App 的圖示已在桌面這一頁（當作資料夾的位置）；不在桌面的會到抽屜往下捲動尋找再拖過來\n"
-              "• 過程中請不要碰手機，也不要讓螢幕關閉\n"
-              "• 需要 Android 12 以上；各家桌面程式差異大，可能失敗，也可能讓圖示從桌面消失（App 不會被移除安裝，"
-              "圖示通常會回到抽屜裡）\n\n要開始嗎？", n=len(pkgs)),
-        ):
-            return
-        labels = [(p, self._apps.get(p, {}).get("label", p)) for p in pkgs]
-
-        def dump():
-            self.run_capture(self.adb("shell", "uiautomator", "dump", "/sdcard/flasher_ui.xml"), timeout=30)
-            r = self.run_capture(self.adb("shell", "cat", "/sdcard/flasher_ui.xml"), timeout=30)
-            return parse_ui_icons(r.stdout or "")
-
-        def task():
-            try:
-                with self.busy():
-                    sdk = (self.run_capture(self.adb("shell", "getprop", "ro.build.version.sdk"), timeout=10).stdout or "").strip()
-                    if sdk.isdigit() and int(sdk) < 31:
-                        self.tlog(T("❌ 這支手機是 Android {v} 以下，不支援模擬拖曳（需要 Android 12 以上）。", v=11))
-                        return
-                    self.tlog(T("\n📂 === 把 {n} 個 App 圖示合併成桌面資料夾 ===", n=len(pkgs)))
-                    self.run_capture(self.adb("shell", "input", "keyevent", "KEYCODE_HOME"), timeout=10)
-                    time.sleep(1.2)
-                    icons = dump()
-                    found = [(p, lb, find_icon(icons, lb)) for p, lb in labels]
-                    for p, lb, ic in found:
-                        self.tlog(("  ✅ " if ic else "  ❌ ") + lb + (T("（在桌面上）") if ic else T("（桌面這一頁找不到）")))
-                    present = [(p, lb, ic) for p, lb, ic in found if ic]
-                    missing = [(p, lb) for p, lb, ic in found if not ic]
-                    if not present:
-                        self.tlog(T("⏹ 桌面這一頁一個都找不到；請先把其中一個 App 放到桌面當作資料夾的位置（或翻到它所在的桌面頁面），再按一次。"))
-                        return
-                    tx, ty = present[0][2]["x"], present[0][2]["y"]
-                    done = 0
-                    for p, lb, ic in present[1:]:
-                        cur = find_icon(dump(), lb) or ic
-                        self.tlog(T("  ↪ 拖曳 {n} → {t}", n=lb, t=present[0][1]))
-                        if not self._drag_icon(cur["x"], cur["y"], tx, ty):
-                            self.tlog(T("❌ 拖曳指令失敗"))
-                            break
-                        done += 1
-                        time.sleep(1.5)
-                    if missing:
-                        done += self._drag_from_drawer(missing, tx, ty, present[0][1], dump)
-                    self.tlog(T("📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。", d=done))
-                    self.tlog(T("💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，"
-                                 "請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳；"
-                                 "如果圖示整個不見了，請到「往上滑的抽屜」找，App 不會被移除安裝。"))
-            except Exception as e:
-                self.tlog(T("❌ 桌面整理失敗：{e}", e=e))
-
-        threading.Thread(target=task, daemon=True).start()
-
-    def _drag_icon(self, x1, y1, x2, y2):
-        """用單一條 input swipe 指令模擬「長按拖曳」：整個手勢在手機端的 input 指令內一次產生，
-        沒有多次 adb 呼叫之間的延遲，duration 拉長到 1.6 秒，讓桌面程式有足夠時間判定長按、
-        並在停在目標圖示上時判定成「放進資料夾」而不是單純移動位置。"""
-        r = self.run_capture(
-            self.adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), "1600"), timeout=15,
+            T("自動拖曳合併資料夾的功能，在實機測試中會讓圖示從桌面消失"
+              "（App 不會被移除安裝，捷徑通常會回到「往上滑的抽屜」裡），換了兩種不同的模擬拖曳方式結果都一樣，"
+              "所以這個功能改成手動教學，不會再自動對手機操作：\n\n"
+              "1. 在手機桌面找到：{n}\n"
+              "   （如果有的圖示不在桌面上，先到抽屜把它拖到桌面）\n"
+              "2. 長按其中一個圖示，拖到另一個圖示上方放開，手機就會自動建立資料夾\n"
+              "3. 再把其他圖示依序拖進同一個資料夾\n"
+              "4. 點開資料夾可以自行命名", n=names),
         )
-        return r.returncode == 0
-
-    def _screen_size(self):
-        out = self.run_capture(self.adb("shell", "wm", "size"), timeout=10).stdout or ""
-        sizes = re.findall(r"(\d+)x(\d+)", out)
-        if sizes:
-            w, h = map(int, sizes[-1])  # 有 Override size 時取最後一個
-            return w, h
-        return 1080, 2400
-
-    def _drag_from_drawer(self, missing, tx, ty, target_label, dump):
-        """桌面上沒有的 App：打開抽屜、往下捲動找圖示，再拖到桌面的資料夾位置（盡力而為）"""
-        w, h = self._screen_size()
-        done = 0
-        for p, lb in missing:
-            self.tlog(T("  🗂 到抽屜找 {n} ...", n=lb))
-            self.run_capture(self.adb("shell", "input", "keyevent", "KEYCODE_HOME"), timeout=10)
-            time.sleep(1.0)
-            self.run_capture(self.adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.9)), str(w // 2), str(int(h * 0.3)), "350"), timeout=10)
-            time.sleep(1.2)
-            ic, last = None, None
-            for _ in range(14):
-                icons = dump()
-                ic = find_icon(icons, lb)
-                names = tuple(sorted(i["label"] for i in icons))
-                if ic or names == last:
-                    break
-                last = names
-                self.run_capture(
-                    self.adb("shell", "input", "swipe", str(w // 2), str(int(h * 0.75)), str(w // 2), str(int(h * 0.25)), "450"),
-                    timeout=10,
-                )
-                time.sleep(0.8)
-            if not ic:
-                self.tlog(T("  ❌ 抽屜裡找不到 {n}（可能名稱不同，或抽屜不是上下捲動）", n=lb))
-                continue
-            self.tlog(T("  ↪ 從抽屜拖曳 {n} → {t}", n=lb, t=target_label))
-            if not self._drag_icon(ic["x"], ic["y"], tx, ty):
-                self.tlog(T("❌ 拖曳指令失敗"))
-                break
-            done += 1
-            time.sleep(1.8)
-        self.run_capture(self.adb("shell", "input", "keyevent", "KEYCODE_HOME"), timeout=10)
-        return done
 
     def sync_categories_to_phone(self):
         """把目前這支手機的分類寫到手機，換電腦或重新安裝程式後可以還原"""
@@ -5822,6 +5743,23 @@ Tips:
   You can drag img / zip / apk files onto the window to fill the matching field"""
 
 EN = {
+    "自動拖曳合併資料夾的功能，在實機測試中會讓圖示從桌面消失"
+    "（App 不會被移除安裝，捷徑通常會回到「往上滑的抽屜」裡），換了兩種不同的模擬拖曳方式結果都一樣，"
+    "所以這個功能改成手動教學，不會再自動對手機操作：\n\n"
+    "1. 在手機桌面找到：{n}\n"
+    "   （如果有的圖示不在桌面上，先到抽屜把它拖到桌面）\n"
+    "2. 長按其中一個圖示，拖到另一個圖示上方放開，手機就會自動建立資料夾\n"
+    "3. 再把其他圖示依序拖進同一個資料夾\n"
+    "4. 點開資料夾可以自行命名":
+    "The automatic drag-to-merge-folder feature was found in real-device testing to make icons disappear "
+    "from the home screen (the app itself is NOT uninstalled — the shortcut usually ends up back in the "
+    "swipe-up app drawer). Two different simulated-drag techniques both had the same result, so this feature "
+    "now only shows manual steps and no longer sends any drag commands to the phone:\n\n"
+    "1. On the home screen, find: {n}\n"
+    "   (If an icon isn't on the home screen, drag it there from the app drawer first)\n"
+    "2. Long-press one icon and drop it onto another icon; the phone will create a folder automatically\n"
+    "3. Drag the remaining icons into the same folder one by one\n"
+    "4. Tap the folder to rename it",
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
     "💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳；如果圖示整個不見了，請到「往上滑的抽屜」找，App 不會被移除安裝。": "💡 If nothing changed on the home screen: the launcher may have just moved the icon instead of merging it into a folder — check the icon's actual new position on the phone; if that didn't change either, this launcher doesn't accept simulated drags; if an icon is completely gone, check the swipe-up app drawer — the app itself isn't uninstalled.",
@@ -5943,6 +5881,8 @@ EN = {
     "APatch Manager（bmax121）": "APatch Manager (bmax121)",
     "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先用它修補 boot 再刷入": "Manager app only, installed via ADB in the system; for root, patch boot with it and flash that first",
     "自動下載 Root 工具": "Auto-download root tool",
+    "下載 Root 工具 APK 並安裝": "Download root tool APK and install",
+    "選擇要下載並直接安裝到目前這支手機的 App（從 GitHub 官方 Releases 取得最新版）：": "Choose which app to download and install straight to this phone (latest version from GitHub Releases):",
     "「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）": "The \"Magisk / KSU\" field is empty. Which one should be downloaded automatically? (latest version from the official GitHub Releases)",
     "取消": "Cancel",
     "⬇️ 下載": "⬇️ Download",
