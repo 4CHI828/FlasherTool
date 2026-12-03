@@ -1631,7 +1631,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.section_label(ul, T("🔓 Bootloader 解鎖（會清除手機所有資料）"), 0, columnspan=2)
         self.btn_unlock_bl = self._btn(ul, T("🔓 解鎖 Bootloader"), self.unlock_bootloader, "#DC2626", "#B91C1C", 1, 0)
         self._btn(ul, T("📖 解鎖前須知"), self.show_unlock_guide, "#6C757D", "#5A6268", 1, 1)
-        ctk.CTkFrame(ul, fg_color="transparent", height=4).grid(row=2, column=0)
+        self._btn(ul, T("🟠 小米 / Redmi / POCO 解鎖助手"), self.show_xiaomi_assistant, "#EA580C", "#C2410C", 2, 0, colspan=2)
+        ctk.CTkFrame(ul, fg_color="transparent", height=4).grid(row=3, column=0)
 
     def build_apps_tab(self, tab):
         tab.grid_rowconfigure(0, weight=0)
@@ -2410,6 +2411,17 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             "5. 解鎖完成後第一次開機會重置資料，需要 5~10 分鐘。"
         )
 
+    def show_xiaomi_assistant(self):
+        win = getattr(self, "_mi_win", None)
+        try:
+            alive = win is not None and win.winfo_exists()
+        except Exception:
+            alive = False
+        if alive:
+            win.lift()
+            return
+        self._mi_win = XiaomiUnlockAssistant(self)
+
     def show_unlock_guide(self):
         messagebox.showinfo(T("解鎖 Bootloader 須知"), self.unlock_guide_text())
 
@@ -2421,11 +2433,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             )
             return
         if self.is_xiaomi_device():
-            if messagebox.askyesno(
-                T("小米 / Redmi / POCO 手機"),
-                T("小米的 Bootloader 只能用小米官方的 Mi Unlock 工具解鎖，需要綁定小米帳號並等待小米規定的時間，本程式無法代為解鎖。\n\n要開啟小米官方解鎖頁面嗎？\n{u}", u=self.XIAOMI_UNLOCK_URL),
-            ):
-                webbrowser.open(self.XIAOMI_UNLOCK_URL)
+            self.show_xiaomi_assistant()
             return
         if self.device_info.get("bootloader") is True and self.dev_mode == "adb":
             if not messagebox.askyesno(T("解鎖 Bootloader"), T("目前回報 Bootloader 已經解鎖了，仍要繼續嗎？")):
@@ -5032,6 +5040,147 @@ def ask_text(parent, title, prompt, initial=""):
     return dlg.get_input()
 
 
+def find_mi_unlock(extra_dirs=()):
+    """找小米官方 Mi Unlock 工具（miflash_unlock.exe）；回傳路徑或 None"""
+    names = ("miflash_unlock.exe", "MiUnlockTool.exe")
+    roots = [*extra_dirs, get_exe_dir(), os.path.join(get_exe_dir(), "miflash_unlock")]
+    home = os.path.expanduser("~")
+    roots += [os.path.join(home, "Downloads"), os.path.join(home, "Desktop"), "C:\\miflash_unlock", "C:\\Program Files\\Xiaomi", "C:\\Program Files (x86)\\Xiaomi"]
+    for r in roots:
+        if not r or not os.path.isdir(r):
+            continue
+        for n in names:
+            f = os.path.join(r, n)
+            if os.path.isfile(f):
+                return f
+        try:  # 解壓後常多一層資料夾，例如 miflash_unlock-en-7.x/miflash_unlock/
+            for d in sorted(os.listdir(r)):
+                if d.lower().startswith(("miflash_unlock", "mi_unlock", "miunlock")):
+                    sub = os.path.join(r, d)
+                    for base, _dirs, files in os.walk(sub):
+                        for n in names:
+                            if n in files:
+                                return os.path.join(base, n)
+                        if base[len(sub):].count(os.sep) >= 2:
+                            break
+        except OSError:
+            pass
+    return None
+
+
+class XiaomiUnlockAssistant(ctk.CTkToplevel):
+    """小米 / Redmi / POCO 解鎖助手：帶你走完官方 Mi Unlock 流程（帳號與等待期由小米伺服器控管）"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(T("小米 / Redmi / POCO 解鎖助手"))
+        self.geometry("640x640")
+        self.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self, text=T("小米的 Bootloader 解鎖由小米官方伺服器審核：要綁定小米帳號、等待小米規定的時間，再用官方 Mi Unlock 工具解鎖。本程式幫你準備好每一步，但解鎖本身由官方工具完成。"),
+                     justify="left", anchor="w", wraplength=600, text_color=C_MUTED).grid(row=0, column=0, padx=18, pady=(14, 6), sticky="w")
+        steps = [
+            ("1", T("在手機綁定小米帳號"), T("設定 → 關於手機 → 連點「版本號碼」開啟開發人員選項 → 開發人員選項 → 「Mi Unlock 狀態」→ 綁定帳號與裝置（需插 SIM 卡並開啟行動數據；小米可能要求等待一段時間）。"), None),
+            ("2", T("下載官方 Mi Unlock 工具"), T("只從小米官方頁面下載（miflash_unlock），解壓縮到任意資料夾。不要用不明來源的「解鎖工具」。"), (T("🌐 開啟官方解鎖頁面"), self.open_official)),
+            ("3", T("選擇 Mi Unlock 的位置"), "", (T("📁 選擇 miflash_unlock.exe"), self.pick_tool)),
+            ("4", T("手機重啟到 Fastboot"), T("手機要在系統中並已開啟 USB 偵錯；也可以自己關機後按 電源鍵 + 音量減。"), (T("🔄 重啟到 Fastboot"), self.to_fastboot)),
+            ("5", T("啟動 Mi Unlock 完成解鎖"), T("在官方工具登入「同一個」小米帳號，依畫面指示解鎖（會清除手機所有資料）。"), (T("🚀 啟動 Mi Unlock"), self.launch)),
+            ("6", T("確認解鎖結果"), "", (T("✅ 檢查解鎖狀態"), self.check)),
+        ]
+        self.tool_label = None
+        r = 1
+        for num, title, desc, btn in steps:
+            box = ctk.CTkFrame(self)
+            box.grid(row=r, column=0, padx=14, pady=4, sticky="ew")
+            box.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(box, text=f"{num}. {title}", font=ctk.CTkFont(weight="bold"), anchor="w").grid(row=0, column=0, padx=10, pady=(6, 0), sticky="w")
+            if desc:
+                ctk.CTkLabel(box, text=desc, justify="left", anchor="w", wraplength=395, text_color=C_MUTED).grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
+            if num == "3":
+                self.tool_label = ctk.CTkLabel(box, text="", justify="left", anchor="w", wraplength=395, text_color=C_MUTED)
+                self.tool_label.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
+            if num == "6":
+                self.result_label = ctk.CTkLabel(box, text="", justify="left", anchor="w", wraplength=395)
+                self.result_label.grid(row=1, column=0, padx=10, pady=(0, 6), sticky="w")
+            if btn:
+                ctk.CTkButton(box, text=btn[0], width=170, command=btn[1]).grid(row=0, column=1, rowspan=2, padx=10, pady=6)
+            r += 1
+        self.refresh_tool()
+        self.transient(app)
+        self.after(150, self.lift)
+
+    def refresh_tool(self):
+        saved = self.app.settings.get("mi_unlock_path") or ""
+        if not (saved and os.path.isfile(saved)):
+            saved = find_mi_unlock() or ""
+            if saved:
+                self.app.settings["mi_unlock_path"] = saved
+        self.tool_path = saved
+        self.tool_label.configure(text=saved if saved else T("還沒找到。下載並解壓縮後，按右邊按鈕選擇 miflash_unlock.exe。"))
+
+    def open_official(self):
+        webbrowser.open(self.app.XIAOMI_UNLOCK_URL)
+
+    def pick_tool(self):
+        f = filedialog.askopenfilename(parent=self, title=T("選擇 miflash_unlock.exe"),
+                                       filetypes=[("Mi Unlock", "*.exe"), ("All", "*.*")], initialdir=os.path.expanduser("~"))
+        if f:
+            self.app.settings["mi_unlock_path"] = f
+            self.app.save_settings()
+            self.refresh_tool()
+
+    def to_fastboot(self):
+        app = self.app
+        if app.dev_mode == "fastboot":
+            messagebox.showinfo(T("小米解鎖助手"), T("手機已經在 Fastboot 模式。"), parent=self)
+            return
+        if app.dev_mode != "adb":
+            messagebox.showwarning(T("小米解鎖助手"), T("手機不在系統（ADB）模式。請先開機進系統並開啟 USB 偵錯，或自己進入 Fastboot（關機後按 電源鍵 + 音量減）。"), parent=self)
+            return
+        app.run_command_async(app.adb("reboot", "bootloader"), T("已送出重啟到 Bootloader 指令，畫面出現 FASTBOOT 圖示後再進行下一步。"))
+
+    def launch(self):
+        if not IS_WIN:
+            messagebox.showinfo(T("小米解鎖助手"), T("Mi Unlock 是 Windows 程式，請在 Windows 電腦上執行。"), parent=self)
+            return
+        if not (self.tool_path and os.path.isfile(self.tool_path)):
+            messagebox.showwarning(T("小米解鎖助手"), T("請先完成步驟 3：選擇 miflash_unlock.exe。"), parent=self)
+            return
+        if self.app.dev_mode != "fastboot" and not messagebox.askyesno(
+            T("小米解鎖助手"), T("目前沒偵測到手機在 Fastboot 模式，Mi Unlock 會顯示「未連接設備」。仍要啟動嗎？"), parent=self
+        ):
+            return
+        try:
+            subprocess.Popen([self.tool_path], cwd=os.path.dirname(self.tool_path))
+            self.app.log(T("🚀 已啟動小米官方 Mi Unlock：{p}", p=self.tool_path))
+        except Exception as e:
+            messagebox.showerror(T("小米解鎖助手"), T("無法啟動：{e}", e=e), parent=self)
+
+    def check(self):
+        app = self.app
+        self.result_label.configure(text=T("檢查中..."))
+
+        def task():
+            mode, _ = app.detect_device()
+            text = T("沒有偵測到手機，請確認連線與驅動。")
+            if mode == "fastboot":
+                app.dev_mode = "fastboot"
+                r = app.run_capture(app.fastboot("getvar", "unlocked"), timeout=20)
+                out = app.proc_output(r) or ""
+                if re.search(r"unlocked:\s*yes", out, re.I):
+                    text = T("🎉 Bootloader 已解鎖。")
+                elif re.search(r"unlocked:\s*no", out, re.I):
+                    text = T("🔒 Bootloader 仍然上鎖（還沒完成解鎖，或在等待期內）。")
+                else:
+                    text = T("讀不到解鎖狀態：{o}", o=out[-80:])
+            elif mode == "adb":
+                text = T("手機在系統中，請先重啟到 Fastboot 再檢查（步驟 4）。")
+            self.app.ui(lambda: self.result_label.configure(text=text))
+            self.app.ui(self.app.refresh_device_info)
+
+        threading.Thread(target=task, daemon=True).start()
+
+
 class ChoiceDialog(ctk.CTkToplevel):
     """單選對話框：選項各有一行說明；回傳選到的索引，取消回傳 None"""
 
@@ -5650,6 +5799,41 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "🟠 小米 / Redmi / POCO 解鎖助手": "🟠 Xiaomi / Redmi / POCO unlock assistant",
+    "小米 / Redmi / POCO 解鎖助手": "Xiaomi / Redmi / POCO unlock assistant",
+    "小米的 Bootloader 解鎖由小米官方伺服器審核：要綁定小米帳號、等待小米規定的時間，再用官方 Mi Unlock 工具解鎖。本程式幫你準備好每一步，但解鎖本身由官方工具完成。": "Xiaomi bootloader unlocking is approved by Xiaomi's servers: bind a Xiaomi account, wait the required time, then unlock with the official Mi Unlock tool. This tool prepares each step, but the unlock itself is done by the official tool.",
+    "在手機綁定小米帳號": "Bind a Xiaomi account on the phone",
+    "設定 → 關於手機 → 連點「版本號碼」開啟開發人員選項 → 開發人員選項 → 「Mi Unlock 狀態」→ 綁定帳號與裝置（需插 SIM 卡並開啟行動數據；小米可能要求等待一段時間）。": "Settings → About phone → tap \"Build number\" repeatedly to enable Developer options → Developer options → \"Mi Unlock status\" → bind the account and device (needs a SIM card and mobile data; Xiaomi may require a waiting period).",
+    "下載官方 Mi Unlock 工具": "Download the official Mi Unlock tool",
+    "只從小米官方頁面下載（miflash_unlock），解壓縮到任意資料夾。不要用不明來源的「解鎖工具」。": "Download it only from Xiaomi's official page (miflash_unlock) and extract it anywhere. Don't use \"unlock tools\" from unknown sources.",
+    "🌐 開啟官方解鎖頁面": "🌐 Open the official unlock page",
+    "選擇 Mi Unlock 的位置": "Pick where Mi Unlock is",
+    "📁 選擇 miflash_unlock.exe": "📁 Choose miflash_unlock.exe",
+    "手機重啟到 Fastboot": "Reboot the phone to Fastboot",
+    "手機要在系統中並已開啟 USB 偵錯；也可以自己關機後按 電源鍵 + 音量減。": "The phone must be in the system with USB debugging on; or power it off and press Power + Volume Down yourself.",
+    "🔄 重啟到 Fastboot": "🔄 Reboot to Fastboot",
+    "啟動 Mi Unlock 完成解鎖": "Start Mi Unlock to finish the unlock",
+    "在官方工具登入「同一個」小米帳號，依畫面指示解鎖（會清除手機所有資料）。": "Sign in to the official tool with the SAME Xiaomi account and follow its prompts (this erases all data on the phone).",
+    "🚀 啟動 Mi Unlock": "🚀 Start Mi Unlock",
+    "確認解鎖結果": "Check the result",
+    "✅ 檢查解鎖狀態": "✅ Check unlock state",
+    "還沒找到。下載並解壓縮後，按右邊按鈕選擇 miflash_unlock.exe。": "Not found yet. After downloading and extracting, press the button on the right to choose miflash_unlock.exe.",
+    "選擇 miflash_unlock.exe": "Choose miflash_unlock.exe",
+    "小米解鎖助手": "Xiaomi unlock assistant",
+    "手機已經在 Fastboot 模式。": "The phone is already in Fastboot mode.",
+    "手機不在系統（ADB）模式。請先開機進系統並開啟 USB 偵錯，或自己進入 Fastboot（關機後按 電源鍵 + 音量減）。": "The phone is not in system (ADB) mode. Boot into the system with USB debugging on, or enter Fastboot yourself (power off, then Power + Volume Down).",
+    "已送出重啟到 Bootloader 指令，畫面出現 FASTBOOT 圖示後再進行下一步。": "Reboot-to-bootloader sent; continue once the FASTBOOT screen appears.",
+    "Mi Unlock 是 Windows 程式，請在 Windows 電腦上執行。": "Mi Unlock is a Windows program; run it on a Windows PC.",
+    "請先完成步驟 3：選擇 miflash_unlock.exe。": "Finish step 3 first: choose miflash_unlock.exe.",
+    "目前沒偵測到手機在 Fastboot 模式，Mi Unlock 會顯示「未連接設備」。仍要啟動嗎？": "The phone isn't detected in Fastboot mode, so Mi Unlock will show \"no device\". Start it anyway?",
+    "🚀 已啟動小米官方 Mi Unlock：{p}": "🚀 Started Xiaomi's official Mi Unlock: {p}",
+    "無法啟動：{e}": "Could not start: {e}",
+    "檢查中...": "Checking...",
+    "沒有偵測到手機，請確認連線與驅動。": "No phone detected; check the connection and drivers.",
+    "🎉 Bootloader 已解鎖。": "🎉 Bootloader unlocked.",
+    "🔒 Bootloader 仍然上鎖（還沒完成解鎖，或在等待期內）。": "🔒 Bootloader is still locked (unlock not finished, or still in the waiting period).",
+    "讀不到解鎖狀態：{o}": "Could not read the unlock state: {o}",
+    "手機在系統中，請先重啟到 Fastboot 再檢查（步驟 4）。": "The phone is in the system; reboot to Fastboot first, then check (step 4).",
     "🔓 Bootloader 解鎖（會清除手機所有資料）": "🔓 Bootloader unlock (erases all data on the phone)",
     "🔓 解鎖 Bootloader": "🔓 Unlock Bootloader",
     "📖 解鎖前須知": "📖 Before you unlock",
