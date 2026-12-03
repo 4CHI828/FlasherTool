@@ -34,7 +34,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.13"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.14"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1259,6 +1259,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         btns = ctk.CTkFrame(panel, fg_color="transparent")
         btns.grid(row=0, column=2, padx=10, pady=(6, 0), sticky="e")
+        self.btn_dl_root = ctk.CTkButton(
+            btns, text=T("⬇️ Root"), width=78, height=26,
+            fg_color="#16A085", hover_color="#12876F", command=self.download_root_tool,
+        )
+        self.btn_dl_root.pack(side="left", padx=(0, 6))
         self.btn_update_pt = ctk.CTkButton(
             btns, text="⬇️ ADB", width=70, height=26,
             fg_color="#8E44AD", hover_color="#732D91", command=self.download_latest_platform_tools,
@@ -4168,7 +4173,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.delete_category(name)
 
     def merge_icons_to_folder(self, pkgs):
-        """在手機桌面把選取 App 的圖示依序拖到第一個圖示上，合併成資料夾（模擬手指操作）"""
+        """在手機桌面把選取 App 的圖示依序拖到第一個圖示上，合併成資料夾（模擬手指操作）。
+        拖曳改用單一條 adb shell input swipe 指令：整個「按下→移動→放開」都在手機端的 input
+        指令內一次完成，不會像先前用 input motionevent 分成十幾次獨立 adb 呼叫那樣、呼叫之間
+        有不固定的延遲，較不容易被桌面程式判定成拖曳中斷（先前曾出現圖示從桌面消失的狀況）。"""
         if len(pkgs) < 2:
             messagebox.showinfo(T("桌面資料夾"), T("請先在清單選取至少 2 個 App。"))
             return
@@ -4179,7 +4187,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             T("程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n"
               "• 至少要有 1 個 App 的圖示已在桌面這一頁（當作資料夾的位置）；不在桌面的會到抽屜往下捲動尋找再拖過來\n"
               "• 過程中請不要碰手機，也不要讓螢幕關閉\n"
-              "• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？", n=len(pkgs)),
+              "• 需要 Android 12 以上；各家桌面程式差異大，可能失敗，也可能讓圖示從桌面消失（App 不會被移除安裝，"
+              "圖示通常會回到抽屜裡）\n\n要開始嗎？", n=len(pkgs)),
         ):
             return
         labels = [(p, self._apps.get(p, {}).get("label", p)) for p in pkgs]
@@ -4222,43 +4231,21 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         done += self._drag_from_drawer(missing, tx, ty, present[0][1], dump)
                     self.tlog(T("📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。", d=done))
                     self.tlog(T("💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，"
-                                 "請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳。"))
+                                 "請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳；"
+                                 "如果圖示整個不見了，請到「往上滑的抽屜」找，App 不會被移除安裝。"))
             except Exception as e:
                 self.tlog(T("❌ 桌面整理失敗：{e}", e=e))
 
         threading.Thread(target=task, daemon=True).start()
 
-    def _long_press_drag(self, x1, y1, x2, y2):
-        """用 DOWN → 停留（觸發長按）→ 分段 MOVE → UP 模擬拖曳；桌面圖示合併通常需要先觸發長按才會「拿起」圖示，
-        單純的 input draganddrop 常常來不及觸發長按就開始移動，導致圖示沒有被拿起、拖曳沒有效果。
-        回傳 True/False，和 motionevent 是否支援（不支援會回傳 None 讓呼叫端改用 draganddrop 備援）"""
-        def ev(action, x, y):
-            return self.run_capture(self.adb("shell", "input", "motionevent", action, str(x), str(y)), timeout=10)
-
-        r = ev("DOWN", x1, y1)
-        out = (self.proc_output(r) or "")
-        if r.returncode != 0 or "Unknown command" in out or "not supported" in out.lower():
-            return None  # 這支手機的 adb 不支援 motionevent，改用 draganddrop
-        time.sleep(0.55)  # 停留超過長按時間 (~500ms)，讓桌面「拿起」這個圖示
-        steps = 10
-        for i in range(1, steps + 1):
-            mx = int(x1 + (x2 - x1) * i / steps)
-            my = int(y1 + (y2 - y1) * i / steps)
-            ev("MOVE", mx, my)
-            time.sleep(0.05)
-        time.sleep(0.3)  # 停在目標上一下，讓桌面判定是「放進資料夾」而不是單純移動位置
-        ev("UP", x2, y2)
-        return True
-
     def _drag_icon(self, x1, y1, x2, y2):
-        """拖曳一個圖示到 (x2, y2)；優先用長按拖曳，這支手機不支援 motionevent 時改用 draganddrop"""
-        ok = self._long_press_drag(x1, y1, x2, y2)
-        if ok is None:
-            r = self.run_capture(
-                self.adb("shell", "input", "draganddrop", str(x1), str(y1), str(x2), str(y2), "700"), timeout=20,
-            )
-            return r.returncode == 0
-        return True
+        """用單一條 input swipe 指令模擬「長按拖曳」：整個手勢在手機端的 input 指令內一次產生，
+        沒有多次 adb 呼叫之間的延遲，duration 拉長到 1.6 秒，讓桌面程式有足夠時間判定長按、
+        並在停在目標圖示上時判定成「放進資料夾」而不是單純移動位置。"""
+        r = self.run_capture(
+            self.adb("shell", "input", "swipe", str(x1), str(y1), str(x2), str(y2), "1600"), timeout=15,
+        )
+        return r.returncode == 0
 
     def _screen_size(self):
         out = self.run_capture(self.adb("shell", "wm", "size"), timeout=10).stdout or ""
@@ -5837,7 +5824,7 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
-    "💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳。": "💡 If nothing changed on the home screen: the launcher may have just moved the icon instead of merging it into a folder — check the icon's actual new position on the phone; if that didn't change either, this launcher doesn't accept simulated drags.",
+    "💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳；如果圖示整個不見了，請到「往上滑的抽屜」找，App 不會被移除安裝。": "💡 If nothing changed on the home screen: the launcher may have just moved the icon instead of merging it into a folder — check the icon's actual new position on the phone; if that didn't change either, this launcher doesn't accept simulated drags; if an icon is completely gone, check the swipe-up app drawer — the app itself isn't uninstalled.",
     "Sideload 刷入 Magisk / KSU": "Sideload Magisk / KSU",
     "📦 已下載並填入「Magisk / KSU」欄位，但手機目前不在 Sideload 模式（目前狀態：{n}）。": "📦 Downloaded and filled into the \"Magisk / KSU\" field, but the phone isn't in Sideload mode right now (current state: {n}).",
     "已下載並填入「Magisk / KSU」欄位。\n\n手機目前在系統中，要先幫你重啟到 Recovery 嗎？\n進入 Recovery 後請手動選「Apply update → Apply from ADB」，再按「4b」刷入。": "Downloaded and filled into the \"Magisk / KSU\" field.\n\nThe phone is in the system now — reboot it to Recovery for you?\nOnce in Recovery, choose \"Apply update → Apply from ADB\" manually, then press \"4b\" to flash it.",
@@ -5915,7 +5902,7 @@ EN = {
     "  ↪ 從抽屜拖曳 {n} → {t}": "  ↪ Dragging {n} from the drawer → {t}",
     "桌面資料夾": "Desktop folder",
     "請先在清單選取至少 2 個 App。": "Select at least 2 apps in the list first.",
-    "程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n• 至少要有 1 個 App 的圖示已在桌面這一頁（當作資料夾的位置）；不在桌面的會到抽屜往下捲動尋找再拖過來\n• 過程中請不要碰手機，也不要讓螢幕關閉\n• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？": "The tool will go to the phone's home screen and simulate finger drags to merge the icons of {n} apps into one folder.\n\n• At least 1 app's icon must already be on this home screen page (it becomes the folder's spot); apps not on the home screen are looked up by scrolling the app drawer and dragged over\n• Don't touch the phone and keep the screen on\n• Needs Android 12+; launchers differ a lot, so it may fail\n\nStart?",
+    "程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n• 至少要有 1 個 App 的圖示已在桌面這一頁（當作資料夾的位置）；不在桌面的會到抽屜往下捲動尋找再拖過來\n• 過程中請不要碰手機，也不要讓螢幕關閉\n• 需要 Android 12 以上；各家桌面程式差異大，可能失敗，也可能讓圖示從桌面消失（App 不會被移除安裝，圖示通常會回到抽屜裡）\n\n要開始嗎？": "The tool will go to the phone's home screen and simulate finger drags to merge the icons of {n} apps into one folder.\n\n• At least 1 app's icon must already be on this home screen page (it becomes the folder's spot); apps not on the home screen are looked up by scrolling the app drawer and dragged over\n• Don't touch the phone and keep the screen on\n• Needs Android 12+; launchers differ a lot, so it may fail, and icons may disappear from the home screen (the app itself isn't uninstalled — the icon usually ends up back in the app drawer)\n\nStart?",
     "❌ 這支手機是 Android {v} 以下，不支援模擬拖曳（需要 Android 12 以上）。": "❌ This phone runs Android {v} or lower; simulated dragging needs Android 12+.",
     "\n📂 === 把 {n} 個 App 圖示合併成桌面資料夾 ===": "\n📂 === Merging {n} app icons into a desktop folder ===",
     "（在桌面上）": " (on the home screen)",
@@ -5947,6 +5934,7 @@ EN = {
     "　（手動指定檔案、ADB 路徑、Root 分割區；平常直接拖拉即可）": "  (pick files manually, ADB path, root partition; normally just drag & drop)",
     "📁 選擇檔案（已放入 {n} 個）": "📁 Choose files ({n} set)",
     "⬇️ 自動下載": "⬇️ Auto-download",
+    "⬇️ Root": "⬇️ Root",
     "要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）": "Which one should be downloaded? (latest version from the official GitHub Releases; it replaces the file currently in the field)",
     "Magisk（官方 · topjohnwu）": "Magisk (official · topjohnwu)",
     "下載官方 Magisk APK，在 Recovery 的 Apply from ADB 狀態直接 Sideload 刷入（最通用）": "Downloads the official Magisk APK and sideloads it from Recovery's Apply from ADB state (most universal)",
