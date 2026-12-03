@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -746,6 +747,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._busy = 0
         self._busy_lock = threading.Lock()
         self._closing = False
+        self.cat_filter = ctk.StringVar(value=T("全部分類"))
         self._apps = {}  # 套件名稱 → App 資訊
         self._app_sort = ("label", False)
         self._label_cache = self._load_label_cache()
@@ -1638,18 +1640,27 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ent.grid(row=0, column=3, padx=4, sticky="ew")
         ent.bind("<KeyRelease>", lambda _e: self.app_filter.set(ent.get()))
         self.app_filter.trace_add("write", lambda *_: self.apply_app_filter())
+        self.cat_menu = ctk.CTkOptionMenu(
+            bar, values=[T("全部分類")], variable=self.cat_filter, width=110, dynamic_resizing=False,
+            command=lambda _v: self.apply_app_filter(),
+        )
+        self.cat_menu.grid(row=0, column=4, padx=4)
+        ctk.CTkButton(bar, text=T("🏷 分類"), width=76, command=self.show_category_menu,
+                      fg_color="#7C3AED", hover_color="#6D28D9").grid(row=0, column=5, padx=(0, 0))
+        self.refresh_cat_menu()
 
         lf = ctk.CTkFrame(tab)
         lf.grid(row=1, column=0, padx=8, pady=2, sticky="nsew")
         lf.grid_columnconfigure(0, weight=1)
         lf.grid_rowconfigure(0, weight=1)
         self.app_columns = [
-            ("label", T("App 名稱"), 200, "w"),
-            ("pkg", T("套件名稱"), 230, "w"),
-            ("version", T("版本"), 100, "w"),
-            ("size", T("APK 大小"), 80, "e"),
-            ("installed", T("安裝日期"), 90, "center"),
-            ("type", T("類型"), 95, "center"),
+            ("label", T("App 名稱"), 150, "w"),
+            ("pkg", T("套件名稱"), 170, "w"),
+            ("version", T("版本"), 92, "w"),
+            ("size", T("APK 大小"), 74, "e"),
+            ("installed", T("安裝日期"), 92, "center"),
+            ("type", T("類型"), 80, "center"),
+            ("cat", T("分類"), 84, "center"),
         ]
         self.app_tree = ttk.Treeview(
             lf, columns=[c[0] for c in self.app_columns], show="headings",
@@ -1662,6 +1673,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         sb = ctk.CTkScrollbar(lf, command=self.app_tree.yview)
         sb.grid(row=0, column=1, sticky="ns", pady=8)
         self.app_tree.configure(yscrollcommand=sb.set)
+        self.app_tree.bind("<Button-3>", self.on_app_right_click)
+        self.app_tree.bind("<Button-2>", self.on_app_right_click)
         self.app_tree.bind("<Control-c>", self.copy_selected_packages)
         self.app_tree.bind("<Control-a>", lambda _e: (self.app_tree.selection_set(self.app_tree.get_children()), "break")[1])
         self.apply_listbox_theme()
@@ -3797,6 +3810,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 else:
                     self._label_cache.update({p: a["label"] for p, a in apps.items() if a["label"] != p})
                     self._save_label_cache()
+                self.load_categories_from_phone()
                 self.ui(self._set_apps, apps)
             except Exception as e:
                 self.tlog(T("❌ 讀取 App 清單失敗：{e}", e=e))
@@ -3861,6 +3875,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def _app_sort_value(self, a, key):
         if key == "type":
             return (a["system"], a["label"].lower())
+        if key == "cat":
+            return (self.app_cat(a["pkg"]) == "", self.app_cat(a["pkg"]).lower(), a["label"].lower())
         if key in ("size", "installed"):
             return a[key]
         if key == "version":
@@ -3874,6 +3890,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         show_sys = self.show_system_apps.get()
         pool = [a for a in self._apps.values() if show_sys or not a["system"]]
         shown = [a for a in pool if key in a["label"].lower() or key in a["pkg"].lower()]
+        cf = self.cat_filter.get()
+        if cf == T("未分類"):
+            shown = [a for a in shown if not self.app_cat(a["pkg"])]
+        elif cf != T("全部分類"):
+            shown = [a for a in shown if self.app_cat(a["pkg"]) == cf]
         sort_key, desc = self._app_sort
         try:
             shown.sort(key=lambda a: self._app_sort_value(a, sort_key), reverse=desc)
@@ -3888,7 +3909,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 kind += T("・停用")
             self.app_tree.insert(
                 "", "end", iid=a["pkg"], tags=() if a["enabled"] else ("disabled",),
-                values=(a["label"], a["pkg"], a["version"] or "—", human_size(a["size"]), ms_date(a["installed"]), kind),
+                values=(a["label"], a["pkg"], a["version"] or "—", human_size(a["size"]), ms_date(a["installed"]), kind,
+                        self.app_cat(a["pkg"]) or "—"),
             )
         keep = [p for p in selected if self.app_tree.exists(p)]
         if keep:
@@ -3898,6 +3920,148 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.app_tree.heading(k, text=title + arrow)
         if self._apps:
             self.app_count.configure(text=T("共 {n} 個 App，顯示 {s} 個", n=len(pool), s=len(shown)))
+
+    # ---- App 分類（存在電腦設定，並同步一份到手機 /sdcard/FlasherTool/app_categories.json）
+    CAT_REMOTE_DIR = "/sdcard/FlasherTool"
+    CAT_REMOTE = "/sdcard/FlasherTool/app_categories.json"
+
+    def _cat_store(self):
+        store = self.settings.setdefault("app_categories", {})
+        return store.setdefault(self.dev_serial or "default", {})
+
+    def app_cat(self, pkg):
+        return self._cat_store().get(pkg, "")
+
+    def category_names(self):
+        return sorted({c for c in self._cat_store().values() if c})
+
+    def refresh_cat_menu(self):
+        names = self.category_names()
+        values = [T("全部分類"), T("未分類")] + names
+        self.cat_menu.configure(values=values)
+        if self.cat_filter.get() not in values:
+            self.cat_filter.set(T("全部分類"))
+
+    def set_categories(self, pkgs, cat):
+        store = self._cat_store()
+        for p in pkgs:
+            if cat:
+                store[p] = cat
+            else:
+                store.pop(p, None)
+        self.refresh_cat_menu()
+        self.apply_app_filter()
+        self.save_settings()
+        self.sync_categories_to_phone()
+
+    def rename_category(self, old, new):
+        store = self._cat_store()
+        for p, c in list(store.items()):
+            if c == old:
+                store[p] = new
+        if self.cat_filter.get() == old:
+            self.cat_filter.set(new)
+        self.refresh_cat_menu()
+        self.apply_app_filter()
+        self.save_settings()
+        self.sync_categories_to_phone()
+
+    def delete_category(self, name):
+        store = self._cat_store()
+        for p, c in list(store.items()):
+            if c == name:
+                del store[p]
+        self.refresh_cat_menu()
+        self.apply_app_filter()
+        self.save_settings()
+        self.sync_categories_to_phone()
+
+    def new_category_for(self, pkgs):
+        name = ask_text(self, T("新增分類"), T("分類名稱（例如 銀行、遊戲、Root 工具）："))
+        name = (name or "").strip()
+        if name and name not in (T("全部分類"), T("未分類"), "—"):
+            self.set_categories(pkgs, name)
+
+    def show_category_menu(self, event=None):
+        pkgs = self.selected_packages()
+        menu = tk.Menu(self, tearoff=0)
+        if pkgs:
+            menu.add_command(label=T("🏷 替選取的 {n} 個 App 設定分類：", n=len(pkgs)), state="disabled")
+            for c in self.category_names():
+                menu.add_command(label="    " + c, command=lambda c=c: self.set_categories(pkgs, c))
+            menu.add_command(label=T("    ＋ 新增分類..."), command=lambda: self.new_category_for(pkgs))
+            menu.add_command(label=T("    ✖ 清除分類"), command=lambda: self.set_categories(pkgs, ""))
+        else:
+            menu.add_command(label=T("（先在清單選取 App，才能設定分類）"), state="disabled")
+        names = self.category_names()
+        if names:
+            menu.add_separator()
+            ren = tk.Menu(menu, tearoff=0)
+            dele = tk.Menu(menu, tearoff=0)
+            for c in names:
+                ren.add_command(label=c, command=lambda c=c: self.ask_rename_category(c))
+                dele.add_command(label=c, command=lambda c=c: self.ask_delete_category(c))
+            menu.add_cascade(label=T("✏️ 重新命名分類"), menu=ren)
+            menu.add_cascade(label=T("🗑 刪除分類（App 保留）"), menu=dele)
+        try:
+            if event is not None:
+                menu.tk_popup(event.x_root, event.y_root)
+            else:
+                menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
+        finally:
+            menu.grab_release()
+
+    def on_app_right_click(self, event):
+        row = self.app_tree.identify_row(event.y)
+        if row and row not in self.app_tree.selection():
+            self.app_tree.selection_set(row)
+        self.show_category_menu(event)
+
+    def ask_rename_category(self, old):
+        new = (ask_text(self, T("重新命名分類"), T("「{o}」的新名稱：", o=old), old) or "").strip()
+        if new and new != old:
+            self.rename_category(old, new)
+
+    def ask_delete_category(self, name):
+        if messagebox.askyesno(T("刪除分類"), T("刪除分類「{n}」？裡面的 App 會變成未分類（不會解除安裝）。", n=name)):
+            self.delete_category(name)
+
+    def sync_categories_to_phone(self):
+        """把目前這支手機的分類寫到手機，換電腦或重新安裝程式後可以還原"""
+        if self.dev_mode != "adb":
+            return
+        data = json.dumps(self._cat_store(), ensure_ascii=False, indent=1)
+
+        def task():
+            try:
+                tmp = os.path.join(tempfile.gettempdir(), "app_categories.json")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(data)
+                self.run_capture(self.adb("shell", "mkdir", "-p", self.CAT_REMOTE_DIR), timeout=15)
+                self.run_capture(self.adb("push", tmp, self.CAT_REMOTE), timeout=30)
+            except Exception:
+                pass
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def load_categories_from_phone(self):
+        """讀取手機上的分類檔並合併進來（背景執行緒）"""
+        try:
+            r = self.run_capture(self.adb("shell", "cat", self.CAT_REMOTE), timeout=15)
+            remote = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+        except Exception:
+            return
+        if not isinstance(remote, dict) or not remote:
+            return
+        store = self._cat_store()
+        changed = False
+        for p, c in remote.items():
+            if isinstance(p, str) and isinstance(c, str) and c and store.get(p) != c:
+                store[p] = c
+                changed = True
+        if changed:
+            self.ui(self.refresh_cat_menu)
+            self.ui(self.save_settings)
 
     def selected_packages(self):
         return list(self.app_tree.selection())
@@ -4587,6 +4751,17 @@ def pick_release_apks(assets):
     return clean
 
 
+def ask_text(parent, title, prompt, initial=""):
+    """小型文字輸入對話框；取消回傳 None"""
+    dlg = ctk.CTkInputDialog(title=title, text=prompt)
+    if initial:
+        try:
+            dlg.after(200, lambda: (dlg._entry.delete(0, "end"), dlg._entry.insert(0, initial)))
+        except Exception:
+            pass
+    return dlg.get_input()
+
+
 class ChoiceDialog(ctk.CTkToplevel):
     """單選對話框：選項各有一行說明；回傳選到的索引，取消回傳 None"""
 
@@ -5205,6 +5380,22 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "全部分類": "All categories",
+    "未分類": "Uncategorized",
+    "分類": "Category",
+    "🏷 分類": "🏷 Category",
+    "新增分類": "New category",
+    "分類名稱（例如 銀行、遊戲、Root 工具）：": "Category name (e.g. Banking, Games, Root tools):",
+    "🏷 替選取的 {n} 個 App 設定分類：": "🏷 Set category for the {n} selected apps:",
+    "    ＋ 新增分類...": "    ＋ New category...",
+    "    ✖ 清除分類": "    ✖ Clear category",
+    "（先在清單選取 App，才能設定分類）": "(select apps in the list first)",
+    "✏️ 重新命名分類": "✏️ Rename category",
+    "🗑 刪除分類（App 保留）": "🗑 Delete category (apps are kept)",
+    "重新命名分類": "Rename category",
+    "「{o}」的新名稱：": "New name for \"{o}\":",
+    "刪除分類": "Delete category",
+    "刪除分類「{n}」？裡面的 App 會變成未分類（不會解除安裝）。": "Delete category \"{n}\"? Its apps become uncategorized (nothing is uninstalled).",
     "　（點一下收合）": "  (click to collapse)",
     "　（手動指定檔案、ADB 路徑、Root 分割區；平常直接拖拉即可）": "  (pick files manually, ADB path, root partition; normally just drag & drop)",
     "📁 選擇檔案（已放入 {n} 個）": "📁 Choose files ({n} set)",
