@@ -3993,6 +3993,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             menu.add_command(label=T("    ✖ 清除分類"), command=lambda: self.set_categories(pkgs, ""))
         else:
             menu.add_command(label=T("（先在清單選取 App，才能設定分類）"), state="disabled")
+        if len(pkgs) >= 2:
+            menu.add_separator()
+            menu.add_command(label=T("📂 把選取的 App 在手機桌面合併成資料夾"), command=lambda: self.merge_icons_to_folder(pkgs))
         names = self.category_names()
         if names:
             menu.add_separator()
@@ -4025,6 +4028,66 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def ask_delete_category(self, name):
         if messagebox.askyesno(T("刪除分類"), T("刪除分類「{n}」？裡面的 App 會變成未分類（不會解除安裝）。", n=name)):
             self.delete_category(name)
+
+    def merge_icons_to_folder(self, pkgs):
+        """在手機桌面把選取 App 的圖示依序拖到第一個圖示上，合併成資料夾（模擬手指操作）"""
+        if len(pkgs) < 2:
+            messagebox.showinfo(T("桌面資料夾"), T("請先在清單選取至少 2 個 App。"))
+            return
+        if not self.require_mode(("adb",), T("桌面資料夾")):
+            return
+        if not messagebox.askyesno(
+            T("桌面資料夾"),
+            T("程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n"
+              "• 只能移動「已經放在桌面這一頁」的圖示（抽屜裡的不行）\n"
+              "• 過程中請不要碰手機，也不要讓螢幕關閉\n"
+              "• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？", n=len(pkgs)),
+        ):
+            return
+        labels = [(p, self._apps.get(p, {}).get("label", p)) for p in pkgs]
+
+        def dump():
+            self.run_capture(self.adb("shell", "uiautomator", "dump", "/sdcard/flasher_ui.xml"), timeout=30)
+            r = self.run_capture(self.adb("shell", "cat", "/sdcard/flasher_ui.xml"), timeout=30)
+            return parse_ui_icons(r.stdout or "")
+
+        def task():
+            try:
+                with self.busy():
+                    sdk = (self.run_capture(self.adb("shell", "getprop", "ro.build.version.sdk"), timeout=10).stdout or "").strip()
+                    if sdk.isdigit() and int(sdk) < 31:
+                        self.tlog(T("❌ 這支手機是 Android {v} 以下，不支援模擬拖曳（需要 Android 12 以上）。", v=11))
+                        return
+                    self.tlog(T("\n📂 === 把 {n} 個 App 圖示合併成桌面資料夾 ===", n=len(pkgs)))
+                    self.run_capture(self.adb("shell", "input", "keyevent", "KEYCODE_HOME"), timeout=10)
+                    time.sleep(1.2)
+                    icons = dump()
+                    found = [(p, lb, find_icon(icons, lb)) for p, lb in labels]
+                    for p, lb, ic in found:
+                        self.tlog(("  ✅ " if ic else "  ❌ ") + lb + (T("（在桌面上）") if ic else T("（桌面這一頁找不到）")))
+                    present = [(p, lb, ic) for p, lb, ic in found if ic]
+                    if len(present) < 2:
+                        self.tlog(T("⏹ 桌面這一頁找到的圖示少於 2 個；請先在手機翻到那些圖示所在的桌面頁面，再按一次。"))
+                        return
+                    tx, ty = present[0][2]["x"], present[0][2]["y"]
+                    done = 0
+                    for p, lb, ic in present[1:]:
+                        cur = find_icon(dump(), lb) or ic
+                        self.tlog(T("  ↪ 拖曳 {n} → {t}", n=lb, t=present[0][1]))
+                        r = self.run_capture(
+                            self.adb("shell", "input", "draganddrop", str(cur["x"]), str(cur["y"]), str(tx), str(ty), "700"),
+                            timeout=20,
+                        )
+                        if r.returncode != 0:
+                            self.tlog(T("❌ 拖曳指令失敗：{e}", e=self.proc_output(r)))
+                            break
+                        done += 1
+                        time.sleep(1.5)
+                    self.tlog(T("📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。", d=done))
+            except Exception as e:
+                self.tlog(T("❌ 桌面整理失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
 
     def sync_categories_to_phone(self):
         """把目前這支手機的分類寫到手機，換電腦或重新安裝程式後可以還原"""
@@ -4721,6 +4784,39 @@ def sideload_guide_sections():
     ]
 
 
+def parse_ui_icons(xml_text):
+    """解析 uiautomator dump：回傳畫面上所有有文字的元素 [{"label","x","y","w","h"}]（x, y 為中心座標）"""
+    import xml.etree.ElementTree as ET
+
+    out = []
+    try:
+        root = ET.fromstring(xml_text[xml_text.index("<"):])
+    except Exception:
+        return out
+    screen_w = 0
+    for node in root.iter("node"):
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+        if not m:
+            continue
+        l, t, r, b = map(int, m.groups())
+        screen_w = max(screen_w, r)
+        label = (node.get("text") or node.get("content-desc") or "").strip()
+        label = label.split(",")[0].strip()  # 「LINE, 3 則通知」只取名稱
+        if not label or (r - l) <= 0 or (b - t) <= 0:
+            continue
+        out.append({"label": label, "x": (l + r) // 2, "y": (t + b) // 2, "w": r - l, "h": b - t})
+    # 排除橫跨整個畫面的元素（搜尋列、狀態列、桌面標題）
+    return [i for i in out if i["w"] < screen_w * 0.45]
+
+
+def find_icon(icons, label):
+    key = (label or "").strip().casefold()
+    for i in icons:
+        if i["label"].casefold() == key:
+            return i
+    return None
+
+
 ROOT_SOURCES = [
     {
         "repo": "topjohnwu/Magisk",
@@ -5380,6 +5476,19 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "桌面資料夾": "Desktop folder",
+    "請先在清單選取至少 2 個 App。": "Select at least 2 apps in the list first.",
+    "程式會回到手機桌面，並模擬手指把 {n} 個 App 的圖示拖成一個資料夾。\n\n• 只能移動「已經放在桌面這一頁」的圖示（抽屜裡的不行）\n• 過程中請不要碰手機，也不要讓螢幕關閉\n• 需要 Android 12 以上；各家桌面程式差異大，可能失敗\n\n要開始嗎？": "The tool will go to the phone's home screen and simulate finger drags to merge the icons of {n} apps into one folder.\n\n• Only icons already on the current home screen page can be moved (not ones in the app drawer)\n• Don't touch the phone and keep the screen on\n• Needs Android 12+; launchers differ a lot, so it may fail\n\nStart?",
+    "❌ 這支手機是 Android {v} 以下，不支援模擬拖曳（需要 Android 12 以上）。": "❌ This phone runs Android {v} or lower; simulated dragging needs Android 12+.",
+    "\n📂 === 把 {n} 個 App 圖示合併成桌面資料夾 ===": "\n📂 === Merging {n} app icons into a desktop folder ===",
+    "（在桌面上）": " (on the home screen)",
+    "（桌面這一頁找不到）": " (not found on this home screen page)",
+    "⏹ 桌面這一頁找到的圖示少於 2 個；請先在手機翻到那些圖示所在的桌面頁面，再按一次。": "⏹ Fewer than 2 icons found on this home screen page; swipe the phone to the page that has them and try again.",
+    "  ↪ 拖曳 {n} → {t}": "  ↪ Dragging {n} → {t}",
+    "❌ 拖曳指令失敗：{e}": "❌ Drag command failed: {e}",
+    "📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。": "📂 Done, {d} drag(s). Check the phone's home screen; open the folder on the phone to name it.",
+    "❌ 桌面整理失敗：{e}": "❌ Desktop tidy-up failed: {e}",
+    "📂 把選取的 App 在手機桌面合併成資料夾": "📂 Merge selected apps into a folder on the phone's home screen",
     "全部分類": "All categories",
     "未分類": "Uncategorized",
     "分類": "Category",
