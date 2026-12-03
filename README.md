@@ -19,6 +19,7 @@
 - **裝置資訊面板**：自動偵測連線狀態（系統 / Recovery / Sideload / Fastboot），顯示型號、代號、Android 版本、目前槽位、Bootloader 鎖定狀態
 - **USB 驅動偵測與安裝（Windows）**：偵測不到手機時自動判斷是否缺驅動，一鍵下載 Google USB 驅動並安裝；不在 Google 支援名單的品牌會帶你到原廠驅動頁面
 - **機型防呆**：從 ROM 讀取適用機型，跟手機代號不符時警告
+- **Bootloader 解鎖**：一般機型一鍵 `fastboot flashing unlock`；小米 / Redmi / POCO 提供解鎖助手，帶你走完官方 Mi Unlock 流程
 - **分割區備份 / 還原**：刷機前備份 boot、init_boot、vendor_boot、dtbo、vbmeta、recovery（需 Root 或 Recovery），附 SHA-256；可一鍵刷回
 - **槽位管理**：切換 A / B 槽，重新啟動到系統 / Bootloader / Recovery / Fastbootd
 - **App 管理**：表格顯示 App 名稱、套件名稱、版本、APK 大小、安裝日期、類型，可排序與搜尋；批次安裝 APK（清單可多選檔案、整個資料夾或拖進視窗，顯示每個 APK 與整體的用時和速度）、備份 APK、App 自訂分類（右鍵或「🏷 分類」，依分類篩選，並備份到手機）、把選取 App 的桌面圖示合併成資料夾、移除（App 名稱由 `helper/flasher_helper.jar` 在手機上讀取，不需要 Root）
