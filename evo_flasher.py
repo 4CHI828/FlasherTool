@@ -2938,11 +2938,20 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     self.tlog(T("📦 已存到：{p}", p=path))
                 if src["mode"] == "recovery":
                     self.ui(self.addon_path.set, path)
-                    if self.ask_main(
-                        messagebox.askyesno, T("自動下載 Root 工具"),
-                        T("已下載並填入「Magisk / KSU」欄位。\n\n手機現在是否已在 Recovery 的「Apply update → Apply from ADB」？\n按「是」立即刷入；按「否」稍後再按 4b。"),
-                    ):
+                    mode, _ = self.detect_device()
+                    self.dev_mode = mode or self.dev_mode
+                    if self.dev_mode == "sideload":
                         self.ui(self.sideload_addon)
+                    else:
+                        now = self.mode_text(self.dev_mode)
+                        self.tlog(T("📦 已下載並填入「Magisk / KSU」欄位，但手機目前不在 Sideload 模式（目前狀態：{n}）。", n=now))
+                        if self.dev_mode == "adb" and self.ask_main(
+                            messagebox.askyesno, T("自動下載 Root 工具"),
+                            T("已下載並填入「Magisk / KSU」欄位。\n\n手機目前在系統中，要先幫你重啟到 Recovery 嗎？\n進入 Recovery 後請手動選「Apply update → Apply from ADB」，再按「4b」刷入。"),
+                        ):
+                            self.ui(self.adb_reboot_recovery)
+                        elif self.dev_mode != "adb":
+                            self.tlog(T("👉 請在手機 Recovery 選「Apply update → Apply from ADB」後，再按「4b」。"))
                 else:
                     self.install_downloaded_apk(path)
             except Exception as e:
@@ -2988,6 +2997,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             return
         if not os.path.isfile(addon):
             messagebox.showwarning(T("缺少檔案"), T("請先在「Magisk / KSU」欄位選擇要刷入的 .zip 或 .apk 檔案！"))
+            return
+        if not self.require_mode(("sideload",), T("Sideload 刷入 Magisk / KSU")):
             return
         target_zip, temp_zip = self.prepare_addon(addon)
         size_mb = os.path.getsize(target_zip) / (1024**2)
@@ -4202,22 +4213,52 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     for p, lb, ic in present[1:]:
                         cur = find_icon(dump(), lb) or ic
                         self.tlog(T("  ↪ 拖曳 {n} → {t}", n=lb, t=present[0][1]))
-                        r = self.run_capture(
-                            self.adb("shell", "input", "draganddrop", str(cur["x"]), str(cur["y"]), str(tx), str(ty), "700"),
-                            timeout=20,
-                        )
-                        if r.returncode != 0:
-                            self.tlog(T("❌ 拖曳指令失敗：{e}", e=self.proc_output(r)))
+                        if not self._drag_icon(cur["x"], cur["y"], tx, ty):
+                            self.tlog(T("❌ 拖曳指令失敗"))
                             break
                         done += 1
                         time.sleep(1.5)
                     if missing:
                         done += self._drag_from_drawer(missing, tx, ty, present[0][1], dump)
                     self.tlog(T("📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。", d=done))
+                    self.tlog(T("💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，"
+                                 "請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳。"))
             except Exception as e:
                 self.tlog(T("❌ 桌面整理失敗：{e}", e=e))
 
         threading.Thread(target=task, daemon=True).start()
+
+    def _long_press_drag(self, x1, y1, x2, y2):
+        """用 DOWN → 停留（觸發長按）→ 分段 MOVE → UP 模擬拖曳；桌面圖示合併通常需要先觸發長按才會「拿起」圖示，
+        單純的 input draganddrop 常常來不及觸發長按就開始移動，導致圖示沒有被拿起、拖曳沒有效果。
+        回傳 True/False，和 motionevent 是否支援（不支援會回傳 None 讓呼叫端改用 draganddrop 備援）"""
+        def ev(action, x, y):
+            return self.run_capture(self.adb("shell", "input", "motionevent", action, str(x), str(y)), timeout=10)
+
+        r = ev("DOWN", x1, y1)
+        out = (self.proc_output(r) or "")
+        if r.returncode != 0 or "Unknown command" in out or "not supported" in out.lower():
+            return None  # 這支手機的 adb 不支援 motionevent，改用 draganddrop
+        time.sleep(0.55)  # 停留超過長按時間 (~500ms)，讓桌面「拿起」這個圖示
+        steps = 10
+        for i in range(1, steps + 1):
+            mx = int(x1 + (x2 - x1) * i / steps)
+            my = int(y1 + (y2 - y1) * i / steps)
+            ev("MOVE", mx, my)
+            time.sleep(0.05)
+        time.sleep(0.3)  # 停在目標上一下，讓桌面判定是「放進資料夾」而不是單純移動位置
+        ev("UP", x2, y2)
+        return True
+
+    def _drag_icon(self, x1, y1, x2, y2):
+        """拖曳一個圖示到 (x2, y2)；優先用長按拖曳，這支手機不支援 motionevent 時改用 draganddrop"""
+        ok = self._long_press_drag(x1, y1, x2, y2)
+        if ok is None:
+            r = self.run_capture(
+                self.adb("shell", "input", "draganddrop", str(x1), str(y1), str(x2), str(y2), "700"), timeout=20,
+            )
+            return r.returncode == 0
+        return True
 
     def _screen_size(self):
         out = self.run_capture(self.adb("shell", "wm", "size"), timeout=10).stdout or ""
@@ -4254,11 +4295,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.tlog(T("  ❌ 抽屜裡找不到 {n}（可能名稱不同，或抽屜不是上下捲動）", n=lb))
                 continue
             self.tlog(T("  ↪ 從抽屜拖曳 {n} → {t}", n=lb, t=target_label))
-            r = self.run_capture(
-                self.adb("shell", "input", "draganddrop", str(ic["x"]), str(ic["y"]), str(tx), str(ty), "1400"), timeout=25,
-            )
-            if r.returncode != 0:
-                self.tlog(T("❌ 拖曳指令失敗：{e}", e=self.proc_output(r)))
+            if not self._drag_icon(ic["x"], ic["y"], tx, ty):
+                self.tlog(T("❌ 拖曳指令失敗"))
                 break
             done += 1
             time.sleep(1.8)
@@ -5799,6 +5837,11 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "💡 如果桌面上沒有變化：可能是桌面程式沒有判定成「拖進資料夾」而只是移動了位置，請直接到手機桌面看圖示實際的新位置；如果位置也沒變，代表這支手機的桌面程式不接受模擬拖曳。": "💡 If nothing changed on the home screen: the launcher may have just moved the icon instead of merging it into a folder — check the icon's actual new position on the phone; if that didn't change either, this launcher doesn't accept simulated drags.",
+    "Sideload 刷入 Magisk / KSU": "Sideload Magisk / KSU",
+    "📦 已下載並填入「Magisk / KSU」欄位，但手機目前不在 Sideload 模式（目前狀態：{n}）。": "📦 Downloaded and filled into the \"Magisk / KSU\" field, but the phone isn't in Sideload mode right now (current state: {n}).",
+    "已下載並填入「Magisk / KSU」欄位。\n\n手機目前在系統中，要先幫你重啟到 Recovery 嗎？\n進入 Recovery 後請手動選「Apply update → Apply from ADB」，再按「4b」刷入。": "Downloaded and filled into the \"Magisk / KSU\" field.\n\nThe phone is in the system now — reboot it to Recovery for you?\nOnce in Recovery, choose \"Apply update → Apply from ADB\" manually, then press \"4b\" to flash it.",
+    "👉 請在手機 Recovery 選「Apply update → Apply from ADB」後，再按「4b」。": "👉 In Recovery, choose \"Apply update → Apply from ADB\", then press \"4b\".",
     "🟠 小米 / Redmi / POCO 解鎖助手": "🟠 Xiaomi / Redmi / POCO unlock assistant",
     "小米 / Redmi / POCO 解鎖助手": "Xiaomi / Redmi / POCO unlock assistant",
     "小米的 Bootloader 解鎖由小米官方伺服器審核：要綁定小米帳號、等待小米規定的時間，再用官方 Mi Unlock 工具解鎖。本程式幫你準備好每一步，但解鎖本身由官方工具完成。": "Xiaomi bootloader unlocking is approved by Xiaomi's servers: bind a Xiaomi account, wait the required time, then unlock with the official Mi Unlock tool. This tool prepares each step, but the unlock itself is done by the official tool.",
@@ -5880,6 +5923,7 @@ EN = {
     "⏹ 桌面這一頁找到的圖示少於 2 個；請先在手機翻到那些圖示所在的桌面頁面，再按一次。": "⏹ Fewer than 2 icons found on this home screen page; swipe the phone to the page that has them and try again.",
     "  ↪ 拖曳 {n} → {t}": "  ↪ Dragging {n} → {t}",
     "❌ 拖曳指令失敗：{e}": "❌ Drag command failed: {e}",
+    "❌ 拖曳指令失敗": "❌ Drag command failed",
     "📂 完成 {d} 次拖曳。請看手機桌面確認結果；資料夾名稱請在手機上點開後自行命名。": "📂 Done, {d} drag(s). Check the phone's home screen; open the folder on the phone to name it.",
     "❌ 桌面整理失敗：{e}": "❌ Desktop tidy-up failed: {e}",
     "📂 把選取的 App 在手機桌面合併成資料夾": "📂 Merge selected apps into a folder on the phone's home screen",
