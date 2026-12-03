@@ -2725,8 +2725,81 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.tlog(T("⚠️ 無法建立暫存 .zip，將直接嘗試刷入原檔: {e}", e=e))
         return addon, None
 
+    def choose_root_source(self):
+        idx = self._ask_choice(
+            T("自動下載 Root 工具"),
+            T("「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）"),
+            [(T(r["name"]), T(r["desc"])) for r in ROOT_SOURCES],
+        )
+        return None if idx is None else ROOT_SOURCES[idx]
+
+    def auto_download_root(self, src):
+        def task():
+            try:
+                with self.busy():
+                    self.tlog(T("\n⬇️ 查詢 {n} 最新版本...", n=T(src["name"])))
+                    req = urllib.request.Request(
+                        f"https://api.github.com/repos/{src['repo']}/releases/latest",
+                        headers={"Accept": "application/vnd.github+json", "User-Agent": "FlasherTool"},
+                    )
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        data = json.load(resp)
+                    cands = pick_release_apks(data.get("assets", []))
+                    if not cands:
+                        self.tlog(T("❌ 這個版本沒有找到 APK 檔案，請到 {u} 手動下載。", u=data.get("html_url", "GitHub")))
+                        return
+                    asset = cands[0]
+                    if len(cands) > 1:
+                        idx = self.ask_main(
+                            self._ask_choice, T("選擇下載的 APK"), T("這個版本有多個 APK，要下載哪一個？"),
+                            [(a["name"], f"{a.get('size', 0) / 1048576:.1f} MB") for a in cands],
+                        )
+                        if idx is None:
+                            self.tlog(T("⏹ 已取消下載"))
+                            return
+                        asset = cands[idx]
+                    folder = os.path.join(get_exe_dir(), "root_downloads")
+                    os.makedirs(folder, exist_ok=True)
+                    path = os.path.join(folder, asset["name"])
+                    self.tlog(T("🌐 下載 {n}（{t}，{s:.1f} MB）", n=asset["name"], t=data.get("tag_name", ""),
+                                s=asset.get("size", 0) / 1048576))
+                    if not (os.path.isfile(path) and os.path.getsize(path) == asset.get("size")):
+                        urllib.request.urlretrieve(
+                            asset["browser_download_url"], path, reporthook=self._make_reporthook(T("下載 Root 工具"))
+                        )
+                    self.tprogress(100, T("✅ 下載完成"))
+                    self.tlog(T("📦 已存到：{p}", p=path))
+                if src["mode"] == "recovery":
+                    self.ui(self.addon_path.set, path)
+                    if self.ask_main(
+                        messagebox.askyesno, T("自動下載 Root 工具"),
+                        T("已下載並填入「Magisk / KSU」欄位。\n\n手機現在是否已在 Recovery 的「Apply update → Apply from ADB」？\n按「是」立即刷入；按「否」稍後再按 4b。"),
+                    ):
+                        self.ui(self.sideload_addon)
+                else:
+                    if self.ask_main(
+                        messagebox.askyesno, T("自動下載 Root 工具"),
+                        T("已下載 Manager App。\n\n手機目前在系統中（USB 偵錯已開啟）嗎？按「是」立即用 ADB 安裝。"),
+                    ):
+                        self.ui(self.install_apks, [path])
+                        self.tlog(T("📥 已加入批次安裝清單，請按「▶ 開始安裝」。"))
+            except Exception as e:
+                self.tlog(T("❌ 自動下載失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _ask_choice(self, title, text, options):
+        dlg = ChoiceDialog(self, title, text, options)
+        self.wait_window(dlg)
+        return dlg.result
+
     def sideload_addon(self):
         addon = self.addon_path.get().strip()
+        if not addon:
+            src = self.choose_root_source()
+            if src:
+                self.auto_download_root(src)
+            return
         if not os.path.isfile(addon):
             messagebox.showwarning(T("缺少檔案"), T("請先在「Magisk / KSU」欄位選擇要刷入的 .zip 或 .apk 檔案！"))
             return
@@ -4438,6 +4511,73 @@ def sideload_guide_sections():
     ]
 
 
+ROOT_SOURCES = [
+    {
+        "repo": "topjohnwu/Magisk",
+        "name": "Magisk（官方 · topjohnwu）",
+        "desc": "下載官方 Magisk APK，在 Recovery 的 Apply from ADB 狀態直接 Sideload 刷入（最通用）",
+        "mode": "recovery",
+    },
+    {
+        "repo": "tiann/KernelSU",
+        "name": "KernelSU Manager（tiann）",
+        "desc": "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先刷入對應的 KernelSU 核心或修補後的 boot",
+        "mode": "system",
+    },
+    {
+        "repo": "bmax121/APatch",
+        "name": "APatch Manager（bmax121）",
+        "desc": "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先用它修補 boot 再刷入",
+        "mode": "system",
+    },
+]
+
+
+def pick_release_apks(assets):
+    """從 GitHub release 的檔案中挑出可安裝的 APK（排除 debug / stub），release 版優先"""
+    apks = [a for a in assets if a.get("name", "").lower().endswith(".apk")]
+    clean = [a for a in apks if not re.search(r"debug|stub|test", a["name"], re.I)] or apks
+    clean.sort(key=lambda a: (0 if re.search(r"release", a["name"], re.I) else 1, len(a["name"])))
+    return clean
+
+
+class ChoiceDialog(ctk.CTkToplevel):
+    """單選對話框：選項各有一行說明；回傳選到的索引，取消回傳 None"""
+
+    def __init__(self, parent, title, text, options):
+        super().__init__(parent)
+        self.title(title)
+        self.result = None
+        self.var = tk.IntVar(value=0)
+        self.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(self, text=text, justify="left", anchor="w", wraplength=520).grid(
+            row=0, column=0, padx=18, pady=(16, 6), sticky="w")
+        for i, (name, desc) in enumerate(options):
+            ctk.CTkRadioButton(self, text=name, variable=self.var, value=i,
+                               font=ctk.CTkFont(weight="bold")).grid(row=1 + i * 2, column=0, padx=18, pady=(8, 0), sticky="w")
+            ctk.CTkLabel(self, text=desc, justify="left", anchor="w", wraplength=500, text_color=C_MUTED).grid(
+                row=2 + i * 2, column=0, padx=(44, 18), sticky="w")
+        row = 1 + len(options) * 2
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.grid(row=row, column=0, padx=18, pady=16, sticky="e")
+        ctk.CTkButton(bar, text=T("取消"), width=80, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=self.destroy).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(bar, text=T("⬇️ 下載"), width=100, command=self.ok).pack(side="right")
+        self.transient(parent)
+        self.after(120, self._grab)
+
+    def _grab(self):
+        try:
+            self.grab_set()
+            self.focus_force()
+        except Exception:
+            pass
+
+    def ok(self):
+        self.result = self.var.get()
+        self.destroy()
+
+
 class ApkQueueWindow(ctk.CTkToplevel):
     """APK 安裝清單：先批次加入（多選檔案、整個資料夾、拖進視窗），再一個接一個安裝"""
 
@@ -5019,6 +5159,29 @@ Tips:
 EN = {
     HELP_TEXT: HELP_TEXT_EN,
     "視窗 {w}×{h}": "Window {w}×{h}",
+    "Magisk（官方 · topjohnwu）": "Magisk (official · topjohnwu)",
+    "下載官方 Magisk APK，在 Recovery 的 Apply from ADB 狀態直接 Sideload 刷入（最通用）": "Downloads the official Magisk APK and sideloads it from Recovery's Apply from ADB state (most universal)",
+    "KernelSU Manager（tiann）": "KernelSU Manager (tiann)",
+    "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先刷入對應的 KernelSU 核心或修補後的 boot": "Manager app only, installed via ADB in the system; root itself needs the matching KernelSU kernel or a patched boot flashed first",
+    "APatch Manager（bmax121）": "APatch Manager (bmax121)",
+    "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先用它修補 boot 再刷入": "Manager app only, installed via ADB in the system; for root, patch boot with it and flash that first",
+    "自動下載 Root 工具": "Auto-download root tool",
+    "「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）": "The \"Magisk / KSU\" field is empty. Which one should be downloaded automatically? (latest version from the official GitHub Releases)",
+    "取消": "Cancel",
+    "⬇️ 下載": "⬇️ Download",
+    "\n⬇️ 查詢 {n} 最新版本...": "\n⬇️ Checking the latest version of {n}...",
+    "❌ 這個版本沒有找到 APK 檔案，請到 {u} 手動下載。": "❌ No APK found in this release; please download manually from {u}.",
+    "選擇下載的 APK": "Choose the APK to download",
+    "這個版本有多個 APK，要下載哪一個？": "This release has several APKs. Which one?",
+    "⏹ 已取消下載": "⏹ Download cancelled",
+    "🌐 下載 {n}（{t}，{s:.1f} MB）": "🌐 Downloading {n} ({t}, {s:.1f} MB)",
+    "下載 Root 工具": "Downloading root tool",
+    "✅ 下載完成": "✅ Download finished",
+    "📦 已存到：{p}": "📦 Saved to: {p}",
+    "已下載並填入「Magisk / KSU」欄位。\n\n手機現在是否已在 Recovery 的「Apply update → Apply from ADB」？\n按「是」立即刷入；按「否」稍後再按 4b。": "Downloaded and filled into the \"Magisk / KSU\" field.\n\nIs the phone now in Recovery's \"Apply update → Apply from ADB\"?\nYes = flash now; No = press 4b later.",
+    "已下載 Manager App。\n\n手機目前在系統中（USB 偵錯已開啟）嗎？按「是」立即用 ADB 安裝。": "Manager app downloaded.\n\nIs the phone booted into the system with USB debugging on? Yes = install now via ADB.",
+    "📥 已加入批次安裝清單，請按「▶ 開始安裝」。": "📥 Added to the batch install list; press \"▶ Start install\".",
+    "❌ 自動下載失敗：{e}": "❌ Auto-download failed: {e}",
     "暫時關閉安裝驗證": "Temporarily disable install verification",
     "🛡️ 已暫時關閉安裝驗證（裝完會還原）": "🛡️ Install verification turned off temporarily (restored afterwards)",
     "🛡️ 已還原安裝驗證設定": "🛡️ Install verification settings restored",
