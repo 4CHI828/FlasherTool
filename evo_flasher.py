@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.20"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.21"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -767,7 +767,7 @@ def ms_date(ms):
         return "—"
 
 
-DEFAULT_SIZE = (1000, 1033)  # 預設視窗大小（未縮放的單位；175% 縮放時實際是 1750×1808 像素）
+DEFAULT_PX = (1330, 1692)  # 預設視窗大小：螢幕上的實際像素（標題列「實際」那組數字），依 Windows 縮放比例換算
 LOW_BATTERY = 30  # 電量低於這個 % 時，刷機前先警告
 
 
@@ -1030,7 +1030,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         avail_w = max(480, sw - 24)
         avail_h = max(400, sh - 90)  # 預留工作列與標題列
         self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
-        w, h = DEFAULT_SIZE  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
+        w, h = self.default_size()  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
         m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
         if m:  # 上次關閉時的大小：照原樣還原，只要不超過整個螢幕就好（不再套用預設值那種保守的上限）
             w, h = int(m.group(1)), int(m.group(2))
@@ -1052,7 +1052,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if self.settings.get("maximized"):
             self.after(100, self.maximize)
 
-    RES_PRESETS = [(1000, 1033), (920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
+    RES_PRESETS = [(920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
 
     def set_window_size(self, w, h):
         """一鍵調整視窗大小：超出螢幕就縮小，並置中"""
@@ -1068,6 +1068,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         y = max(0, int((sh - 40 - h) / 2 * scale))
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.after(200, self.update_resolution_label)
+
+    def default_size(self):
+        """預設大小換成 geometry() 用的單位（實際像素 ÷ Windows 縮放比例）"""
+        _sw, _sh, scale = self.screen_area()
+        return round(DEFAULT_PX[0] / scale), round(DEFAULT_PX[1] / scale)
 
     def best_window_size(self):
         sw, sh, _ = self.screen_area()
@@ -1157,8 +1162,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             )
         menu.add_separator()
         menu.add_command(label="  " + ("✔ " if self.is_maximized() else "    ") + T("⛶ 最大化視窗") + "  ", command=self.maximize)
-        menu.add_command(label="    " + T("↩ 還原預設（{w}×{h}）", w=DEFAULT_SIZE[0], h=DEFAULT_SIZE[1]) + "  ",
-                         command=lambda: self.set_window_size(*DEFAULT_SIZE))
+        dw, dh = self.default_size()
+        menu.add_command(label="  " + mark(dw, dh) + T("↩ 還原預設（實際 {w}×{h}）", w=DEFAULT_PX[0], h=DEFAULT_PX[1]) + "  ",
+                         command=lambda: self.set_window_size(dw, dh))
         try:
             if event is not None:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -7112,7 +7118,7 @@ EN = {
     "✨ 自動最佳（{w}×{h}）": "✨ Best fit ({w}×{h})",
     "（螢幕放不下，會自動縮小）": " (too big for this screen, will shrink)",
     "⛶ 最大化視窗": "⛶ Maximize window",
-    "↩ 還原預設（{w}×{h}）": "↩ Restore default ({w}×{h})",
+    "↩ 還原預設（實際 {w}×{h}）": "↩ Restore default (actual {w}×{h})",
     " · 螢幕 {w}×{h}": " · Screen {w}×{h}",
     " · 縮放 {p}%": " · Scale {p}%",
     "找不到可以解壓縮的工具": "No tool found to extract the archive",
