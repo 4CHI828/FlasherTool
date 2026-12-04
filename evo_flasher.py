@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.19"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.20"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -767,7 +767,28 @@ def ms_date(ms):
         return "—"
 
 
+DEFAULT_SIZE = (1000, 1033)  # 預設視窗大小（未縮放的單位；175% 縮放時實際是 1750×1808 像素）
 LOW_BATTERY = 30  # 電量低於這個 % 時，刷機前先警告
+
+
+_PATH_RE = re.compile(r"[A-Za-z]:\\[^\n\"<>|*?：，。；、）)\]]+|(?<![\w.:/])/(?:[^\s\"<>|*?：，。；、）)\]]+)")
+
+
+def find_paths(text):
+    """找出文字裡實際存在的檔案或資料夾路徑，回傳 [(起點, 終點)]（字元位置）"""
+    out = []
+    for m in _PATH_RE.finditer(text or ""):
+        cand = m.group(0).rstrip(" .\n")
+        # 路徑後面可能接著說明文字，從右邊一段一段截掉，直到找到存在的路徑
+        while cand:
+            if len(cand) > 3 and os.path.exists(cand):
+                out.append((m.start(), m.start() + len(cand)))
+                break
+            cut = cand.rfind(" ")
+            if cut <= 0:
+                break
+            cand = cand[:cut].rstrip(" .")
+    return out
 
 
 def file_sha256(path):
@@ -942,6 +963,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._geo_ok, self._geo_job = False, None  # 啟動完成後（2.5 秒）才開始隨時記住視窗大小與位置
         self.after(2500, lambda: setattr(self, "_geo_ok", True))
         self.after(200, self.restore_ui_state)
+        try:  # Windows 切換深淺色時跟著更新清單顏色（主題設成「跟隨 Windows」時才會發生）
+            ctk.AppearanceModeTracker.add(self.on_appearance_change, self)
+        except Exception:
+            pass
         self.cleanup_old_exe()
 
     # ------------------------------------------------------------------ 設定
@@ -951,10 +976,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             scale = ctk.ScalingTracker.get_window_scaling(self) or 1.0
         except Exception:
             scale = 1.0
-        text = T("視窗 {w}×{h}", w=self.winfo_width(), h=self.winfo_height())
-        text += T(" · 螢幕 {w}×{h}", w=self.winfo_screenwidth(), h=self.winfo_screenheight())
-        if abs(scale - 1.0) > 0.01:
-            text += T(" · 縮放 {p}%", p=round(scale * 100))
+        # 主數字用跟解析度選單相同的單位（未縮放）；有 Windows 縮放時括號附上實際像素
+        ww, wh = self.winfo_width(), self.winfo_height()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        if abs(scale - 1.0) <= 0.01:
+            return T("視窗 {w}×{h}", w=ww, h=wh) + T(" · 螢幕 {w}×{h}", w=sw, h=sh)
+        text = T("視窗 {w}×{h}", w=round(ww / scale), h=round(wh / scale)) + T("（實際 {w}×{h}）", w=ww, h=wh)
+        text += T(" · 螢幕 {w}×{h}", w=round(sw / scale), h=round(sh / scale)) + T("（實際 {w}×{h}）", w=sw, h=sh)
+        text += T(" · 縮放 {p}%", p=round(scale * 100))
         return text
 
     def update_resolution_label(self):
@@ -1001,7 +1030,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         avail_w = max(480, sw - 24)
         avail_h = max(400, sh - 90)  # 預留工作列與標題列
         self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
-        w, h = 920, 1100  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
+        w, h = DEFAULT_SIZE  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
         m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
         if m:  # 上次關閉時的大小：照原樣還原，只要不超過整個螢幕就好（不再套用預設值那種保守的上限）
             w, h = int(m.group(1)), int(m.group(2))
@@ -1023,7 +1052,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if self.settings.get("maximized"):
             self.after(100, self.maximize)
 
-    RES_PRESETS = [(920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
+    RES_PRESETS = [(1000, 1033), (920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
 
     def set_window_size(self, w, h):
         """一鍵調整視窗大小：超出螢幕就縮小，並置中"""
@@ -1078,6 +1107,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if self.settings.get("log_maximized") and not self.log_maximized:
             self.toggle_log_maximize()
 
+    def last_dir(self, key):
+        """檔案對話框起始資料夾：上次在這類對話框選檔的位置，沒有就用程式資料夾"""
+        d = (self.settings.get("last_dirs") or {}).get(key)
+        return d if d and os.path.isdir(d) else get_exe_dir()
+
+    def remember_dir(self, key, path):
+        if not path:
+            return
+        d = path if os.path.isdir(path) else os.path.dirname(path)
+        if os.path.isdir(d):
+            self.settings.setdefault("last_dirs", {})[key] = d
+            self.save_settings()
+
     def cycle_tab(self, step):
         """Ctrl+Tab / Ctrl+Shift+Tab 切換分頁"""
         try:
@@ -1115,7 +1157,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             )
         menu.add_separator()
         menu.add_command(label="  " + ("✔ " if self.is_maximized() else "    ") + T("⛶ 最大化視窗") + "  ", command=self.maximize)
-        menu.add_command(label="    " + T("↩ 還原預設（920×1100）") + "  ", command=lambda: self.set_window_size(920, 1100))
+        menu.add_command(label="    " + T("↩ 還原預設（{w}×{h}）", w=DEFAULT_SIZE[0], h=DEFAULT_SIZE[1]) + "  ",
+                         command=lambda: self.set_window_size(*DEFAULT_SIZE))
         try:
             if event is not None:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -1173,7 +1216,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             paths=paths,
             root_partition=self.root_partition.get(),
             backup_parts={p: v.get() for p, v in self.backup_vars.items()},
-            theme=ctk.get_appearance_mode().lower(),
+            theme=self.settings.get("theme") if self.settings.get("theme") in ("dark", "light", "system") else "dark",
             lang=LANG,
             font_size=self.font_size,
             log_height=self.log_height,
@@ -1271,6 +1314,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         操作結束後只恢復「被這裡反灰」的按鈕。標記了 _keep_enabled 的按鈕（展開收合、停止錄影）一律不鎖。"""
         try:
             busy = self.is_busy()
+            h = getattr(self, "_hist", None)
+            if h:
+                if busy:
+                    h["_busy_seen"] = True
+                elif h["_busy_seen"] or time.time() - h["_t"] > 4:
+                    self.hist_finish()
             if busy and not getattr(self, "_was_busy", False):
                 self._busy_since = time.time()
             elif not busy and getattr(self, "_was_busy", False):
@@ -1296,6 +1345,89 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception:
             pass
         self.after(500, self.sync_busy_ui)
+
+    # ---------------------------------------------------------------- 刷機紀錄
+    def history_path(self):
+        return os.path.join(get_exe_dir(), "flash_history.jsonl")
+
+    def hist_start(self, action, files=None):
+        """記下一筆刷機類操作；結束後依日誌的 🎉／✅（成功）或 ❌（失敗）判定結果再寫進檔案"""
+        self.hist_finish()
+        info = self.device_info or {}
+        self._hist = {
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "action": action,
+            "model": info.get("model") or info.get("codename") or "", "codename": info.get("codename") or "",
+            "serial": self.dev_serial or "", "files": [os.path.basename(f) for f in (files or []) if f],
+            "result": None, "_t": time.time(), "_busy_seen": False,
+        }
+
+    def hist_mark(self, line):
+        h = getattr(self, "_hist", None)
+        if not h:
+            return
+        line = re.sub(r"^\s*\[\d\d:\d\d:\d\d\]\s*", "", line)  # 去掉時間戳記再判斷
+        if "🎉" in line or line.lstrip().startswith("✅"):
+            h["result"] = "ok"
+        elif "❌" in line or "⚠️ 指令結束" in line or "⚠️ Command ended" in line:
+            h["result"] = "fail"
+
+    def hist_finish(self):
+        h = getattr(self, "_hist", None)
+        if not h:
+            return
+        self._hist = None
+        h["result"] = h["result"] or "unknown"
+        h["seconds"] = int(time.time() - h.pop("_t"))
+        h.pop("_busy_seen", None)
+        try:
+            path = self.history_path()
+            lines = []
+            if os.path.isfile(path):
+                with open(path, encoding="utf-8") as f:
+                    lines = f.read().splitlines()[-499:]
+            lines.append(json.dumps(h, ensure_ascii=False))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+
+    def show_history(self):
+        try:
+            with open(self.history_path(), encoding="utf-8") as f:
+                rows = [json.loads(x) for x in f if x.strip()]
+        except Exception:
+            rows = []
+        win = ctk.CTkToplevel(self)
+        win.title(T("刷機紀錄"))
+        win.geometry("820x520")
+        win.transient(self)
+        box = ctk.CTkTextbox(win, font=ctk.CTkFont(family="Consolas", size=13), wrap="word")
+        box.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        tb = box._textbox
+        tb.tag_configure("ok", foreground="#2E9E5B")
+        tb.tag_configure("fail", foreground="#E5484D")
+        tb.tag_configure("unknown", foreground="#D98E04")
+        tb.tag_configure("dim", foreground="#8B95A5")
+        if not rows:
+            tb.insert("end", T("還沒有紀錄。刷鏡像、Sideload、一鍵流程、解鎖、切槽位、還原備份都會自動記錄在這裡。"))
+        label = {"ok": T("✅ 成功"), "fail": T("❌ 失敗"), "unknown": T("❔ 未確認")}
+        for r in reversed(rows):
+            res = r.get("result", "unknown")
+            tb.insert("end", f"{r.get('time', '')}  ", ("dim",))
+            tb.insert("end", f"{label.get(res, res)}  ", (res,))
+            tb.insert("end", f"{r.get('action', '')}\n")
+            dev = " · ".join(x for x in (r.get("model"), r.get("serial")) if x)
+            tb.insert("end", "    📱 " + (dev or T("未知機型")) + T("　耗時 {s} 秒", s=r.get("seconds", 0)) + "\n", ("dim",))
+            if r.get("files"):
+                tb.insert("end", "    📄 " + "、".join(r["files"]) + "\n", ("dim",))
+            tb.insert("end", "\n")
+        tb.configure(state="disabled")
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=10, pady=(0, 10))
+        ctk.CTkButton(bar, text=T("📂 開啟紀錄檔"), width=130, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=lambda: open_path(get_exe_dir())).pack(side="left")
+        ctk.CTkButton(bar, text=T("關閉"), width=90, command=win.destroy).pack(side="right")
+        win.after(150, win.lift)
 
     def notify_done(self, seconds):
         """長時間操作（≥15 秒）結束：視窗不在前景時響一聲並閃爍工作列，離開畫面也知道做完了"""
@@ -1508,6 +1640,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         _tb.tag_configure("info", foreground="#5B8DEF")   # 提示／說明（💡 ℹ️ 📌 🔎 👉 …）
         _tb.tag_configure("normal", elide=False)          # 其他（「只看錯誤」時隱藏）
         _tb.tag_configure("ts", foreground="#8B95A5")     # 時間戳記用灰色，最後設定所以優先於上面的顏色
+        _tb.tag_configure("link", underline=True, foreground="#38BDF8")  # 檔案路徑：點一下開啟所在資料夾
+        _tb.tag_bind("link", "<Button-1>", self.on_log_link)
+        _tb.tag_bind("link", "<Enter>", lambda e: _tb.configure(cursor="hand2"))
+        _tb.tag_bind("link", "<Leave>", lambda e: _tb.configure(cursor=""))
 
         self.setup_command_bar()
 
@@ -1569,7 +1705,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.font_seg.set({"s": T("小"), "l": T("大")}.get(self.font_size, T("中")))
         self.font_seg.pack(side="left", padx=(0, 4))
         self.btn_theme = ctk.CTkButton(
-            right, text="☀️" if ctk.get_appearance_mode() == "Dark" else "🌙", width=36, height=28,
+            right, text=self.THEME_ICONS.get(self.settings.get("theme"), "☀️"), width=36, height=28,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.toggle_theme,
         )
         self.btn_theme.pack(side="left", padx=2)
@@ -1702,9 +1838,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         def browse():
             cur = string_var.get().strip()
-            init = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else get_exe_dir()
+            init = os.path.dirname(cur) if cur and os.path.isdir(os.path.dirname(cur)) else self.last_dir("files")
             path = filedialog.askopenfilename(initialdir=init, filetypes=filetypes)
             if path:
+                self.remember_dir("files", path)
                 string_var.set(path)
 
         if extra:
@@ -1870,8 +2007,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 lbl.configure(text=base, text_color=("gray10", "gray90"))
 
     def scan_folder(self):
-        d = filedialog.askdirectory(initialdir=get_exe_dir(), title=T("選擇放有鏡像 / ROM 的資料夾"))
+        d = filedialog.askdirectory(initialdir=self.last_dir("rom_folder"), title=T("選擇放有鏡像 / ROM 的資料夾"))
         if d:
+            self.remember_dir("rom_folder", d)
             self.handle_dropped_files([d])
 
     def clear_all_files(self):
@@ -2049,7 +2187,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ck_h = self.section_label(ck, T("🔍 連線檢查"), 0, columnspan=2)
         self._btn(ck, T("🔍 檢查 Fastboot 連線"), self.check_fastboot, "#3B8ED0", None, 1, 0, tip=T("列出 Fastboot 模式下偵測到的手機"))
         self._btn(ck, T("🔍 檢查 ADB 連線與版本"), self.check_adb, "#3B8ED0", None, 1, 1, tip=T("列出 ADB 偵測到的手機與 ADB 版本"))
-        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=2, column=0)
+        self._btn(ck, T("🗒 刷機紀錄"), self.show_history, "#475569", "#334155", 2, 0, colspan=2,
+                  tip=T("每次刷鏡像、Sideload、一鍵流程、解鎖、切槽位、還原的時間、機型、檔案與成功或失敗"))
+        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=3, column=0)
         self.make_collapsible(ck, ck_h, "check")
 
         # USB 驅動（平常用不到，預設收起）
@@ -2195,6 +2335,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.cmd_entry.bind("<KP_Enter>", self.on_cmd_enter)
         self.cmd_entry.bind("<Up>", self.history_prev)
         self.cmd_entry.bind("<Down>", self.history_next)
+        self.cmd_entry.bind("<Tab>", self.on_cmd_tab)
         self.cmd_entry.bind("<Escape>", lambda e: self.cmd_entry.delete(0, "end"))
         self.cmd_entry.bind("<Control-l>", lambda e: (self.clear_log(), "break")[1])
         self.cmd_entry.bind("<Control-c>", self.on_ctrl_c)
@@ -2321,17 +2462,27 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.after(50, self.apply_listbox_theme)
         self.save_settings()
 
+    THEME_ICONS = {"dark": "☀️", "light": "🌙", "system": "🖥"}
+
     def toggle_theme(self):
-        new = "Light" if ctk.get_appearance_mode() == "Dark" else "Dark"
-        ctk.set_appearance_mode(new)
-        self.btn_theme.configure(text="☀️" if new == "Dark" else "🌙")
-        self.apply_listbox_theme()
+        """主題輪流切換：深色 → 淺色 → 跟隨 Windows → 深色"""
+        cur = self.settings.get("theme", "dark")
+        new = {"dark": "light", "light": "system"}.get(cur, "dark")
+        self.settings["theme"] = new
+        ctk.set_appearance_mode(new.capitalize())
+        self.btn_theme.configure(text=self.THEME_ICONS[new])
+        self.log({"dark": T("🎨 主題：深色"), "light": T("🎨 主題：淺色"), "system": T("🎨 主題：跟隨 Windows 設定")}[new])
+        self.on_appearance_change()
+        self.save_settings()
+
+    def on_appearance_change(self, *_):
+        """深淺色改變時（含 Windows 自己切換）更新清單、Logcat 等非 customtkinter 元件的顏色"""
+        self.after(50, self.apply_listbox_theme)
         if self.logcat_win is not None:
             try:
                 self.logcat_win.apply_theme()
             except Exception:
                 pass
-        self.save_settings()
 
     def change_language(self, choice):
         new = "en" if choice == "English" else "zh"
@@ -2632,6 +2783,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception:
             pass
 
+        self._dev_event = threading.Event()
+        threading.Thread(target=self.track_devices_loop, daemon=True).start()
+
         def loop():
             last = ("init", None)
             none_count = 0
@@ -2652,9 +2806,39 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                                 self.ui(self.show_driver_problem, problems)
                     else:
                         none_count, checked = 0, False
-                time.sleep(MONITOR_INTERVAL)
+                # 平常每 2.5 秒輪詢；adb track-devices 一有變化就立刻喚醒（插上手機馬上反應）
+                self._dev_event.wait(MONITOR_INTERVAL)
+                self._dev_event.clear()
 
         threading.Thread(target=loop, daemon=True).start()
+
+    def track_devices_loop(self):
+        """常駐 adb track-devices：ADB 裝置一插拔就通知偵測迴圈，不用等下一輪輪詢"""
+        while not self._closing:
+            proc = None
+            try:
+                adb = self.get_tool_cmd("adb")
+                if not (os.path.isfile(adb) or shutil.which(adb)):
+                    time.sleep(5)
+                    continue
+                proc = subprocess.Popen([adb, "track-devices"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        stdin=subprocess.DEVNULL, creationflags=no_window_flag())
+                self._track_proc = proc
+                while not self._closing:
+                    chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
+                    if not chunk:
+                        break
+                    self._dev_event.set()
+            except Exception:
+                pass
+            finally:
+                if proc is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            if not self._closing:
+                time.sleep(3)  # adb server 重啟（例如更新 ADB）時稍等再重連
 
     def on_device_change(self, mode, serial, fetch=True):
         self.dev_mode, self.dev_serial = mode, serial
@@ -2933,6 +3117,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not messagebox.askyesno(T("切換槽位"), T("確定要把開機槽位切換到 {l} 嗎？", l=label) + self.device_desc()):
             return
         cmd = self.fastboot("set_active", target)
+        self.hist_start(T("切換槽位 → {l}", l=label))
 
         def done():
             self.after(500, self.refresh_device_info)
@@ -2994,6 +3179,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not messagebox.askyesno(T("最後確認"), T("你已經備份好資料，並且了解解鎖後無法復原（會清除資料、保固失效）？\n\n按「是」開始解鎖。") + self.device_desc()):
             return
         self.btn_unlock_bl.configure(state="disabled")
+        self.hist_start(T("解鎖 Bootloader"))
 
         def task():
             try:
@@ -3372,6 +3558,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not messagebox.askyesno(T("確認刷入"), T("即將以 fastboot 刷入以下分割區：\n\n{s}\n\n確定要繼續嗎？", s=summary) + self.device_desc()):
             return
         self.btn_flash_img.configure(state="disabled")
+        self.hist_start(T("刷入鏡像"), [f for _p, f in selected])
 
         def flash_sequence():
             try:
@@ -3422,6 +3609,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.show_sideload_guide()
                 return
         size_gb = os.path.getsize(rom) / (1024**3)
+        self.hist_start(T("Sideload 刷入 ROM"), [rom])
         self.log(T("\n⏳ 準備進行主系統 ADB Sideload (檔案大小: {s:.2f} GB)，請耐心等候...", s=size_gb))
         self.log(
             T("💡 進度停在 47% 或 94% 很久是正常的（手機在驗證 / 安裝），看到 Total xfer: 1.00x 才是傳輸完成。") + "\n"
@@ -3586,6 +3774,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             return
         target_zip, temp_zip = self.prepare_addon(addon)
         size_mb = os.path.getsize(target_zip) / (1024**2)
+        self.hist_start(T("刷入 Root / 附加元件"), [addon])
         self.log(T("\n🧩 準備刷入附加元件: {n} ({s:.1f} MB)", n=os.path.basename(addon), s=size_mb))
         self.log(T("💡 請確認手機已在 Recovery 的「Apply Update → Apply from ADB」模式（出現簽名警告請在手機點 Yes）。"))
         self.run_command_async(
@@ -4232,6 +4421,36 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         folder = os.path.join(get_exe_dir(), "backups", f"{codename}_{suffix.lstrip('_') or 'noslot'}_{timestamp()}")
         os.makedirs(folder, exist_ok=True)
 
+        # 先估算勾選分割區的總大小，電腦空間不夠就先警告，免得備份到一半失敗
+        need = 0
+        for part in parts:
+            for cand in (f"/dev/block/by-name/{part}{suffix}", f"/dev/block/by-name/{part}",
+                         f"/dev/block/bootdevice/by-name/{part}{suffix}", f"/dev/block/bootdevice/by-name/{part}"):
+                r = self.run_capture(self.adb("shell", self._as_root(prefix, f"[ -e {cand} ] && blockdev --getsize64 {cand}")), timeout=20)
+                lines = (r.stdout or "").strip().splitlines()
+                if lines and lines[-1].strip().isdigit():
+                    need += int(lines[-1].strip())
+                    break
+        try:
+            free = shutil.disk_usage(folder).free
+        except Exception:
+            free = None
+        if need and free is not None:
+            self.tlog(T("💽 預計需要 {n:.1f} MB，電腦剩餘 {f:.1f} GB", n=need / 1024**2, f=free / 1024**3))
+            if free < need + 200 * 1024**2:
+                go = self.ask_main(
+                    messagebox.askyesno, T("電腦空間不足"),
+                    T("備份約需 {n:.1f} MB，但這台電腦的磁碟只剩 {f:.1f} MB。\n空間不夠會備份到一半失敗。\n\n仍要繼續嗎？",
+                      n=need / 1024**2, f=free / 1024**2), icon="warning",
+                )
+                if not go:
+                    self.tlog(T("⏹ 已取消備份（電腦空間不足）"))
+                    try:
+                        os.rmdir(folder)
+                    except Exception:
+                        pass
+                    return
+
         done = []
         for i, part in enumerate(parts):
             self.tprogress(int(i * 100 / len(parts)), T("備份 {p}", p=part))
@@ -4318,6 +4537,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ):
             return
         self.btn_restore.configure(state="disabled")
+        self.hist_start(T("從備份還原"), [os.path.basename(folder)])
 
         def task():
             try:
@@ -4369,6 +4589,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ):
             return
         self.btn_oneclick.configure(state="disabled")
+        self.hist_start(T("一鍵完整流程"), [f for _p, f in images] + [rom] + ([addon] if addon else []))
 
         def task():
             try:
@@ -5250,13 +5471,17 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             body = message.lstrip("\n")
             message = message[: len(message) - len(body)] + time.strftime("[%H:%M:%S] ") + body
         for line in (message + "\n").splitlines(keepends=True):  # 一則訊息可能有多行，逐行各自上色
+            self.hist_mark(line)
             kind = self.log_tag(line)
+            start = tb.index("end-1c")
             m = re.match(r"^(\[\d\d:\d\d:\d\d\] )(.*)$", line, re.S)
             if m:  # 時間戳記灰色，其餘依類別上色
                 tb.insert("end", m.group(1), (kind, "ts"))
                 tb.insert("end", m.group(2), (kind,))
             else:
                 tb.insert("end", line, (kind,))
+            for a, b in find_paths(line):  # 存在的檔案／資料夾路徑做成可點擊連結
+                tb.tag_add("link", f"{start}+{a}c", f"{start}+{b}c")
         tb.see("end")
 
     @staticmethod
@@ -5274,6 +5499,18 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if any(ch in message for ch in ("💡", "ℹ", "📌", "🔎", "👉", "📦", "⬇", "🔄", "⏳", "📂", "🤖", "🗂")):
             return "info"
         return "normal"
+
+    def on_log_link(self, event):
+        tb = self.log_box._textbox
+        idx = tb.index(f"@{event.x},{event.y}")
+        rng = tb.tag_prevrange("link", idx + "+1c")
+        if not rng:
+            return
+        path = tb.get(*rng)
+        folder = path if os.path.isdir(path) else os.path.dirname(path)
+        if os.path.isdir(folder):
+            open_path(folder)
+        return "break"
 
     def toggle_log_filter(self):
         """只顯示錯誤／警告行（其餘用 elide 隱藏，不刪除內容，再按一次就恢復）"""
@@ -5364,6 +5601,50 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.cmd_entry.delete(0, "end")
         self.cmd_entry.insert(0, text)
         self.cmd_entry.icursor("end")
+
+    def complete_candidates(self, words):
+        """指令列 Tab 補全：依前面已輸入的字決定可選項目"""
+        parts = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor", "recovery",
+                 "system", "system_ext", "vendor", "product", "odm", "super", "userdata", "metadata", "modem", "persist"]
+        tree = {
+            (): ["adb", "fastboot", "help", "clear"],
+            ("adb",): ["devices", "shell", "reboot", "install", "install-multiple", "uninstall", "push", "pull",
+                       "sideload", "logcat", "exec-out", "root", "unroot", "remount", "disable-verity", "enable-verity",
+                       "get-state", "get-serialno", "wait-for-device", "tcpip", "connect", "disconnect",
+                       "start-server", "kill-server", "version", "bugreport"],
+            ("adb", "reboot"): ["bootloader", "recovery", "sideload", "sideload-auto-reboot", "fastboot", "edl"],
+            ("adb", "shell"): ["getprop", "pm", "am", "dumpsys", "settings", "wm", "input", "screencap", "reboot", "su"],
+            ("adb", "shell", "pm"): ["list", "uninstall", "disable-user", "enable", "clear", "path"],
+            ("fastboot",): ["devices", "flash", "getvar", "reboot", "set_active", "--set-active=a", "--set-active=b",
+                            "flashing", "oem", "erase", "format", "boot", "fetch", "-w", "update", "continue"],
+            ("fastboot", "getvar"): ["all", "current-slot", "unlocked", "product", "slot-count", "version-bootloader",
+                                     "battery-level", "is-userspace", "secure", "max-download-size"],
+            ("fastboot", "reboot"): ["bootloader", "recovery", "fastboot"],
+            ("fastboot", "flashing"): ["unlock", "lock", "get_unlock_ability", "unlock_critical", "lock_critical"],
+            ("fastboot", "oem"): ["unlock", "lock", "device-info"],
+            ("fastboot", "set_active"): ["a", "b"],
+        }
+        for cmd in ("flash", "erase", "format", "fetch"):
+            tree[("fastboot", cmd)] = parts
+        return tree.get(tuple(words), [])
+
+    def on_cmd_tab(self, _event=None):
+        text = self.cmd_entry.get()[: self.cmd_entry.index("insert")]
+        words = text.split()
+        prefix = "" if (not words or text.endswith(" ")) else words.pop()
+        cands = [c for c in self.complete_candidates(words) if c.startswith(prefix)]
+        if not cands:
+            return "break"
+        if len(cands) == 1:
+            add = cands[0][len(prefix):] + " "
+        else:
+            common = os.path.commonprefix(cands)
+            add = common[len(prefix):]
+            if not add:
+                self.log(T("💡 可用：{c}", c="  ".join(cands)))
+        if add:
+            self.cmd_entry.insert("insert", add)
+        return "break"
 
     def history_prev(self, _event=None):
         if self.history:
@@ -5715,13 +5996,15 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if self._closing:
             return
         self._closing = True
+        self.hist_finish()
         self.save_settings()
         if self.logcat_win is not None:
             try:
                 self.logcat_win.stop()
             except Exception:
                 pass
-        for p in list(self.running_procs) + ([self.record_proc] if self.record_proc else []):
+        for p in list(self.running_procs) + ([self.record_proc] if self.record_proc else []) \
+                + ([self._track_proc] if getattr(self, "_track_proc", None) else []):
             self.kill_proc(p)
         try:
             adb = self.get_tool_cmd("adb")
@@ -6542,7 +6825,7 @@ def main():
     settings = load_settings()
     LANG = "en" if settings.get("lang") == "en" else "zh"
     theme = settings.get("theme", "dark")
-    ctk.set_appearance_mode("Light" if theme == "light" else "Dark")
+    ctk.set_appearance_mode({"light": "Light", "system": "System"}.get(theme, "Dark"))
     ctk.set_default_color_theme("blue")
     ctk.set_widget_scaling(FONT_SCALES.get(settings.get("font_size"), 1.0))
     app = FlasherApp(settings)
@@ -6577,6 +6860,26 @@ Tips:
   You can drag img / zip / apk files onto the window to fill the matching field"""
 
 EN = {
+    '（實際 {w}×{h}）': ' (actual {w}×{h})',
+    '刷機紀錄': 'Flash history',
+    '✅ 成功': '✅ Success',
+    '❌ 失敗': '❌ Failed',
+    '❔ 未確認': '❔ Unconfirmed',
+    '🗒 刷機紀錄': '🗒 Flash history',
+    '切換槽位 → {l}': 'Switch slot → {l}',
+    '刷入 Root / 附加元件': 'Flash Root / add-on',
+    '還沒有紀錄。刷鏡像、Sideload、一鍵流程、解鎖、切槽位、還原備份都會自動記錄在這裡。': 'No records yet. Flashing images, sideloading, the one-click flow, unlocking, switching slots and restoring backups are all recorded here automatically.',
+    '每次刷鏡像、Sideload、一鍵流程、解鎖、切槽位、還原的時間、機型、檔案與成功或失敗': 'Time, device, files and result of every image flash, sideload, one-click flow, unlock, slot switch and restore',
+    '💽 預計需要 {n:.1f} MB，電腦剩餘 {f:.1f} GB': '💽 Needs about {n:.1f} MB; {f:.1f} GB free on this PC',
+    '🎨 主題：深色': '🎨 Theme: dark',
+    '🎨 主題：淺色': '🎨 Theme: light',
+    '🎨 主題：跟隨 Windows 設定': '🎨 Theme: follow Windows',
+    '電腦空間不足': 'Not enough disk space',
+    '備份約需 {n:.1f} MB，但這台電腦的磁碟只剩 {f:.1f} MB。\n空間不夠會備份到一半失敗。\n\n仍要繼續嗎？': 'The backup needs about {n:.1f} MB, but only {f:.1f} MB is free on this PC.\nThe backup will fail partway if it runs out of space.\n\nContinue anyway?',
+    '💡 可用：{c}': '💡 Options: {c}',
+    '\u3000耗時 {s} 秒': '   took {s}s',
+    '📂 開啟紀錄檔': '📂 Open log folder',
+    '⏹ 已取消備份（電腦空間不足）': '⏹ Backup cancelled (not enough disk space)',
     '同時接了多支手機：選擇要操作哪一支': 'Several phones connected: choose which one to work with',
     '📱 改為操作：{s}': '📱 Now working with: {s}',
     '未知機型': 'Unknown model',
@@ -6809,7 +7112,7 @@ EN = {
     "✨ 自動最佳（{w}×{h}）": "✨ Best fit ({w}×{h})",
     "（螢幕放不下，會自動縮小）": " (too big for this screen, will shrink)",
     "⛶ 最大化視窗": "⛶ Maximize window",
-    "↩ 還原預設（920×1100）": "↩ Restore default (920×1100)",
+    "↩ 還原預設（{w}×{h}）": "↩ Restore default ({w}×{h})",
     " · 螢幕 {w}×{h}": " · Screen {w}×{h}",
     " · 縮放 {p}%": " · Scale {p}%",
     "找不到可以解壓縮的工具": "No tool found to extract the archive",
