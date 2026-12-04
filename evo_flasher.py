@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.17"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.18"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -848,6 +848,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.fit_to_screen()
         self._res_job = None
         self.bind("<Configure>", self._on_root_configure, add="+")
+        self.bind("<F5>", lambda e: self.refresh_device_info(), add="+")
+        self.bind("<Control-l>", lambda e: self.toggle_log_filter(), add="+")
+        self.bind("<Control-Tab>", lambda e: self.cycle_tab(1), add="+")
+        self.bind("<Control-Shift-Tab>", lambda e: self.cycle_tab(-1), add="+")
+        self.bind("<Control-ISO_Left_Tab>", lambda e: self.cycle_tab(-1), add="+")
         self.font_size = self.settings.get("font_size") if self.settings.get("font_size") in FONT_SCALES else "m"
 
         self.dnd_ok = False
@@ -906,6 +911,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.after(800, self.start_device_monitor)
         self._locked_btns = []
         self.after(1000, self.sync_busy_ui)
+        self._geo_ok, self._geo_job = False, None  # 啟動完成後（2.5 秒）才開始隨時記住視窗大小與位置
+        self.after(2500, lambda: setattr(self, "_geo_ok", True))
         self.cleanup_old_exe()
 
     # ------------------------------------------------------------------ 設定
@@ -932,9 +939,22 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             pass
 
     def _on_root_configure(self, event):
-        if event.widget is not self or getattr(self, "_res_job", None) is not None:
+        if event.widget is not self:
+            return
+        if getattr(self, "_geo_ok", False) and self._geo_job is None:
+            # 拖曳調整大小或移動視窗時，停手 0.8 秒後就存起來，即使程式被強制結束也不會丟失
+            self._geo_job = self.after(800, self._save_geometry_now)
+        if getattr(self, "_res_job", None) is not None:
             return
         self._res_job = self.after(150, self.update_resolution_label)
+
+    def _save_geometry_now(self):
+        self._geo_job = None
+        try:
+            if not self.is_maximized() and self.state() == "normal":
+                self.save_settings()
+        except Exception:
+            pass
 
     def screen_area(self):
         """可用螢幕大小（已扣除 Windows 縮放比例，單位與 geometry() 相同）"""
@@ -961,6 +981,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.compact = self.compact or h < 860  # 視窗不高時也縮小日誌區與分頁預設高度
         x = max(0, int((sw - w) / 2 * scale))
         y = max(0, int((sh - 40 - h) / 2 * scale))
+        pm = re.match(r"^(-?\d+),(-?\d+)$", str(self.settings.get("pos") or ""))
+        if pm:  # 上次關閉時的位置；若已經跑到螢幕外（例如換過螢幕）就維持置中
+            px, py = int(pm.group(1)), int(pm.group(2))
+            if 0 <= px <= self.winfo_screenwidth() - 200 and 0 <= py <= self.winfo_screenheight() - 120:
+                x, y = px, py
         self.minsize(min(760, avail_w), min(560, avail_h))
         self.geometry(f"{w}x{h}+{x}+{y}")
         if self.settings.get("maximized"):
@@ -987,21 +1012,43 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         sw, sh, _ = self.screen_area()
         return min(1000, sw - 24), sh - 90
 
+    def cycle_tab(self, step):
+        """Ctrl+Tab / Ctrl+Shift+Tab 切換分頁"""
+        try:
+            names = list(self.tabs._tab_dict.keys())
+            i = names.index(self.tabs.get())
+            self.tabs.set(names[(i + step) % len(names)])
+        except Exception:
+            pass
+        return "break"
+
+    def menu_font(self):
+        """彈出選單（tk.Menu）用的字型：預設的 Tk 選單字很小，這裡放大並跟著視窗縮放"""
+        return ("Microsoft JhengHei UI", max(16, int(18 * self._scale())))
+
     def show_resolution_menu(self, event=None):
         sw, sh, _ = self.screen_area()
-        menu = tk.Menu(self, tearoff=0)
+        menu = tk.Menu(self, tearoff=0, font=self.menu_font(), activeborderwidth=6)  # 字放大、選取框加厚讓列高變大
         bw, bh = self.best_window_size()
-        menu.add_command(label=T("✨ 自動最佳（{w}×{h}）", w=bw, h=bh), command=lambda: self.set_window_size(bw, bh))
+        try:
+            cur = (self.winfo_width(), self.winfo_height())
+        except Exception:
+            cur = (0, 0)
+
+        def mark(w, h):  # 目前視窗大小與該項相同就打勾
+            return "✔ " if abs(cur[0] - w) <= 6 and abs(cur[1] - h) <= 6 else "    "
+        menu.add_command(label="  " + mark(bw, bh) + T("✨ 自動最佳（{w}×{h}）", w=bw, h=bh) + "  ",
+                         command=lambda: self.set_window_size(bw, bh))
         menu.add_separator()
         for w, h in self.RES_PRESETS:
             fits = w <= sw - 24 and h <= sh - 90
             menu.add_command(
-                label=f"{w}×{h}" + ("" if fits else T("（螢幕放不下，會自動縮小）")),
+                label="  " + mark(w, h) + f"{w}×{h}" + ("" if fits else T("（螢幕放不下，會自動縮小）")) + "  ",
                 command=lambda w=w, h=h: self.set_window_size(w, h),
             )
         menu.add_separator()
-        menu.add_command(label=T("⛶ 最大化視窗"), command=self.maximize)
-        menu.add_command(label=T("↩ 還原預設（920×1100）"), command=lambda: self.set_window_size(920, 1100))
+        menu.add_command(label="  " + ("✔ " if self.is_maximized() else "    ") + T("⛶ 最大化視窗") + "  ", command=self.maximize)
+        menu.add_command(label="    " + T("↩ 還原預設（920×1100）") + "  ", command=lambda: self.set_window_size(920, 1100))
         try:
             if event is not None:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -1072,6 +1119,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 w = self._reverse_window_scaling(self.winfo_width())
                 h = self._reverse_window_scaling(self.winfo_height())
                 self.settings["geometry"] = f"{w}x{h}"
+                self.settings["pos"] = f"{self.winfo_x()},{self.winfo_y()}"
         except Exception:
             pass
         try:
@@ -1139,6 +1187,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         操作結束後只恢復「被這裡反灰」的按鈕。標記了 _keep_enabled 的按鈕（展開收合、停止錄影）一律不鎖。"""
         try:
             busy = self.is_busy()
+            if busy and not getattr(self, "_was_busy", False):
+                self._busy_since = time.time()
+            elif not busy and getattr(self, "_was_busy", False):
+                self.notify_done(time.time() - getattr(self, "_busy_since", time.time()))
+            self._was_busy = busy
             if busy and not self._locked_btns:
                 def walk(w):
                     for c in w.winfo_children():
@@ -1159,6 +1212,26 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception:
             pass
         self.after(500, self.sync_busy_ui)
+
+    def notify_done(self, seconds):
+        """長時間操作（≥15 秒）結束：視窗不在前景時響一聲並閃爍工作列，離開畫面也知道做完了"""
+        if seconds < 15:
+            return
+        try:
+            if self.focus_displayof() is not None:
+                return
+            self.bell()
+            if IS_WIN:
+                import ctypes
+
+                class FLASHWINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p), ("dwFlags", ctypes.c_uint),
+                                ("uCount", ctypes.c_uint), ("dwTimeout", ctypes.c_uint)]
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
+                info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x0000000F | 0x0000000C, 5, 0)  # ALL|TIMERNOFG
+                ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+        except Exception:
+            pass
 
     def is_busy(self):
         return self._busy > 0 or any(p.poll() is None for p in list(self.running_procs))
@@ -1378,24 +1451,26 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 text_color=C_ACCENT, anchor="w",
             ).grid(row=1, column=0, columnspan=2, sticky="w")
             self._subtitle_base = f"v{APP_VERSION}"
-            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_MUTED, anchor="w")
+            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_MUTED, anchor="w",
+                                          font=ctk.CTkFont(size=13))
             self.res_label.grid(row=2, column=0, sticky="w")
 
         right = ctk.CTkFrame(head, fg_color="transparent")
         right.grid(row=0, column=1, sticky="e")
+        # 解析度按鈕與解析度顯示自己一行（放在標題下方，不跟右上角的更新／字體／主題／語言擠在一起）
         self.btn_res = ctk.CTkButton(
-            head if not self.compact else right, text=T("📐 一鍵調整解析度"), width=130, height=24,
+            head, text=T("📐 一鍵調整解析度"), width=150, height=30,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER, command=self.show_resolution_menu,
+            font=ctk.CTkFont(size=13),
         )
         if self.compact:
-            self.btn_res.configure(text=T("📐 解析度"), width=84, height=28)
-            self.btn_res.pack(side="left", padx=2)
+            self.btn_res.grid(row=1, column=1, sticky="e", pady=(2, 0))
+            self._subtitle_base = f"v{APP_VERSION}"
+            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_MUTED, anchor="w",
+                                          font=ctk.CTkFont(size=13))
+            self.res_label.grid(row=1, column=0, sticky="w")
         else:
             self.btn_res.grid(row=2, column=1, sticky="e", pady=(2, 0))
-        if self.compact:
-            self._subtitle_base = f"v{APP_VERSION}"
-            self.res_label = ctk.CTkLabel(right, text=self._subtitle_base, text_color=C_MUTED)
-            self.res_label.pack(side="left", padx=(0, 6))
         self.btn_update = ctk.CTkButton(
             right, text=T("🔄 檢查更新"), width=100, height=28,
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
@@ -4443,8 +4518,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def show_category_menu(self, event=None):
         pkgs = self.selected_packages()
         # 選單字放大（預設的 Tk 選單字很小），子選單共用同一個字型
-        mfont = ("Microsoft JhengHei UI", max(12, int(14 * self._scale())))
-        mopts = dict(tearoff=0, font=mfont)
+        mopts = dict(tearoff=0, font=self.menu_font())
         menu = tk.Menu(self, **mopts)
         if pkgs:
             menu.add_command(label=T("🏷 替選取的 {n} 個 App 設定分類：", n=len(pkgs)), state="disabled")
@@ -5482,39 +5556,6 @@ def sideload_guide_sections():
             "• 「payload.bin」不能單獨 Sideload，請選整個 ROM 的 .zip"
         )),
     ]
-
-
-def parse_ui_icons(xml_text):
-    """解析 uiautomator dump：回傳畫面上所有有文字的元素 [{"label","x","y","w","h"}]（x, y 為中心座標）"""
-    import xml.etree.ElementTree as ET
-
-    out = []
-    try:
-        root = ET.fromstring(xml_text[xml_text.index("<"):])
-    except Exception:
-        return out
-    screen_w = 0
-    for node in root.iter("node"):
-        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
-        if not m:
-            continue
-        l, t, r, b = map(int, m.groups())
-        screen_w = max(screen_w, r)
-        label = (node.get("text") or node.get("content-desc") or "").strip()
-        label = label.split(",")[0].strip()  # 「LINE, 3 則通知」只取名稱
-        if not label or (r - l) <= 0 or (b - t) <= 0:
-            continue
-        out.append({"label": label, "x": (l + r) // 2, "y": (t + b) // 2, "w": r - l, "h": b - t})
-    # 排除橫跨整個畫面的元素（搜尋列、狀態列、桌面標題）
-    return [i for i in out if i["w"] < screen_w * 0.45]
-
-
-def find_icon(icons, label):
-    key = (label or "").strip().casefold()
-    for i in icons:
-        if i["label"].casefold() == key:
-            return i
-    return None
 
 
 ROOT_SOURCES = [
