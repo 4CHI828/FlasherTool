@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.21"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.22"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -767,7 +767,8 @@ def ms_date(ms):
         return "—"
 
 
-DEFAULT_PX = (1330, 1692)  # 預設視窗大小：螢幕上的實際像素（標題列「實際」那組數字），依 Windows 縮放比例換算
+DEFAULT_PX = (1330, 1648)  # 預設視窗大小：螢幕上的實際像素（標題列「實際」那組數字），依 Windows 縮放比例換算
+DEFAULT_LOG_H = 317  # 預設日誌區高度（跟視窗大小一起構成使用者指定的開啟畫面）
 LOW_BATTERY = 30  # 電量低於這個 % 時，刷機前先警告
 
 
@@ -992,13 +993,67 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if lbl is None:
             return
         try:
-            lbl.configure(text=f"{self._subtitle_base}  ·  {self.resolution_text()}")
+            full = self.resolution_text()
+            if self.is_narrow():  # 窄視窗只顯示視窗大小，完整資訊（螢幕、縮放）放在滑鼠提示
+                short = full.split(" · ")[0]
+                lbl.configure(text=f"{self._subtitle_base}  ·  {short}")
+            else:
+                lbl.configure(text=f"{self._subtitle_base}  ·  {full}")
+            if getattr(self, "_res_tip", None) is None:
+                self._res_tip = Tooltip(lbl, "")
+            self._res_tip.text = full.replace(" · ", "\n")
         except Exception:
             pass
+
+    NARROW_W = 900  # 視窗寬度（未縮放單位）小於這個值時，改用精簡版文字
+
+    def is_narrow(self):
+        try:
+            sc = ctk.ScalingTracker.get_window_scaling(self) or 1.0
+        except Exception:
+            sc = 1.0
+        return self.winfo_width() / sc < self.NARROW_W
+
+    def apply_narrow(self):
+        """依視窗寬度切換精簡版：日誌按鈕只留圖示、標題縮短、指令列提示縮短"""
+        self._narrow_job = None
+        narrow = self.is_narrow()
+        if narrow == getattr(self, "_narrow", None):
+            return
+        self._narrow = narrow
+        try:
+            self.log_title.configure(text=T("執行日誌") if narrow else T("執行日誌 (Console Output):"))
+            for b, full, width, tip in self.log_head_btns:
+                if narrow:
+                    icon = self._full_btn_text(b, full).split(" ")[0]
+                    b.configure(text=icon, width=34)
+                    tip.text = self._full_btn_text(b, full).split(" ", 1)[-1]
+                else:
+                    b.configure(text=self._full_btn_text(b, full), width=width)
+                    tip.text = ""
+            self.cmd_entry.configure(placeholder_text=self._cmd_placeholder())
+        except Exception:
+            pass
+
+    def renarrow(self):
+        """按鈕文字被其他功能改掉後，重新套用精簡版"""
+        self._narrow = None
+        self.apply_narrow()
+        self.update_resolution_label()
+
+    def _full_btn_text(self, b, full):
+        # 「最大化」「只看錯誤」按鈕文字會隨狀態改變，還原時用目前狀態的文字
+        if b is getattr(self, "btn_log_max", None):
+            return T("🗗 還原") if getattr(self, "log_maximized", False) else T("⛶ 最大化")
+        if b is getattr(self, "btn_log_filter", None):
+            return T("🔍 顯示全部") if getattr(self, "log_errors_only", False) else T("🔍 只看錯誤")
+        return full
 
     def _on_root_configure(self, event):
         if event.widget is not self:
             return
+        if getattr(self, "_narrow_job", None) is None:
+            self._narrow_job = self.after(200, self.apply_narrow)
         if getattr(self, "_geo_ok", False) and self._geo_job is None:
             # 拖曳調整大小或移動視窗時，停手 0.8 秒後就存起來，即使程式被強制結束也不會丟失
             self._geo_job = self.after(800, self._save_geometry_now)
@@ -1068,6 +1123,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         y = max(0, int((sh - 40 - h) / 2 * scale))
         self.geometry(f"{w}x{h}+{x}+{y}")
         self.after(200, self.update_resolution_label)
+
+    def restore_default_layout(self, w, h):
+        """還原預設：視窗大小與日誌高度一起回到預設的開啟畫面"""
+        self.set_window_size(w, h)
+        self.after(300, lambda: self.set_log_height(DEFAULT_LOG_H))
 
     def default_size(self):
         """預設大小換成 geometry() 用的單位（實際像素 ÷ Windows 縮放比例）"""
@@ -1164,7 +1224,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         menu.add_command(label="  " + ("✔ " if self.is_maximized() else "    ") + T("⛶ 最大化視窗") + "  ", command=self.maximize)
         dw, dh = self.default_size()
         menu.add_command(label="  " + mark(dw, dh) + T("↩ 還原預設（實際 {w}×{h}）", w=DEFAULT_PX[0], h=DEFAULT_PX[1]) + "  ",
-                         command=lambda: self.set_window_size(dw, dh))
+                         command=lambda: self.restore_default_layout(dw, dh))
         try:
             if event is not None:
                 menu.tk_popup(event.x_root, event.y_root)
@@ -1550,7 +1610,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
         self.grid_rowconfigure(5, weight=0)
-        default_log_h = 90 if self.compact else 150
+        default_log_h = 90 if self.compact else DEFAULT_LOG_H
         try:
             self.log_height = max(LOG_MIN_H, int(self.settings.get("log_height", default_log_h)))
         except (TypeError, ValueError):
@@ -1609,7 +1669,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         # 分割線：上下拖曳調整日誌區大小
         self.log_sash = ctk.CTkFrame(log_head, height=8, corner_radius=0, fg_color="transparent", cursor="sb_v_double_arrow")
         self.log_sash.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(0, 2))
-        grip = ctk.CTkFrame(self.log_sash, height=4, width=60, corner_radius=2, fg_color=("#9CA3AF", "#4B5563"),
+        grip = ctk.CTkFrame(self.log_sash, height=5, width=120, corner_radius=2, fg_color=("#9CA3AF", "#6B7280"),
                             cursor="sb_v_double_arrow")
         grip.place(relx=0.5, rely=0.5, anchor="center")
         for w in (self.log_sash, grip):
@@ -1617,7 +1677,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             w.bind("<B1-Motion>", self._sash_drag)
             w.bind("<ButtonRelease-1>", lambda _e: self.save_settings())
             w.bind("<Double-Button-1>", lambda _e: self.toggle_log_maximize())
-        ctk.CTkLabel(log_head, text=T("執行日誌 (Console Output):"), anchor="w").grid(row=1, column=0, sticky="w")
+        self.log_title = ctk.CTkLabel(log_head, text=T("執行日誌 (Console Output):"), anchor="w")
+        self.log_title.grid(row=1, column=0, sticky="w")
+        Tooltip(self.log_sash, T("上下拖曳調整日誌區大小，雙擊可最大化／還原"))
         small = dict(height=24, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER)
         self.btn_copy = ctk.CTkButton(log_head, text=T("📋 複製"), width=72, command=self.copy_log, **small)
         self.btn_copy.grid(row=1, column=1, padx=(4, 0))
@@ -1635,6 +1697,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.log_errors_only = False
         self.btn_log_filter = ctk.CTkButton(log_head, text=T("🔍 只看錯誤"), width=96, command=self.toggle_log_filter, **small)
         self.btn_log_filter.grid(row=1, column=8, padx=(4, 0))
+        # 窄視窗時日誌按鈕只留圖示（文字改成滑鼠提示），標題縮短，避免把「執行日誌」擠掉
+        self.log_head_btns = []
+        for b in log_head.grid_slaves(row=1):
+            if isinstance(b, ctk.CTkButton):
+                self.log_head_btns.append((b, b.cget("text"), b.cget("width"), Tooltip(b, "")))
 
         self.log_box = ctk.CTkTextbox(self, height=self.log_height, font=ctk.CTkFont(family="Consolas", size=13))
         self.log_box.grid(row=5, column=0, padx=20, pady=(4, 4), sticky="nsew")
@@ -1735,6 +1802,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         btns = ctk.CTkFrame(panel, fg_color="transparent")
         btns.grid(row=0, column=2, padx=10, pady=(6, 0), sticky="e")
+        self.btn_no_dev = ctk.CTkButton(  # 只有偵測不到裝置時才顯示
+            btns, text=T("❓ 連不上？"), width=92, height=26,
+            fg_color="#B45309", hover_color="#92400E", command=self.show_connect_help,
+        )
+        self.btn_no_dev._keep_enabled = True
+        Tooltip(self.btn_no_dev, T("偵測不到手機時的檢查步驟"))
         self.btn_pick_dev = ctk.CTkButton(  # 只有同時接多支手機才顯示
             btns, text=T("📱 切換手機"), width=96, height=26,
             fg_color="#2563EB", hover_color="#1D4ED8", command=self.show_device_picker,
@@ -1872,7 +1945,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         def apply():
             state["job"] = None
             try:
-                new = max(min_w, label.winfo_width() - pad)
+                try:  # winfo_width 是實際像素，CTkLabel 的 wraplength 會再乘上縮放比例，所以要先除回來
+                    sc = label._get_widget_scaling()
+                except Exception:
+                    sc = 1.0
+                new = max(min_w, int((label.winfo_width() - pad) / sc))
                 if abs(new - state["wrap"]) >= 24:
                     state["wrap"] = new
                     label.configure(wraplength=new)
@@ -2193,7 +2270,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ck_h = self.section_label(ck, T("🔍 連線檢查"), 0, columnspan=2)
         self._btn(ck, T("🔍 檢查 Fastboot 連線"), self.check_fastboot, "#3B8ED0", None, 1, 0, tip=T("列出 Fastboot 模式下偵測到的手機"))
         self._btn(ck, T("🔍 檢查 ADB 連線與版本"), self.check_adb, "#3B8ED0", None, 1, 1, tip=T("列出 ADB 偵測到的手機與 ADB 版本"))
-        self._btn(ck, T("🗒 刷機紀錄"), self.show_history, "#475569", "#334155", 2, 0, colspan=2,
+        self._btn(ck, T("🧾 匯出診斷報告"), self.export_diagnostics, "#475569", "#334155", 2, 1,
+                  tip=T("把程式版本、系統、裝置資訊、偵測紀錄、刷機紀錄與日誌打包成 zip，回報問題時傳給開發者"))
+        self._btn(ck, T("🗒 刷機紀錄"), self.show_history, "#475569", "#334155", 2, 0,
                   tip=T("每次刷鏡像、Sideload、一鍵流程、解鎖、切槽位、還原的時間、機型、檔案與成功或失敗"))
         ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=3, column=0)
         self.make_collapsible(ck, ck_h, "check")
@@ -2363,7 +2442,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.after(200, self.cmd_entry.focus_set)
 
     def _cmd_placeholder(self):
-        return T("輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史）")
+        if getattr(self, "_narrow", False):
+            return T("輸入 adb / fastboot 指令…（Tab 補全）")
+        return T("輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史，Tab 補全）")
 
     def update_progress_ui(self, pct, status_prefix=None, tracker=None):
         pct = max(0, min(100, int(pct)))
@@ -2459,6 +2540,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.log_box.see("end")
         self.settings["log_maximized"] = self.log_maximized
         self.save_settings()
+        self.renarrow()
 
     # ------------------------------------------------------------------ 字體大小
     def change_font_size(self, choice):
@@ -2858,6 +2940,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.log(T("📱 偵測到 {n} 支手機，目前操作：{s}。可按狀態列的「📱 切換手機」改選。", n=len(seen), s=serial))
         self.device_choices = list(seen.items())
         try:
+            if mode is None:
+                self.btn_no_dev.pack(side="left", padx=(0, 6), before=self.btn_dl_root)
+            else:
+                self.btn_no_dev.pack_forget()
+        except Exception:
+            pass
+        try:
             if multi:
                 self.btn_pick_dev.pack(side="left", padx=(0, 6), before=self.btn_dl_root)
             else:
@@ -2891,6 +2980,75 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.status_label.configure(text_color=self._status_color_default)
         except Exception:
             pass
+
+    def show_connect_help(self):
+        """偵測不到手機時的檢查清單，附上常用的修復按鈕"""
+        win = ctk.CTkToplevel(self)
+        win.title(T("偵測不到手機？"))
+        win.transient(self)
+        text = T(
+            "請依序檢查：\n\n"
+            "1. 手機在系統畫面時：設定 → 關於手機 → 連點「版本號碼」7 次開啟開發人員選項，"
+            "再到開發人員選項開啟「USB 偵錯」。\n"
+            "2. 接上電腦後，手機會跳出「允許 USB 偵錯嗎？」，請勾選「一律允許」再按允許。\n"
+            "3. 下拉通知列，把 USB 用途改成「檔案傳輸」，不要用「僅充電」。\n"
+            "4. 換一條傳輸線（很多線只能充電），並改插電腦背面的 USB 孔，避開 USB Hub。\n"
+            "5. 手機在 Fastboot／Recovery 模式卻偵測不到：多半是 Windows 缺驅動，按下面「檢查 USB 驅動」。\n"
+            "6. 還是不行：按「匯出診斷報告」，把檔案傳給開發者。"
+        )
+        ctk.CTkLabel(win, text=text, justify="left", anchor="w", wraplength=520).pack(padx=18, pady=(16, 10), fill="x")
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(0, 16))
+        ctk.CTkButton(bar, text=T("🔌 檢查 USB 驅動"), width=140,
+                      command=lambda: (win.destroy(), self.check_usb_driver())).pack(side="left")
+        ctk.CTkButton(bar, text=T("🔄 重新偵測"), width=110, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=lambda: (win.destroy(), self.refresh_device_info())).pack(side="left", padx=6)
+        ctk.CTkButton(bar, text=T("🧾 匯出診斷報告"), width=140, fg_color="#475569", hover_color="#334155",
+                      command=lambda: (win.destroy(), self.export_diagnostics())).pack(side="left")
+        win.after(150, win.lift)
+
+    def export_diagnostics(self):
+        """把版本、系統、裝置資訊、偵測紀錄、刷機紀錄與日誌打包成一個 zip，回報問題用"""
+        path = filedialog.asksaveasfilename(
+            initialdir=self.last_dir("diag"), initialfile=f"flasher_diag_{timestamp()}.zip",
+            defaultextension=".zip", filetypes=[("ZIP", "*.zip")], title=T("匯出診斷報告"),
+        )
+        if not path:
+            return
+        self.remember_dir("diag", path)
+        try:
+            adb_ver = (self.run_capture([self.get_tool_cmd("adb"), "version"], timeout=10).stdout or "").strip()
+        except Exception as e:
+            adb_ver = f"error: {e}"
+        try:
+            sc = ctk.ScalingTracker.get_window_scaling(self)
+        except Exception:
+            sc = None
+        info = [
+            f"{APP_TITLE} v{APP_VERSION}",
+            f"time: {datetime.now():%Y-%m-%d %H:%M:%S}",
+            f"os: {platform.platform()}  python: {platform.python_version()}  frozen: {getattr(sys, 'frozen', False)}",
+            f"exe_dir: {get_exe_dir()}",
+            f"window: {self.wm_geometry()}  screen: {self.winfo_screenwidth()}x{self.winfo_screenheight()}  scaling: {sc}",
+            f"mode: {self.dev_mode}  serial: {self.dev_serial}  devices: {self.device_choices}",
+            f"device_info: {json.dumps(self.device_info or {}, ensure_ascii=False)}",
+            "", "== adb version ==", adb_ver,
+            "", "== detect debug ==", *[str(x) for x in (getattr(self, "detect_debug", None) or [])],
+        ]
+        # 設定檔只放跟問題有關的部分（不含檔案路徑以外的個人資料）
+        keep = ("theme", "lang", "font_size", "geometry", "pos", "maximized", "log_height", "platform_tools_dir", "paths")
+        cfg = {k: self.settings.get(k) for k in keep if k in self.settings}
+        try:
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("info.txt", "\n".join(info) + "\n")
+                zf.writestr("settings.json", json.dumps(cfg, ensure_ascii=False, indent=2))
+                zf.writestr("log.txt", self.log_box.get("1.0", "end"))
+                if os.path.isfile(self.history_path()):
+                    zf.write(self.history_path(), "flash_history.jsonl")
+            self.log(T("🧾 診斷報告已匯出：{p}", p=path))
+            open_path(os.path.dirname(path))
+        except Exception as e:
+            self.log(T("❌ 匯出失敗：{e}", e=e))
 
     def show_device_picker(self):
         """接了多支手機時，選要操作哪一支"""
@@ -3570,6 +3728,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             try:
                 with self.busy():
                     self.tlog(T("\n=== 開始刷入前置鏡像 ==="))
+                    if any(p in BACKUP_PARTS for p, _f in selected):
+                        self.tlog(T("💡 Fastboot 模式讀不到分割區，無法自動備份；想先備份請改用「一鍵完整流程」從系統開始，或先到「裝置工具 → 分割區備份」。"))
                     if self.flash_list(selected, T("刷入前置鏡像")):
                         self.tprogress(100, T("✅ 前置鏡像刷入完成"), self.flash_tracker)
                         self.tlog(T("🎉 前置鏡像全部刷入成功！現在請點擊「2. Fastboot 重啟進 Recovery」。"))
@@ -4402,6 +4562,20 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         threading.Thread(target=task, daemon=True).start()
 
+    def pre_flash_backup(self, parts):
+        """刷入前自動備份即將被覆蓋的分割區（手機在系統且有 Root，或在 Recovery 時才做得到）"""
+        parts = [p for p in parts if p in BACKUP_PARTS]
+        if not parts or not self.settings.get("auto_backup", True):
+            return
+        self.tlog(T("🛟 刷入前先自動備份原本的：{p}", p=", ".join(parts)))
+        try:
+            if self._root_prefix() is None:
+                self.tlog(T("⏭️ 沒有 Root 權限，略過自動備份（要備份可先在 Magisk / KSU 允許 Shell 的 Root 請求）"))
+                return
+            self._do_backup(parts, open_folder=False)
+        except Exception as e:
+            self.tlog(T("⚠️ 自動備份失敗，繼續刷入：{e}", e=e))
+
     def _root_prefix(self):
         """回傳在手機上以 root 執行指令的方式：'' (已是 root)、'su' 或 None (沒有 root)"""
         r = self.run_capture(self.adb("shell", "id -u"), timeout=15)
@@ -4415,7 +4589,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def _as_root(self, prefix, cmd):
         return cmd if not prefix else f"su -c '{cmd}'"
 
-    def _do_backup(self, parts):
+    def _do_backup(self, parts, open_folder=True):
         self.tlog(T("\n=== 開始備份分割區：{p} ===", p=", ".join(parts)))
         prefix = self._root_prefix()
         if prefix is None:
@@ -4516,7 +4690,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             f.write("\n".join(lines) + "\n")
         self.tprogress(100, T("✅ 備份完成"))
         self.tlog(T("🎉 備份完成，共 {n} 個分割區，已存到：{f}", n=len(done), f=folder))
-        open_path(folder)
+        if open_folder:
+            open_path(folder)
 
     def restore_backup(self):
         init = os.path.join(get_exe_dir(), "backups")
@@ -4644,6 +4819,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if images:
             label = step(T("刷入前置鏡像"))
             if mode in ("adb", "recovery"):
+                self.pre_flash_backup([p for p, _f in images])
                 self.run_capture(self.adb("reboot", "bootloader"), timeout=20)
             elif mode != "fastboot":
                 if not self.ask_main(messagebox.askokcancel, label, T("請將手機開機到 Fastboot 模式（多數機型為 電源鍵 + 音量減），並用 USB 連接電腦，然後按「確定」。")):
@@ -5531,6 +5707,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         tb.see("end")
         self.settings["log_errors_only"] = self.log_errors_only
         self.save_settings()
+        self.renarrow()
 
     def copy_log(self):
         """複製日誌：有選取文字就複製選取的部分，否則複製整份日誌"""
@@ -6866,6 +7043,24 @@ Tips:
   You can drag img / zip / apk files onto the window to fill the matching field"""
 
 EN = {
+    '輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史，Tab 補全）': 'Type a command, e.g. adb devices, fastboot getvar all (help for usage, ↑↓ history, Tab to complete)',
+    '請依序檢查：\n\n1. 手機在系統畫面時：設定 → 關於手機 → 連點「版本號碼」7 次開啟開發人員選項，再到開發人員選項開啟「USB 偵錯」。\n2. 接上電腦後，手機會跳出「允許 USB 偵錯嗎？」，請勾選「一律允許」再按允許。\n3. 下拉通知列，把 USB 用途改成「檔案傳輸」，不要用「僅充電」。\n4. 換一條傳輸線（很多線只能充電），並改插電腦背面的 USB 孔，避開 USB Hub。\n5. 手機在 Fastboot／Recovery 模式卻偵測不到：多半是 Windows 缺驅動，按下面「檢查 USB 驅動」。\n6. 還是不行：按「匯出診斷報告」，把檔案傳給開發者。': 'Check these in order:\n\n1. With the phone booted: Settings → About phone → tap "Build number" 7 times to enable Developer options, then turn on "USB debugging" there.\n2. After plugging in, the phone asks "Allow USB debugging?". Tick "Always allow" and tap Allow.\n3. Pull down the notification shade and set USB to "File transfer", not "Charging only".\n4. Try another cable (many only charge) and a USB port on the back of the PC, not a hub.\n5. Phone in Fastboot / Recovery but not detected: usually a missing Windows driver. Use "Check USB driver" below.\n6. Still stuck: use "Export diagnostic report" and send the file to the developer.',
+    '上下拖曳調整日誌區大小，雙擊可最大化／還原': 'Drag up or down to resize the log; double-click to maximize / restore',
+    '偵測不到手機時的檢查步驟': 'What to check when the phone is not detected',
+    '🧾 匯出診斷報告': '🧾 Export diagnostic report',
+    '輸入 adb / fastboot 指令…（Tab 補全）': 'adb / fastboot command… (Tab to complete)',
+    '偵測不到手機？': 'Phone not detected?',
+    '🛟 刷入前先自動備份原本的：{p}': '🛟 Backing up the current {p} before flashing',
+    '❓ 連不上？': '❓ Not detected?',
+    '把程式版本、系統、裝置資訊、偵測紀錄、刷機紀錄與日誌打包成 zip，回報問題時傳給開發者': 'Pack the app version, OS, device info, detection details, flash history and log into a zip to send to the developer',
+    '匯出診斷報告': 'Export diagnostic report',
+    '🧾 診斷報告已匯出：{p}': '🧾 Diagnostic report exported: {p}',
+    '⏭️ 沒有 Root 權限，略過自動備份（要備份可先在 Magisk / KSU 允許 Shell 的 Root 請求）': '⏭️ No Root access, skipping the automatic backup (allow Shell root access in Magisk / KSU to enable it)',
+    '⚠️ 自動備份失敗，繼續刷入：{e}': '⚠️ Automatic backup failed, continuing to flash: {e}',
+    '執行日誌': 'Log',
+    '🔌 檢查 USB 驅動': '🔌 Check USB driver',
+    '🔄 重新偵測': '🔄 Detect again',
+    '💡 Fastboot 模式讀不到分割區，無法自動備份；想先備份請改用「一鍵完整流程」從系統開始，或先到「裝置工具 → 分割區備份」。': '💡 Partitions cannot be read in Fastboot mode, so there is no automatic backup. To back up first, start the one-click flow from Android, or use Device tools → Partition backup.',
     '（實際 {w}×{h}）': ' (actual {w}×{h})',
     '刷機紀錄': 'Flash history',
     '✅ 成功': '✅ Success',
