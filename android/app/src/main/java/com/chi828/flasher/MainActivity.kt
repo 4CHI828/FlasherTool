@@ -103,13 +103,19 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(if (dark) Color.parseColor("#111827") else Color.WHITE)
             fitsSystemWindows = true
         }
-        root.addView(TextView(this).apply {
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(10), dp(2))
+        }
+        head.addView(TextView(this).apply {
             text = "⚡ 刷機小幫手 · 手機版 v${BuildConfigCompat.versionName(this@MainActivity)}"
             textSize = 20f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(fg)
-            setPadding(dp(16), dp(12), dp(16), dp(2))
-        })
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(smallButton("🔄 檢查更新") { checkUpdate(silent = false) })
+        root.addView(head)
         statusText = TextView(this).apply {
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
@@ -171,6 +177,74 @@ class MainActivity : AppCompatActivity() {
         // 可由捷徑或 adb 直接指定要連的位址：am start -n com.chi828.flasher/.MainActivity --es connect 192.168.1.23:5555
         intent?.getStringExtra("connect")?.takeIf { it.isNotBlank() }?.let { connect(it) }
         handleUsbIntent(intent)
+        // 開啟時在背景檢查一次新版（一天最多一次），有新版才跳出提示
+        val lastCheck = prefs.getLong("update_checked", 0)
+        if (System.currentTimeMillis() - lastCheck > 6 * 3600 * 1000L) main.postDelayed({ checkUpdate(silent = true) }, 2500)
+    }
+
+    // ------------------------------------------------------------------ 檢查更新
+    private fun checkUpdate(silent: Boolean) {
+        if (!silent) log("🔄 檢查新版…")
+        bg.execute {
+            try {
+                val rel = Updater.latest()
+                prefs.edit().putLong("update_checked", System.currentTimeMillis()).apply()
+                val cur = BuildConfigCompat.versionName(this)
+                if (rel == null) {
+                    if (!silent) log("❌ GitHub 上找不到手機版的版本")
+                    return@execute
+                }
+                if (!Updater.isNewer(rel.version, cur)) {
+                    if (!silent) log("✅ 已經是最新版（v$cur）")
+                    return@execute
+                }
+                main.post {
+                    if (isFinishing) return@post
+                    val notes = rel.notes.lines()
+                        .filter { it.isNotBlank() && !it.trimStart().startsWith("|") && !it.contains("<img") }
+                        .joinToString("\n") { it.replace("**", "").replace("### ", "").replace("## ", "") }
+                        .take(1200)
+                    AlertDialog.Builder(this)
+                        .setTitle("有新版 v${rel.version}（目前 v$cur）")
+                        .setMessage(notes.ifBlank { "要下載並安裝嗎？" })
+                        .setPositiveButton("下載並安裝") { _, _ -> downloadUpdate(rel) }
+                        .setNegativeButton("稍後", null)
+                        .show()
+                }
+                log("🆕 有新版 v${rel.version}")
+            } catch (e: Exception) {
+                if (!silent) log("❌ 檢查更新失敗：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun downloadUpdate(rel: AppRelease) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            toast("請允許「刷機小幫手」安裝應用程式，回來後再按一次「檢查更新」")
+            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:$packageName")))
+            return
+        }
+        log("📥 下載 ${rel.apkName}（${rel.size / 1048576} MB）")
+        bg.execute {
+            try {
+                val f = Updater.download(rel, File(cacheDir, "update")) { done, total ->
+                    main.post { statusText.text = "📥 下載新版 ${if (total > 0) done * 100 / total else 0}%" }
+                }
+                log("🔒 SHA-256 校驗通過，開啟安裝畫面…")
+                main.post {
+                    updateStatus()
+                    val uri = FileProvider.getUriForFile(this, "$packageName.files", f)
+                    startActivity(Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    })
+                }
+            } catch (e: Exception) {
+                log("❌ 下載新版失敗：${e.message}")
+                main.post { updateStatus() }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
