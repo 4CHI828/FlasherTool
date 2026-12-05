@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.23"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.24"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -194,6 +194,53 @@ def looks_like_rom_zip(path):
         return "payload.bin" in names or "META-INF/com/google/android/update-binary" in names
     except Exception:
         return False
+
+
+_ROM_INFO_CACHE = {}
+
+
+def rom_info(path):
+    """檢查 ROM zip：能否讀取（下載不完整的 zip 會讀不到目錄）、格式、Android 版本、安全性修補日期"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {"ok": False, "error": "not found"}
+    key = (path, st.st_size, st.st_mtime)
+    if key in _ROM_INFO_CACHE:
+        return _ROM_INFO_CACHE[key]
+    info = {"ok": True, "size": st.st_size}
+    try:
+        with zipfile.ZipFile(path) as zf:
+            names = set(zf.namelist())
+            if "payload.bin" in names:
+                info["kind"] = "payload.bin"
+                zi = zf.getinfo("payload.bin")
+                if zi.header_offset + zi.compress_size > st.st_size:
+                    info.update(ok=False, error="truncated")
+            elif any(n.endswith(".new.dat.br") or n.endswith(".new.dat") for n in names):
+                info["kind"] = "block (new.dat)"
+            elif any(n.endswith(".img") for n in names):
+                info["kind"] = "images"
+            meta = {}
+            if "META-INF/com/android/metadata" in names:
+                for line in zf.read("META-INF/com/android/metadata").decode("utf-8", "replace").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        meta[k.strip()] = v.strip()
+            fp = meta.get("post-build", "")
+            m = re.search(r":(\d+(?:\.\d+)*)/", fp)
+            if m:
+                info["android"] = m.group(1)
+            if meta.get("post-security-patch-level"):
+                info["patch"] = meta["post-security-patch-level"]
+            if meta.get("ota-type"):
+                info["ota"] = meta["ota-type"]
+    except zipfile.BadZipFile:
+        info.update(ok=False, error="badzip")
+    except Exception as e:
+        info.update(ok=False, error=str(e))
+    _ROM_INFO_CACHE[key] = info
+    return info
 
 
 def rom_target_devices(path):
@@ -834,6 +881,49 @@ def is_wifi_serial(serial):
     return bool(re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", serial or "")) or "_adb-tls-connect" in (serial or "")
 
 
+# 常見的 fastboot／adb 英文錯誤 → 中文原因與解法（日誌出現時自動在下一行補充說明）
+ERROR_HINTS = [
+    (r"not allowed in lock(ed)? state|flashing is not allowed|Device is locked|locked device",
+     "Bootloader 還是鎖定狀態，不能刷入。請先到「裝置工具 → Bootloader 解鎖」解鎖（會清除所有資料）。"),
+    (r"no such partition|partition (does not exist|not found)|Couldn't parse partition size|unknown partition",
+     "手機沒有這個分割區：可能選錯了檔案、這支手機不是 A/B 機型，或 system/vendor 這類動態分割區要在 Fastbootd 模式刷（重新啟動 → Fastbootd）。"),
+    (r"partition table doesn't exist|Partition table doesn't exist",
+     "分割區表讀不到：請確認是在 Bootloader（Fastboot）模式，換一條傳輸線或 USB 孔再試。"),
+    (r"unauthorized",
+     "手機還沒允許這台電腦偵錯：請看手機螢幕，勾選「一律允許」後按「允許」；沒跳出來就把 USB 線拔掉重插。"),
+    (r"device offline",
+     "手機顯示離線：把 USB 線拔掉重插；還是不行就到手機「開發人員選項」撤銷 USB 偵錯授權後重新允許。"),
+    (r"no devices/emulators found|device '.*' not found|no devices found|waiting for any device|< waiting for",
+     "找不到手機：確認 USB 線有接好、手機在正確的模式，Fastboot／Recovery 偵測不到多半是缺驅動（按狀態列的「❓ 連不上？」）。"),
+    (r"more than one device",
+     "同時接了多支手機：請用狀態列的「📱 切換手機」選一支，或拔掉其他手機。"),
+    (r"Invalid sparse file format|too many links|Size too large|sparse.*error",
+     "鏡像檔格式或大小不對：可能下載不完整，或這個檔案不是給 fastboot 刷的（例如要 Sideload 的 zip）。"),
+    (r"Remote: '?(Download|Requested download) size is more than max allowed|download size.*too large",
+     "檔案超過手機一次可接收的大小：請更新 ADB／Fastboot（狀態列「⬇️ ADB」），新版會自動分段傳送。"),
+    (r"signature verification failed|Signature verification failed|E:footer is wrong|verification failed",
+     "ROM 簽章驗證失敗：官方 Recovery 只接受官方簽章的更新包，第三方 ROM 要先刷入第三方 Recovery。"),
+    (r"adb: sideload connection failed|sideload connection failed",
+     "Sideload 連線中斷：確認手機停在 Recovery 的「Apply update from ADB」畫面，再重新開始。"),
+    (r"insufficient permissions|no permissions",
+     "權限不足：Windows 請重新安裝 USB 驅動；Linux 需要設定 udev 規則。"),
+    (r"FAILED \(remote: '?unknown command|unknown command",
+     "這支手機的 Bootloader 不支援這個指令：不同品牌指令不同（例如小米解鎖要用官方工具）。"),
+    (r"Write to device failed|Read from device failed|ERROR: usb_write failed|Bulk transfer",
+     "USB 傳輸失敗：換一條傳輸線、改插電腦背面的 USB 2.0 孔，避開 USB Hub 後再試。"),
+    (r"set_active.*(not supported|unknown)|Slot.*not supported",
+     "這支手機不是 A/B 機型，沒有 A／B 槽位可以切換。"),
+]
+
+
+def explain_error(line):
+    """回傳 (規則編號, 中文說明)，找不到對應就回傳 None"""
+    for i, (pat, hint) in enumerate(ERROR_HINTS):
+        if re.search(pat, line, re.I):
+            return i, hint
+    return None
+
+
 def file_sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -940,6 +1030,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._res_job = None
         self.bind("<Configure>", self._on_root_configure, add="+")
         self.bind("<F5>", lambda e: self.refresh_device_info(), add="+")
+        self.bind("<Control-k>", lambda e: (self.show_palette(), "break")[1], add="+")
+        self.bind("<Control-K>", lambda e: (self.show_palette(), "break")[1], add="+")
         self.bind("<Control-l>", lambda e: self.toggle_log_filter(), add="+")
         self.bind("<Control-Tab>", lambda e: self.cycle_tab(1), add="+")
         self.bind("<Control-Shift-Tab>", lambda e: self.cycle_tab(-1), add="+")
@@ -1252,6 +1344,114 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.settings.setdefault("last_dirs", {})[key] = d
             self.save_settings()
 
+    def palette_actions(self):
+        """指令面板的功能清單：(名稱, 搜尋用關鍵字, 動作)"""
+        tab = lambda name: (lambda: (self.tabs.set(name), self.on_tab_change()))
+        return [
+            (T("🚀 一鍵完整刷機流程"), "oneclick 一鍵 刷機 rom", self.one_click_flow),
+            (T("⚡ 刷入前置鏡像"), "flash img boot 鏡像", self.flash_images),
+            (T("📦 Sideload 刷入 ROM"), "sideload rom zip", self.sideload_rom),
+            (T("📂 掃描資料夾"), "scan folder 資料夾", self.scan_folder),
+            (T("🔁 重新啟動到系統"), "reboot system 重開 開機", lambda: self.reboot_to("system")),
+            (T("🔁 重新啟動到 Bootloader"), "reboot bootloader fastboot", lambda: self.reboot_to("bootloader")),
+            (T("🔁 重新啟動到 Recovery"), "reboot recovery", lambda: self.reboot_to("recovery")),
+            (T("🔁 重新啟動到 Fastbootd"), "reboot fastbootd", lambda: self.reboot_to("fastboot")),
+            (T("🅰 切換到 A 槽"), "slot a 槽位", lambda: self.set_slot("a")),
+            (T("🅱 切換到 B 槽"), "slot b 槽位", lambda: self.set_slot("b")),
+            (T("🔀 切換到另一槽"), "slot other 槽位", lambda: self.set_slot("other")),
+            (T("💾 備份勾選的分割區"), "backup 備份", self.backup_partitions),
+            (T("♻ 從備份還原"), "restore 還原", self.restore_backup),
+            (T("📸 截圖"), "screenshot 截圖 畫面", self.take_screenshot),
+            (T("🎥 開始／停止錄影"), "record 錄影", self.toggle_record),
+            (T("📜 Logcat 系統日誌"), "logcat log 日誌", self.open_logcat),
+            (T("📶 無線 ADB"), "wifi ip 無線 連線", self.goto_wifi),
+            (T("📷 QR code 配對"), "qr pair 配對", self.wifi_qr_pair),
+            (T("🔍 搜尋區網內的手機"), "scan wifi 搜尋", self.wifi_scan),
+            (T("📱 安裝手機版 App"), "apk mobile 手機版", self.install_mobile_app),
+            (T("⬇️ 下載 Magisk zip"), "magisk root zip 下載", self.download_root_tool),
+            (T("⬇️ 下載 Root App 安裝到手機"), "magisk kernelsu apatch apk root", self.download_root_apk),
+            (T("⬇️ 更新 ADB / Fastboot"), "adb platform tools 更新", self.download_latest_platform_tools),
+            (T("🔌 檢查 USB 驅動"), "driver usb 驅動", self.check_usb_driver),
+            (T("❓ 連不上？檢查步驟"), "help connect 連不上", self.show_connect_help),
+            (T("🗒 刷機紀錄"), "history 紀錄", self.show_history),
+            (T("🧾 匯出診斷報告"), "diag 診斷 報告", self.export_diagnostics),
+            (T("📤 匯出設定"), "export settings 設定", self.export_settings),
+            (T("📥 匯入設定"), "import settings 設定", self.import_settings),
+            (T("📦 App 管理：重新載入清單"), "apps 清單 app", self.refresh_packages),
+            (T("📐 調整視窗解析度"), "resolution 解析度 視窗", self.show_resolution_menu),
+            (T("🎨 切換主題"), "theme 主題 深色 淺色", self.toggle_theme),
+            (T("🔄 檢查更新"), "update 更新 版本", lambda: self.check_for_update(silent=False)),
+            (T("🧹 清空日誌"), "clear log 清空", self.clear_log),
+            (T("💾 匯出日誌"), "export log 日誌", self.export_log),
+            (T("⚡ 切到「刷機」分頁"), "tab flash 刷機", tab(T("⚡ 刷機"))),
+            (T("🧰 切到「裝置工具」分頁"), "tab tools 工具", tab(T("🧰 裝置工具"))),
+            (T("📦 切到「App 管理」分頁"), "tab apps app", tab(T("📦 App 管理"))),
+        ]
+
+    def show_palette(self):
+        """Ctrl+K 指令面板：輸入關鍵字找功能，↑↓ 選擇、Enter 執行、Esc 關閉"""
+        if getattr(self, "_palette", None) is not None:
+            try:
+                self._palette.destroy()
+            except Exception:
+                pass
+        actions = self.palette_actions()
+        win = self._palette = ctk.CTkToplevel(self)
+        win.title(T("指令面板"))
+        win.transient(self)
+        win.geometry(f"520x440+{self.winfo_rootx() + 80}+{self.winfo_rooty() + 90}")
+        entry = ctk.CTkEntry(win, placeholder_text=T("輸入要做的事，例如 截圖、B 槽、recovery…"), height=36,
+                             font=ctk.CTkFont(size=15))
+        entry.pack(fill="x", padx=12, pady=(12, 6))
+        lb = tk.Listbox(win, font=self.menu_font(), activestyle="none", borderwidth=0, highlightthickness=0,
+                        selectbackground="#2563EB", selectforeground="white")
+        dark = ctk.get_appearance_mode() == "Dark"
+        lb.configure(bg="#1F2937" if dark else "#F8FAFC", fg="#E5E7EB" if dark else "#111827")
+        lb.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        shown = []
+
+        def refresh(*_):
+            q = entry.get().strip().lower()
+            shown.clear()
+            lb.delete(0, "end")
+            for name, keys, fn in actions:
+                hay = (name + " " + keys).lower()
+                if all(w in hay for w in q.split()):
+                    shown.append((name, fn))
+                    lb.insert("end", "  " + name)
+            if shown:
+                lb.selection_set(0)
+
+        def run(*_):
+            sel = lb.curselection()
+            if not sel or not shown:
+                return "break"
+            fn = shown[sel[0]][1]
+            win.destroy()
+            self._palette = None
+            self.after(50, fn)
+            return "break"
+
+        def move(step):
+            sel = lb.curselection()
+            i = (sel[0] if sel else -1) + step
+            if shown:
+                i = max(0, min(len(shown) - 1, i))
+                lb.selection_clear(0, "end")
+                lb.selection_set(i)
+                lb.see(i)
+            return "break"
+
+        entry.bind("<KeyRelease>", lambda e: None if e.keysym in ("Up", "Down", "Return", "Escape") else refresh())
+        entry.bind("<Return>", run)
+        entry.bind("<Down>", lambda e: move(1))
+        entry.bind("<Up>", lambda e: move(-1))
+        win.bind("<Escape>", lambda e: win.destroy())
+        lb.bind("<Double-Button-1>", run)
+        lb.bind("<Return>", run)
+        refresh()
+        win.after(120, lambda: (win.lift(), entry.focus_set()))
+
     def cycle_tab(self, step):
         """Ctrl+Tab / Ctrl+Shift+Tab 切換分頁"""
         try:
@@ -1338,6 +1538,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.backup_vars[p].set(bool(v))
 
     def save_settings(self):
+        if getattr(self, "_skip_save", False):
+            return
         paths = {part: var.get().strip() for part, var in self.img_paths.items()}
         paths.update(
             rom=self.rom_path.get().strip(),
@@ -2361,7 +2563,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                   tip=T("把程式版本、系統、裝置資訊、偵測紀錄、刷機紀錄與日誌打包成 zip，回報問題時傳給開發者"))
         self._btn(ck, T("🗒 刷機紀錄"), self.show_history, "#475569", "#334155", 2, 0,
                   tip=T("每次刷鏡像、Sideload、一鍵流程、解鎖、切槽位、還原的時間、機型、檔案與成功或失敗"))
-        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=3, column=0)
+        self._btn(ck, T("📤 匯出設定"), self.export_settings, "#475569", "#334155", 3, 0,
+                  tip=T("把視窗大小、無線 IP 紀錄、App 名稱與分類、指令歷史、刷機紀錄打包成一個檔案，換電腦或重灌後可匯入"))
+        self._btn(ck, T("📥 匯入設定"), self.import_settings, "#475569", "#334155", 3, 1,
+                  tip=T("從匯出的設定檔還原，完成後重新啟動程式"))
+        ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=4, column=0)
         self.make_collapsible(ck, ck_h, "check")
 
         # 無線 ADB：用 IP 連線
@@ -2392,6 +2598,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                   tip=T("不用 USB 線也不用打字：電腦顯示 QR code，手機在「無線偵錯 → 使用 QR code 配對裝置」掃描，自動配對並連線"))
         self._btn(wf, T("🔐 配對碼配對（Android 11+）"), self.wifi_pair, "#6366F1", "#4F46E5", 3, 0,
                   tip=T("不用 USB 線：在手機「開發人員選項 → 無線偵錯 → 使用配對碼配對裝置」，輸入畫面上的 IP:埠號與 6 位數配對碼"))
+        self._btn(wf, T("📱 安裝手機版 App 到這支手機"), self.install_mobile_app, "#2563EB", "#1D4ED8", 7, 0, colspan=2,
+                  tip=T("從 GitHub 下載最新的「刷機小幫手 手機版」APK，透過 USB／無線直接安裝到目前連線的手機"))
         self.btn_wifi_scan = self._btn(
             wf, T("🔍 自動搜尋區網內的手機"), self.wifi_scan, "#0F766E", "#115E59", 3, 1,
             tip=T("用 mDNS 找出開著「無線偵錯」的手機，並掃描同網段開著 5555 埠的手機，找到後點一下就連線"))
@@ -2409,7 +2617,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                              command=lambda: (self.settings.__setitem__("wifi_keep", self.wifi_keep.get()), self.save_settings()))
         cb.pack(side="left", padx=8)
         Tooltip(cb, T("無線連線中斷（手機螢幕關閉、Wi-Fi 短暫斷線）時，每 10 秒自動重新連線，直到按「⛔ 中斷」為止"))
-        ctk.CTkFrame(wf, fg_color="transparent", height=4).grid(row=6, column=0)
+        ctk.CTkFrame(wf, fg_color="transparent", height=4).grid(row=8, column=0)
         self.wifi_section = wf
         self.make_collapsible(wf, wf_h, "wifi")
 
@@ -3335,15 +3543,32 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not rom or not os.path.isfile(rom) or not rom.lower().endswith(".zip"):
             self.rom_hint.configure(text="")
             return
+        ri = rom_info(rom)
+        if not ri.get("ok"):
+            self.rom_hint.configure(
+                text=T("❌ ROM 檔案損毀或下載不完整（不是有效的 zip），請重新下載") if ri.get("error") in ("badzip", "truncated")
+                else T("❌ 無法讀取 ROM：{e}", e=ri.get("error")),
+                text_color=("#B91C1C", "#F87171"),
+            )
+            return
+        extra = []
+        if ri.get("android"):
+            extra.append(f"Android {ri['android']}")
+        if ri.get("patch"):
+            extra.append(T("修補 {p}", p=ri["patch"]))
+        if ri.get("kind"):
+            extra.append(ri["kind"])
+        extra = ("　·　" + " · ".join(extra)) if extra else ""
         targets = rom_target_devices(rom)
         codename = (self.device_info.get("codename") or "").lower()
         if not targets:
-            self.rom_hint.configure(text=T("ℹ️ 無法從 ROM 判斷適用機型"), text_color=C_MUTED)
+            self.rom_hint.configure(text=T("ℹ️ 無法從 ROM 判斷適用機型") + extra, text_color=C_MUTED)
+            return
         elif not codename:
-            self.rom_hint.configure(text=T("適用機型：{t}", t=", ".join(targets)), text_color=C_MUTED)
+            self.rom_hint.configure(text=T("適用機型：{t}", t=", ".join(targets)) + extra, text_color=C_MUTED)
         elif codename in [t.lower() for t in targets]:
             self.rom_hint.configure(
-                text=T("✅ 適用機型：{t}（符合目前裝置）", t=", ".join(targets)), text_color=("#047857", "#34D399")
+                text=T("✅ 適用機型：{t}（符合目前裝置）", t=", ".join(targets)) + extra, text_color=("#047857", "#34D399")
             )
         else:
             self.rom_hint.configure(
@@ -3392,10 +3617,26 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             text += "\n" + T("還沒選 ROM 刷機包 (.zip)：請在上方「ROM 刷機包」欄位選擇，或把檔案拖進視窗。")
         self.sideload_hint.configure(text=text, text_color=color)
 
+    def bootloader_ok(self, action):
+        """Bootloader 確定是鎖定狀態時，刷入一定失敗：先說明，讓使用者決定要不要硬刷"""
+        if self.device_info.get("bootloader") is not False:
+            return True
+        return messagebox.askyesno(
+            T("Bootloader 已鎖定"),
+            T("偵測到這支手機的 Bootloader 是「已鎖定」，{a}一定會失敗（fastboot 會回報 Flashing is not allowed in Lock State）。\n\n"
+              "請先到「裝置工具 → 🔓 Bootloader 解鎖」解鎖（會清除所有資料）。\n\n"
+              "如果你確定已經解鎖（有些機型會回報錯誤的狀態），可以按「是」繼續。", a=action),
+            icon="warning",
+        )
+
     def confirm_rom_matches(self, rom):
         """不符合目前裝置時跳出警告；回傳是否繼續"""
         if not rom.lower().endswith(".zip"):
             return True
+        ri = rom_info(rom)
+        if not ri.get("ok"):
+            messagebox.showerror(T("ROM 檔案有問題"), T("這個 ROM 檔案損毀或下載不完整，刷入一定會失敗，請重新下載：\n\n{f}", f=rom))
+            return False
         targets = rom_target_devices(rom)
         codename = (self.device_info.get("codename") or "").lower()
         if targets and codename and codename not in [t.lower() for t in targets]:
@@ -3853,6 +4094,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             )
             return
         summary = "\n".join(f"  • {p}  ←  {os.path.basename(f)}" for p, f in selected)
+        if not self.bootloader_ok(T("刷入鏡像")):
+            return
         if not self.battery_ok(T("刷入鏡像")):
             return
         if not messagebox.askyesno(T("確認刷入"), T("即將以 fastboot 刷入以下分割區：\n\n{s}\n\n確定要繼續嗎？", s=summary) + self.device_desc()):
@@ -4888,6 +5131,110 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         threading.Thread(target=task, daemon=True).start()
 
+    SETTINGS_FILES = ("flasher_settings.json", "app_names_cache.json", "launcher_categories.json",
+                      ".flasher_history", "flash_history.jsonl")
+
+    def export_settings(self):
+        path = filedialog.asksaveasfilename(
+            initialdir=self.last_dir("settings"), initialfile=f"FlasherTool_settings_{timestamp()}.zip",
+            defaultextension=".zip", filetypes=[("ZIP", "*.zip")], title=T("匯出設定"),
+        )
+        if not path:
+            return
+        self.remember_dir("settings", path)
+        self.save_settings()
+        n = 0
+        try:
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+                for name in self.SETTINGS_FILES:
+                    f = os.path.join(get_exe_dir(), name)
+                    if os.path.isfile(f):
+                        zf.write(f, name)
+                        n += 1
+            self.log(T("📤 已匯出 {n} 個設定檔：{p}", n=n, p=path))
+        except Exception as e:
+            self.log(T("❌ 匯出失敗：{e}", e=e))
+
+    def import_settings(self):
+        path = filedialog.askopenfilename(initialdir=self.last_dir("settings"), filetypes=[("ZIP", "*.zip")],
+                                          title=T("匯入設定"))
+        if not path:
+            return
+        try:
+            with zipfile.ZipFile(path) as zf:
+                names = [n for n in zf.namelist() if n in self.SETTINGS_FILES]
+                if not names:
+                    messagebox.showwarning(T("匯入設定"), T("這個檔案裡沒有刷機小幫手的設定。"))
+                    return
+                if not messagebox.askyesno(T("匯入設定"), T("將以這個檔案覆蓋目前的設定：\n\n{f}\n\n完成後需要重新啟動程式，確定嗎？",
+                                                           f="\n".join("  • " + n for n in names))):
+                    return
+                for n in names:
+                    with open(os.path.join(get_exe_dir(), n), "wb") as out:
+                        out.write(zf.read(n))
+        except Exception as e:
+            self.log(T("❌ 匯入失敗：{e}", e=e))
+            return
+        self._skip_save = True  # 關閉時不要用記憶體裡的舊設定蓋掉剛匯入的
+        self.log(T("📥 已匯入 {n} 個設定檔", n=len(names)))
+        if messagebox.askyesno(T("匯入設定"), T("設定已匯入，要現在重新啟動程式嗎？")):
+            self.restart_app()
+
+    def restart_app(self):
+        try:
+            self._closing = True
+            for p in list(self.running_procs):
+                self.kill_proc(p)
+            args = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(sys.argv[0])])
+            subprocess.Popen(args, cwd=get_exe_dir(), creationflags=no_window_flag())
+        except Exception as e:
+            self.log(T("❌ 重新啟動失敗，請手動重開：{e}", e=e))
+            return
+        self.destroy()
+
+    def install_mobile_app(self):
+        """下載 GitHub 上最新的手機版（標籤 android-v*）並 adb install 到目前的手機"""
+        if self.dev_mode != "adb":
+            messagebox.showinfo(T("安裝手機版"), T("請先讓手機開機進系統，並用 USB 或無線連上（狀態列顯示「系統 (ADB)」）。"))
+            return
+
+        def task():
+            with self.busy():
+                try:
+                    self.tlog(T("\n=== 安裝刷機小幫手手機版 ==="))
+                    req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30",
+                                                 headers={"User-Agent": "FlasherTool"})
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        rels = json.loads(r.read().decode("utf-8"))
+                    rel = next((x for x in rels if str(x.get("tag_name", "")).startswith("android-v")), None)
+                    asset = next((a for a in (rel or {}).get("assets", []) if a["name"].endswith(".apk")), None)
+                    if not asset:
+                        self.tlog(T("❌ GitHub 上還沒有手機版的 APK"))
+                        return
+                    folder = os.path.join(get_exe_dir(), "downloads")
+                    os.makedirs(folder, exist_ok=True)
+                    path = os.path.join(folder, asset["name"])
+                    self.tlog(T("📥 下載 {n}（{s:.1f} MB）", n=asset["name"], s=asset.get("size", 0) / 1024 ** 2))
+                    if not (os.path.isfile(path) and os.path.getsize(path) == asset.get("size")):
+                        urllib.request.urlretrieve(asset["browser_download_url"], path,
+                                                   reporthook=self._make_reporthook(T("下載手機版")))
+                    expected = (asset.get("digest") or "").removeprefix("sha256:").lower()
+                    if expected and file_sha256(path) != expected:
+                        os.remove(path)
+                        self.tlog(T("❌ SHA-256 校驗不符，檔案可能損毀，已刪除，請重新下載"))
+                        return
+                    self.tlog(T("📲 安裝到手機…（手機上如果跳出確認，請按允許）"))
+                    out = self.proc_output(self.run_capture(self.adb("install", "-r", path), timeout=300)).strip()
+                    self.tlog(out)
+                    if "Success" in out:
+                        self.tlog(T("🎉 手機版已安裝，在手機的應用程式清單找「刷機小幫手」"))
+                    elif "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in out:
+                        self.tlog(T("❌ 手機上已有不同簽章的舊版（例如測試版），請先在手機上移除「刷機小幫手」再安裝"))
+                except Exception as e:
+                    self.tlog(T("❌ 安裝失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
     def wifi_keepalive(self):
         """每 10 秒檢查：之前用無線連上的手機不見了就悄悄重連（直到使用者按「中斷」）"""
         self.after(10000, self.wifi_keepalive)
@@ -5257,6 +5604,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             messagebox.showwarning(T("檔案不存在"), T("Magisk / KSU 檔案不存在：\n{f}", f=addon))
             return
         if not self.confirm_rom_matches(rom):
+            return
+        if images and not self.bootloader_ok(T("一鍵完整流程")):
             return
         if not self.battery_ok(T("一鍵完整流程")):
             return
@@ -6171,6 +6520,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 tb.insert("end", line, (kind,))
             for a, b in find_paths(line):  # 存在的檔案／資料夾路徑做成可點擊連結
                 tb.tag_add("link", f"{start}+{a}c", f"{start}+{b}c")
+            if not line.lstrip().startswith(("💡", "❯")) and not re.match(r"^\[\d\d:\d\d:\d\d\] (💡|❯)", line):
+                hint = explain_error(line)
+                if hint:  # 同一種錯誤 20 秒內只說明一次
+                    last = getattr(self, "_hint_times", {})
+                    if time.time() - last.get(hint[0], 0) > 20:
+                        last[hint[0]] = time.time()
+                        self._hint_times = last
+                        tb.insert("end", "    💡 " + T(hint[1]) + "\n", ("info",))
         tb.see("end")
 
     @staticmethod
@@ -7519,6 +7876,11 @@ def main():
     ctk.set_default_color_theme("blue")
     ctk.set_widget_scaling(FONT_SCALES.get(settings.get("font_size"), 1.0))
     app = FlasherApp(settings)
+    try:  # 打包成 EXE 時的啟動畫面（PyInstaller --splash），主視窗建好就關掉
+        import pyi_splash  # type: ignore
+        app.after(200, pyi_splash.close)
+    except Exception:
+        pass
     app.mainloop()
 
 
@@ -7550,6 +7912,82 @@ Tips:
   You can drag img / zip / apk files onto the window to fill the matching field"""
 
 EN = {
+    '指令面板': 'Command palette',
+    '📤 匯出設定': '📤 Export settings',
+    '📥 匯入設定': '📥 Import settings',
+    '📱 安裝手機版 App 到這支手機': '📱 Install the mobile app on this phone',
+    'Bootloader 已鎖定': 'Bootloader locked',
+    '偵測到這支手機的 Bootloader 是「已鎖定」，{a}一定會失敗（fastboot 會回報 Flashing is not allowed in Lock State）。\n\n請先到「裝置工具 → 🔓 Bootloader 解鎖」解鎖（會清除所有資料）。\n\n如果你確定已經解鎖（有些機型會回報錯誤的狀態），可以按「是」繼續。': 'This phone\'s bootloader is reported as locked, so {a} will fail (fastboot replies "Flashing is not allowed in Lock State").\n\nUnlock it first under Device tools → 🔓 Bootloader unlock (this erases all data).\n\nIf you are sure it is already unlocked (some models report the wrong state), press Yes to continue.',
+    '📥 已匯入 {n} 個設定檔': '📥 Imported {n} settings file(s)',
+    '匯入設定': 'Import settings',
+    '設定已匯入，要現在重新啟動程式嗎？': 'Settings imported. Restart the app now?',
+    '🚀 一鍵完整刷機流程': '🚀 One-click full flash',
+    '⚡ 刷入前置鏡像': '⚡ Flash pre-flash images',
+    '📦 Sideload 刷入 ROM': '📦 Sideload ROM',
+    '🔁 重新啟動到系統': '🔁 Reboot to system',
+    '🔁 重新啟動到 Bootloader': '🔁 Reboot to bootloader',
+    '🔁 重新啟動到 Recovery': '🔁 Reboot to recovery',
+    '🔁 重新啟動到 Fastbootd': '🔁 Reboot to fastbootd',
+    '🅰 切換到 A 槽': '🅰 Switch to slot A',
+    '🅱 切換到 B 槽': '🅱 Switch to slot B',
+    '🔀 切換到另一槽': '🔀 Switch to the other slot',
+    '♻ 從備份還原': '♻ Restore from backup',
+    '🎥 開始／停止錄影': '🎥 Start / stop recording',
+    '📜 Logcat 系統日誌': '📜 Logcat',
+    '📶 無線 ADB': '📶 Wireless ADB',
+    '📷 QR code 配對': '📷 QR code pairing',
+    '🔍 搜尋區網內的手機': '🔍 Find phones on the network',
+    '📱 安裝手機版 App': '📱 Install mobile app',
+    '⬇️ 下載 Magisk zip': '⬇️ Download Magisk zip',
+    '⬇️ 下載 Root App 安裝到手機': '⬇️ Download root app to phone',
+    '⬇️ 更新 ADB / Fastboot': '⬇️ Update ADB / Fastboot',
+    '❓ 連不上？檢查步驟': '❓ Not detected? Checklist',
+    '📦 App 管理：重新載入清單': '📦 App manager: reload list',
+    '📐 調整視窗解析度': '📐 Window size',
+    '🎨 切換主題': '🎨 Switch theme',
+    '🧹 清空日誌': '🧹 Clear log',
+    '⚡ 切到「刷機」分頁': '⚡ Go to the Flash tab',
+    '🧰 切到「裝置工具」分頁': '🧰 Go to the Device tools tab',
+    '📦 切到「App 管理」分頁': '📦 Go to the App manager tab',
+    '輸入要做的事，例如 截圖、B 槽、recovery…': 'Type what you want to do, e.g. screenshot, slot b, recovery…',
+    '把視窗大小、無線 IP 紀錄、App 名稱與分類、指令歷史、刷機紀錄打包成一個檔案，換電腦或重灌後可匯入': 'Pack window size, wireless IP history, app names and categories, command history and flash history into one file to import on another PC or after reinstalling',
+    '從匯出的設定檔還原，完成後重新啟動程式': 'Restore from an exported settings file, then restart the app',
+    '從 GitHub 下載最新的「刷機小幫手 手機版」APK，透過 USB／無線直接安裝到目前連線的手機': 'Download the latest FlasherTool mobile APK from GitHub and install it on the connected phone over USB / Wi-Fi',
+    '修補 {p}': 'patch {p}',
+    'ROM 檔案有問題': 'ROM file problem',
+    '這個 ROM 檔案損毀或下載不完整，刷入一定會失敗，請重新下載：\n\n{f}': 'This ROM file is corrupted or incompletely downloaded, so flashing will fail. Please download it again:\n\n{f}',
+    '匯出設定': 'Export settings',
+    '📤 已匯出 {n} 個設定檔：{p}': '📤 Exported {n} settings file(s): {p}',
+    '安裝手機版': 'Install mobile app',
+    '請先讓手機開機進系統，並用 USB 或無線連上（狀態列顯示「系統 (ADB)」）。': 'Boot the phone into Android and connect it over USB or Wi-Fi first (the status bar shows "System (ADB)").',
+    '❌ 匯入失敗：{e}': '❌ Import failed: {e}',
+    '❌ 重新啟動失敗，請手動重開：{e}': '❌ Restart failed, please reopen the app: {e}',
+    '❌ ROM 檔案損毀或下載不完整（不是有效的 zip），請重新下載': '❌ The ROM file is corrupted or incomplete (not a valid zip); please download it again',
+    '❌ 無法讀取 ROM：{e}': '❌ Cannot read the ROM: {e}',
+    '這個檔案裡沒有刷機小幫手的設定。': 'This file contains no FlasherTool settings.',
+    '將以這個檔案覆蓋目前的設定：\n\n{f}\n\n完成後需要重新啟動程式，確定嗎？': 'The current settings will be replaced with:\n\n{f}\n\nThe app needs to restart afterwards. Continue?',
+    '\n=== 安裝刷機小幫手手機版 ===': '\n=== Install FlasherTool mobile ===',
+    '📥 下載 {n}（{s:.1f} MB）': '📥 Downloading {n} ({s:.1f} MB)',
+    '📲 安裝到手機…（手機上如果跳出確認，請按允許）': '📲 Installing on the phone… (tap Allow if the phone asks)',
+    '❌ GitHub 上還沒有手機版的 APK': '❌ No mobile APK on GitHub yet',
+    '🎉 手機版已安裝，在手機的應用程式清單找「刷機小幫手」': '🎉 Mobile app installed; look for "刷機小幫手" in the app drawer',
+    '❌ 手機上已有不同簽章的舊版（例如測試版），請先在手機上移除「刷機小幫手」再安裝': '❌ An older build with a different signature (e.g. a test build) is installed; uninstall "刷機小幫手" on the phone first',
+    '下載手機版': 'Downloading mobile app',
+    'Bootloader 還是鎖定狀態，不能刷入。請先到「裝置工具 → Bootloader 解鎖」解鎖（會清除所有資料）。': 'The bootloader is still locked, so flashing is refused. Unlock it under Device tools → Bootloader unlock (erases all data).',
+    '手機沒有這個分割區：可能選錯了檔案、這支手機不是 A/B 機型，或 system/vendor 這類動態分割區要在 Fastbootd 模式刷（重新啟動 → Fastbootd）。': 'The phone has no such partition: the wrong file was picked, the phone is not A/B, or dynamic partitions like system/vendor must be flashed in fastbootd (Reboot → Fastbootd).',
+    '分割區表讀不到：請確認是在 Bootloader（Fastboot）模式，換一條傳輸線或 USB 孔再試。': 'The partition table cannot be read: make sure the phone is in bootloader (fastboot) mode and try another cable or USB port.',
+    '手機還沒允許這台電腦偵錯：請看手機螢幕，勾選「一律允許」後按「允許」；沒跳出來就把 USB 線拔掉重插。': 'The phone has not authorised this PC: check the phone screen, tick "Always allow" and tap Allow; if nothing appears, unplug and replug the cable.',
+    '手機顯示離線：把 USB 線拔掉重插；還是不行就到手機「開發人員選項」撤銷 USB 偵錯授權後重新允許。': 'The device is offline: unplug and replug the cable; if that fails, revoke USB debugging authorisations in Developer options and allow again.',
+    '找不到手機：確認 USB 線有接好、手機在正確的模式，Fastboot／Recovery 偵測不到多半是缺驅動（按狀態列的「❓ 連不上？」）。': 'No device found: check the cable and that the phone is in the right mode. Not detected in fastboot / recovery usually means a missing driver (press "❓ Not detected?" in the status bar).',
+    '同時接了多支手機：請用狀態列的「📱 切換手機」選一支，或拔掉其他手機。': 'Several phones are connected: pick one with "📱 Switch phone" in the status bar, or unplug the others.',
+    '鏡像檔格式或大小不對：可能下載不完整，或這個檔案不是給 fastboot 刷的（例如要 Sideload 的 zip）。': 'The image format or size is wrong: it may be incomplete, or it is not meant for fastboot (e.g. a zip meant for sideload).',
+    '檔案超過手機一次可接收的大小：請更新 ADB／Fastboot（狀態列「⬇️ ADB」），新版會自動分段傳送。': 'The file exceeds what the phone accepts in one transfer: update ADB / Fastboot ("⬇️ ADB" in the status bar); newer versions split it automatically.',
+    'ROM 簽章驗證失敗：官方 Recovery 只接受官方簽章的更新包，第三方 ROM 要先刷入第三方 Recovery。': 'ROM signature verification failed: the stock recovery only accepts officially signed packages; flash a custom recovery for custom ROMs.',
+    'Sideload 連線中斷：確認手機停在 Recovery 的「Apply update from ADB」畫面，再重新開始。': 'Sideload connection lost: make sure the phone shows "Apply update from ADB" in recovery, then start again.',
+    '權限不足：Windows 請重新安裝 USB 驅動；Linux 需要設定 udev 規則。': 'Insufficient permissions: reinstall the USB driver on Windows; set up udev rules on Linux.',
+    '這支手機的 Bootloader 不支援這個指令：不同品牌指令不同（例如小米解鎖要用官方工具）。': 'This bootloader does not support the command; brands differ (e.g. Xiaomi unlocking needs the official tool).',
+    'USB 傳輸失敗：換一條傳輸線、改插電腦背面的 USB 2.0 孔，避開 USB Hub 後再試。': 'USB transfer failed: try another cable and a USB 2.0 port on the back of the PC, without a hub.',
+    '這支手機不是 A/B 機型，沒有 A／B 槽位可以切換。': 'This phone is not an A/B device, so there are no slots to switch.',
     '📷 QR code 配對（Android 11+）': '📷 Pair with QR code (Android 11+)',
     'QR code 配對': 'Pair with QR code',
     '不用 USB 線也不用打字：電腦顯示 QR code，手機在「無線偵錯 → 使用 QR code 配對裝置」掃描，自動配對並連線': 'No cable, no typing: the PC shows a QR code; scan it on the phone under Wireless debugging → Pair device with QR code to pair and connect automatically',

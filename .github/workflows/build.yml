@@ -106,6 +106,8 @@ jobs:
         run: |
           $extra = @()
           if (Test-Path "icon.ico") { $extra += @("--icon", "icon.ico", "--add-data", "icon.ico;.") }
+          # 啟動畫面：EXE 解壓縮期間先顯示，主視窗出現後由程式關掉
+          if (Test-Path "splash.png") { $extra += @("--splash", "splash.png") }
           if (!(Test-Path "helper/flasher_helper.jar")) { throw "找不到 helper/flasher_helper.jar" }
           $extra += @("--add-data", "helper/flasher_helper.jar;.")
           python -m PyInstaller --noconfirm --clean --onefile --windowed `
