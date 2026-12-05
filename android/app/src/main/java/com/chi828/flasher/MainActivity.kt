@@ -234,7 +234,7 @@ class MainActivity : AppCompatActivity() {
             button("Fastbootd", "#6B7280") { reboot("fastboot", "Fastbootd") },
         ))
         col.addView(button("Sideload 模式", "#6B7280") { reboot("sideload", "Recovery 的 Sideload 模式") })
-        col.addView(hint("重新啟動後 Wi-Fi 連線會中斷；Bootloader／Recovery 模式沒有 Wi-Fi ADB，之後要用 OTG 線（下一階段）或電腦操作。"))
+        col.addView(hint("重新啟動後連線會中斷。Bootloader／Recovery 模式沒有 Wi-Fi，請改用 OTG 線：到「連線」頁按「🔌 用 USB 線連接」，再到「⚡ 刷機」分頁操作。"))
 
         col.addView(section("📸 截圖"))
         col.addView(row(
