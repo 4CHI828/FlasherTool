@@ -112,6 +112,8 @@ time.sleep(6)
 shot("03-tools")
 
 tap_text("App")
+time.sleep(4)
+tap_text("全部")
 time.sleep(8)
 shot("04-apps")
 
@@ -121,17 +123,4 @@ tap_text("機型　getprop")
 time.sleep(4)
 shot("05-command")
 
-# 診斷：印出 App 的執行緒狀態與 logcat，找卡住的地方
-pid = adb("shell", "pidof", PKG).strip()
-lc = subprocess.run(["adb", "logcat", "-d", "-v", "brief"], capture_output=True).stdout.decode("utf-8", "replace")
-print("=== LOGCAT (app) ===")
-print("\n".join(l for l in lc.splitlines() if f"({pid})" in l or "System.err" in l or "AdbConnection" in l)[-15000:])
-if pid:
-    adb("shell", "kill", "-3", pid)
-    time.sleep(3)
-    tr = adb("shell", "ls -t /data/anr/ | head -1")
-    out = adb("shell", f"cat /data/anr/{tr.strip()}", timeout=60)
-    for block in out.split("\n\n"):
-        if "muntashirakon" in block or "chi828" in block:
-            print("=== THREAD ===\n" + block[:3000])
 print("done")
