@@ -15,7 +15,7 @@ PKG = "com.chi828.flasher"
 def adb(*a, check=False, timeout=60):
     r = subprocess.run(["adb", *a], capture_output=True, timeout=timeout)
     out = (r.stdout or b"").decode("utf-8", "replace")
-    print("$ adb", " ".join(a), "→", out.strip()[:200])
+    print("$ adb", " ".join(a), "→", out.strip()[:200] if a[0] != "logcat" else out[-6000:])
     return out
 
 
@@ -118,4 +118,19 @@ time.sleep(1)
 tap_text("機型　getprop")
 time.sleep(4)
 shot("05-command")
+
+# 診斷：印出 App 的執行緒狀態與 logcat，找卡住的地方
+pid = adb("shell", "pidof", PKG).strip()
+adb("logcat", "-d", "-v", "brief", "*:W")
+if pid:
+    adb("root")
+    time.sleep(3)
+    adb("wait-for-device")
+    adb("shell", "kill", "-3", pid)
+    time.sleep(3)
+    tr = adb("shell", "ls -t /data/anr/ | head -1")
+    out = adb("shell", f"cat /data/anr/{tr.strip()}", timeout=60)
+    for block in out.split("\n\n"):
+        if "muntashirakon" in block or "chi828" in block:
+            print("=== THREAD ===\n" + block[:3000])
 print("done")
