@@ -99,7 +99,7 @@ jobs:
           Write-Host "版本 $tag，建立 Release：$doRelease"
 
       - name: 安裝套件
-        run: python -m pip install --upgrade pip pyinstaller customtkinter tkinterdnd2
+        run: python -m pip install --upgrade pip pyinstaller customtkinter tkinterdnd2 qrcode
 
       - name: 打包 FlasherTool.exe
         shell: pwsh
@@ -112,6 +112,7 @@ jobs:
             --name FlasherTool `
             --collect-data customtkinter `
             --collect-all tkinterdnd2 `
+            --hidden-import qrcode `
             @extra evo_flasher.py
           if (!(Test-Path "dist/FlasherTool.exe")) { throw "打包失敗：找不到 dist/FlasherTool.exe" }
 

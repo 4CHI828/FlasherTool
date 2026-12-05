@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.22"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.23"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -767,8 +767,10 @@ def ms_date(ms):
         return "—"
 
 
-DEFAULT_PX = (1330, 1648)  # 預設視窗大小：螢幕上的實際像素（標題列「實際」那組數字），依 Windows 縮放比例換算
-DEFAULT_LOG_H = 317  # 預設日誌區高度（跟視窗大小一起構成使用者指定的開啟畫面）
+# 預設開啟畫面用「佔螢幕的比例」表示，任何解析度／縮放比例的螢幕都照同樣比例開啟。
+# 基準：4096×2160 螢幕上的 1330×1648 視窗（約寬 32%、高 76%），日誌區佔視窗高度約 34%（942 中的 317）
+DEFAULT_RATIO = (1330 / 4096, 1648 / 2160)
+DEFAULT_LOG_RATIO = 317 / 942
 LOW_BATTERY = 30  # 電量低於這個 % 時，刷機前先警告
 
 
@@ -790,6 +792,46 @@ def find_paths(text):
                 break
             cand = cand[:cut].rstrip(" .")
     return out
+
+
+def local_ipv4():
+    """這台電腦在區網的 IPv4（用 UDP 連一下外部位址取得，不會真的送出封包）"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return None
+    finally:
+        s.close()
+
+
+def scan_port_5555(timeout=0.35):
+    """掃描同一個 /24 網段開著 5555 埠（adb tcpip）的位址，64 條執行緒約 2 秒"""
+    import socket
+    from concurrent.futures import ThreadPoolExecutor
+    me = local_ipv4()
+    if not me or me.startswith("127."):
+        return []
+    base = me.rsplit(".", 1)[0]
+
+    def probe(i):
+        ip = f"{base}.{i}"
+        if ip == me:
+            return None
+        try:
+            with socket.create_connection((ip, 5555), timeout=timeout):
+                return ip
+        except Exception:
+            return None
+    with ThreadPoolExecutor(64) as ex:
+        return [ip for ip in ex.map(probe, range(1, 255)) if ip]
+
+
+def is_wifi_serial(serial):
+    """無線 ADB 的序號是「IP:埠號」或 mDNS 名稱（adb-xxxx._adb-tls-connect._tcp）"""
+    return bool(re.match(r"^\d+\.\d+\.\d+\.\d+:\d+$", serial or "")) or "_adb-tls-connect" in (serial or "")
 
 
 def file_sha256(path):
@@ -844,8 +886,9 @@ def cat_color_tag(name):
 class Tooltip:
     """滑鼠停在元件上約 0.5 秒後，在旁邊顯示一小塊說明文字"""
 
-    def __init__(self, widget, text):
+    def __init__(self, widget, text, font=None):
         self.widget, self.text, self.tip, self._job = widget, text, None, None
+        self.font = font  # None＝系統預設字型
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
@@ -863,8 +906,10 @@ class Tooltip:
             self.tip = tk.Toplevel(self.widget)
             self.tip.wm_overrideredirect(True)
             self.tip.wm_geometry(f"+{x}+{y}")
+            kw = {"font": self.font} if self.font else {}
             tk.Label(self.tip, text=self.text, justify="left", background="#111827", foreground="#F9FAFB",
-                     relief="solid", borderwidth=1, padx=8, pady=4, wraplength=320).pack()
+                     relief="solid", borderwidth=1, padx=10 if self.font else 8, pady=6 if self.font else 4,
+                     wraplength=0 if self.font else 320, **kw).pack()
         except Exception:
             self.tip = None
 
@@ -964,6 +1009,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._geo_ok, self._geo_job = False, None  # 啟動完成後（2.5 秒）才開始隨時記住視窗大小與位置
         self.after(2500, lambda: setattr(self, "_geo_ok", True))
         self.after(200, self.restore_ui_state)
+        self.after(1500, self.wifi_auto_reconnect)
+        self.after(10000, self.wifi_keepalive)
         try:  # Windows 切換深淺色時跟著更新清單顏色（主題設成「跟隨 Windows」時才會發生）
             ctk.AppearanceModeTracker.add(self.on_appearance_change, self)
         except Exception:
@@ -996,11 +1043,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             full = self.resolution_text()
             if self.is_narrow():  # 窄視窗只顯示視窗大小，完整資訊（螢幕、縮放）放在滑鼠提示
                 short = full.split(" · ")[0]
-                lbl.configure(text=f"{self._subtitle_base}  ·  {short}")
+                lbl.configure(text=short)
             else:
-                lbl.configure(text=f"{self._subtitle_base}  ·  {full}")
+                lbl.configure(text=full)
             if getattr(self, "_res_tip", None) is None:
-                self._res_tip = Tooltip(lbl, "")
+                self._res_tip = Tooltip(lbl, "", font=self.menu_font())  # 跟解析度選單一樣的大字
             self._res_tip.text = full.replace(" · ", "\n")
         except Exception:
             pass
@@ -1032,6 +1079,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     b.configure(text=self._full_btn_text(b, full), width=width)
                     tip.text = ""
             self.cmd_entry.configure(placeholder_text=self._cmd_placeholder())
+            # 窄視窗時右上角省掉「字體」兩個字，避免版本號＋按鈕列擠到標題
+            if narrow:
+                self.font_title.pack_forget()
+            else:
+                self.font_title.pack(side="left", padx=(6, 2), before=self.font_seg)
         except Exception:
             pass
 
@@ -1087,22 +1139,31 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
         w, h = self.default_size()  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
         m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
+        self._screen_changed = False
         if m:  # 上次關閉時的大小：照原樣還原，只要不超過整個螢幕就好（不再套用預設值那種保守的上限）
             w, h = int(m.group(1)), int(m.group(2))
             avail_w, avail_h = max(480, sw), max(400, sh - 30)
+            om = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geo_screen") or ""))
+            if om and (int(om.group(1)), int(om.group(2))) != (sw, sh):
+                # 換了不同大小的螢幕：視窗與日誌區照比例縮放，位置改回置中
+                osw, osh = int(om.group(1)), int(om.group(2))
+                self._log_scale = sh / osh
+                w, h = round(w * sw / osw), round(h * sh / osh)
+                self._screen_changed = True
         w = min(max(w, 760), avail_w)
         h = min(max(h, 560), avail_h)
         self.compact = self.compact or h < 860  # 視窗不高時也縮小日誌區與分頁預設高度
         x = max(0, int((sw - w) / 2 * scale))
         y = max(0, int((sh - 40 - h) / 2 * scale))
         pm = re.match(r"^(-?\d+),(-?\d+)$", str(self.settings.get("pos") or ""))
-        if pm:  # 上次關閉時的位置；若已經跑到螢幕外（例如換過螢幕）就維持置中
+        if pm and not self._screen_changed:  # 上次關閉時的位置；若已經跑到螢幕外（例如換過螢幕）就維持置中
             px, py = int(pm.group(1)), int(pm.group(2))
             if 0 <= px <= self.winfo_screenwidth() - 200 and 0 <= py <= self.winfo_screenheight() - 120:
                 x, y = px, py
                 # 視窗底部超出螢幕就往上挪，大小不變
                 y = max(0, min(y, int(self.winfo_screenheight() - (h + 30) * scale)))
         self.minsize(min(760, avail_w), min(560, avail_h))
+        self._init_h = h
         self.geometry(f"{w}x{h}+{x}+{y}")
         if self.settings.get("maximized"):
             self.after(100, self.maximize)
@@ -1127,12 +1188,18 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def restore_default_layout(self, w, h):
         """還原預設：視窗大小與日誌高度一起回到預設的開啟畫面"""
         self.set_window_size(w, h)
-        self.after(300, lambda: self.set_log_height(DEFAULT_LOG_H))
+        self.after(300, lambda: self.set_log_height(self.default_log_height(h)))
 
     def default_size(self):
-        """預設大小換成 geometry() 用的單位（實際像素 ÷ Windows 縮放比例）"""
-        _sw, _sh, scale = self.screen_area()
-        return round(DEFAULT_PX[0] / scale), round(DEFAULT_PX[1] / scale)
+        """依目前螢幕大小算出預設視窗（geometry() 單位），太小的螢幕至少 760×560，也不超出螢幕"""
+        sw, sh, _scale = self.screen_area()
+        w = min(max(760, round(sw * DEFAULT_RATIO[0])), max(480, sw - 24))
+        h = min(max(560, round(sh * DEFAULT_RATIO[1])), max(400, sh - 60))
+        return w, h
+
+    @staticmethod
+    def default_log_height(win_h):
+        return max(LOG_MIN_H, round(win_h * DEFAULT_LOG_RATIO))
 
     def best_window_size(self):
         sw, sh, _ = self.screen_area()
@@ -1223,7 +1290,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         menu.add_separator()
         menu.add_command(label="  " + ("✔ " if self.is_maximized() else "    ") + T("⛶ 最大化視窗") + "  ", command=self.maximize)
         dw, dh = self.default_size()
-        menu.add_command(label="  " + mark(dw, dh) + T("↩ 還原預設（實際 {w}×{h}）", w=DEFAULT_PX[0], h=DEFAULT_PX[1]) + "  ",
+        menu.add_command(label="  " + mark(dw, dh) + T("↩ 還原預設（依螢幕比例 {w}×{h}）", w=dw, h=dh) + "  ",
                          command=lambda: self.restore_default_layout(dw, dh))
         try:
             if event is not None:
@@ -1295,6 +1362,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 w = self._reverse_window_scaling(self.winfo_width())
                 h = self._reverse_window_scaling(self.winfo_height())
                 self.settings["geometry"] = f"{w}x{h}"
+                sw, sh, _sc = self.screen_area()
+                self.settings["geo_screen"] = f"{sw}x{sh}"  # 記下當時的螢幕大小，換螢幕時才知道要照比例縮放
                 # 用 wm geometry 的外框位置（winfo_x/y 是內容區，Windows 會多算標題列高度，每次開啟視窗就往下掉一點）
                 gm = re.search(r"\+(-?\d+)\+(-?\d+)$", self.wm_geometry())
                 px, py = (int(gm.group(1)), int(gm.group(2))) if gm else (self.winfo_x(), self.winfo_y())
@@ -1610,9 +1679,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
         self.grid_rowconfigure(5, weight=0)
-        default_log_h = 90 if self.compact else DEFAULT_LOG_H
+        init_h = getattr(self, "_init_h", 942)
+        default_log_h = 90 if init_h < 700 else self.default_log_height(init_h)  # 日誌區照視窗高度比例
         try:
             self.log_height = max(LOG_MIN_H, int(self.settings.get("log_height", default_log_h)))
+            if getattr(self, "_screen_changed", False):  # 換螢幕時日誌區跟著視窗高度等比例縮放
+                self.log_height = max(LOG_MIN_H, round(self.log_height * getattr(self, "_log_scale", 1.0)))
         except (TypeError, ValueError):
             self.log_height = default_log_h
         self.log_maximized = False
@@ -1744,10 +1816,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 text=T("通用 A/B 機型 · ADB 自動更新 · 一鍵刷機 · 分割區備份 · Magisk / KSU / APatch · 內建命令列"),
                 text_color=C_ACCENT, anchor="w",
             ).grid(row=1, column=0, columnspan=2, sticky="w")
-            self._subtitle_base = f"v{APP_VERSION}"
-            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_MUTED, anchor="w",
+            self._subtitle_base = ""  # 版本號移到右上角「檢查更新」前面
+            self.res_label = ctk.CTkLabel(head, text="", text_color=C_MUTED, anchor="w",
                                           font=ctk.CTkFont(size=13))
-            self.res_label.grid(row=2, column=0, sticky="w")
+            self.res_label.grid(row=2, column=0, sticky="e", padx=(0, 8))  # 緊貼在「一鍵調整解析度」按鈕前面
 
         right = ctk.CTkFrame(head, fg_color="transparent")
         right.grid(row=0, column=1, sticky="e")
@@ -1759,10 +1831,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         )
         if self.compact:
             self.btn_res.grid(row=1, column=1, sticky="e", pady=(2, 0))
-            self._subtitle_base = f"v{APP_VERSION}"
-            self.res_label = ctk.CTkLabel(head, text=self._subtitle_base, text_color=C_MUTED, anchor="w",
+            self._subtitle_base = ""  # 版本號移到右上角「檢查更新」前面
+            self.res_label = ctk.CTkLabel(head, text="", text_color=C_MUTED, anchor="w",
                                           font=ctk.CTkFont(size=13))
-            self.res_label.grid(row=1, column=0, sticky="w")
+            self.res_label.grid(row=1, column=0, sticky="e", padx=(0, 8))
         else:
             self.btn_res.grid(row=2, column=1, sticky="e", pady=(2, 0))
         self.btn_update = ctk.CTkButton(
@@ -1770,8 +1842,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
             command=lambda: self.check_for_update(silent=False),
         )
+        self.ver_label = ctk.CTkLabel(right, text=f"v{APP_VERSION}", text_color=C_MUTED,
+                                      font=ctk.CTkFont(size=13, weight="bold"))
+        self.ver_label.pack(side="left", padx=(0, 6))
         self.btn_update.pack(side="left", padx=2)
-        ctk.CTkLabel(right, text=T("字體"), text_color=C_MUTED).pack(side="left", padx=(6, 2))
+        self.font_title = ctk.CTkLabel(right, text=T("字體"), text_color=C_MUTED)
+        self.font_title.pack(side="left", padx=(6, 2))
         self.font_seg = ctk.CTkSegmentedButton(
             right, values=[T("小"), T("中"), T("大")], height=28, command=self.change_font_size,
         )
@@ -1814,6 +1890,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         )
         self.btn_pick_dev._keep_enabled = True
         Tooltip(self.btn_pick_dev, T("同時接了多支手機：選擇要操作哪一支"))
+        self.btn_wifi = ctk.CTkButton(
+            btns, text=T("📶 無線"), width=70, height=26,
+            fg_color="#0EA5E9", hover_color="#0284C7", command=self.goto_wifi,
+        )
+        self.btn_wifi._keep_enabled = True
+        self.btn_wifi.pack(side="left", padx=(0, 6))
+        Tooltip(self.btn_wifi, T("用 IP 無線連線手機（跳到「裝置工具 → 無線 ADB」）"))
         self.btn_dl_root = ctk.CTkButton(
             btns, text=T("⬇️ Root"), width=78, height=26,
             fg_color="#16A085", hover_color="#12876F", command=self.download_root_tool,
@@ -1898,6 +1981,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         header.configure(cursor="hand2")
         header.bind("<Button-1>", toggle)
         apply()
+        # 讓其他地方可以「確保展開」這個區塊（例如狀態列的 📶 無線按鈕）
+        if not hasattr(self, "_section_openers"):
+            self._section_openers = {}
+        self._section_openers[key] = lambda: None if opened else toggle()
 
     def _btn(self, parent, text, command, color, hover, row, col, colspan=1, height=30, tip=None):
         kw = {"fg_color": color}
@@ -2277,9 +2364,58 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkFrame(ck, fg_color="transparent", height=4).grid(row=3, column=0)
         self.make_collapsible(ck, ck_h, "check")
 
+        # 無線 ADB：用 IP 連線
+        wf = ctk.CTkFrame(box)
+        wf.grid(row=5, column=0, padx=8, pady=4, sticky="ew")
+        wf.grid_columnconfigure((0, 1), weight=1, uniform="w")
+        wf_h = self.section_label(wf, T("📶 無線 ADB（用 IP 連線）"), 0, columnspan=2)
+        row1 = ctk.CTkFrame(wf, fg_color="transparent")
+        row1.grid(row=1, column=0, columnspan=2, padx=8, pady=3, sticky="ew")
+        row1.grid_columnconfigure(0, weight=1)
+        hosts = [h for h in (self.settings.get("wifi_hosts") or []) if isinstance(h, str)]
+        self.wifi_host = ctk.CTkComboBox(row1, values=hosts or [""], height=30)
+        self.wifi_host.set(self.settings.get("wifi_last") or (hosts[0] if hosts else ""))
+        self.wifi_host.grid(row=0, column=0, sticky="ew")
+        self.wifi_host._entry.bind("<Return>", lambda _e: self.wifi_connect())
+        Tooltip(self.wifi_host, T("輸入手機的 IP（可加 :埠號，沒寫預設 5555），按 Enter 或「連線」。下拉可選之前連過的 IP"))
+        b = ctk.CTkButton(row1, text=T("🔗 連線"), width=80, height=30, fg_color="#0EA5E9", hover_color="#0284C7",
+                          command=self.wifi_connect)
+        b.grid(row=0, column=1, padx=(6, 0))
+        Tooltip(b, T("用 adb connect 連到這個 IP（手機和電腦要在同一個 Wi-Fi）"))
+        b = ctk.CTkButton(row1, text=T("⛔ 中斷"), width=74, height=30, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                          command=self.wifi_disconnect)
+        b.grid(row=0, column=2, padx=(6, 0))
+        Tooltip(b, T("中斷這個 IP 的無線連線（欄位空白時中斷全部）"))
+        self._btn(wf, T("📡 用 USB 開啟無線並連線"), self.wifi_enable_from_usb, "#0891B2", "#0E7490", 2, 0,
+                  tip=T("手機先用 USB 連著（系統 ADB 模式）：自動抓手機 IP、開啟 5555 埠並連線，之後就能拔掉 USB 線"))
+        self._btn(wf, T("📷 QR code 配對（Android 11+）"), self.wifi_qr_pair, "#7C3AED", "#6D28D9", 2, 1,
+                  tip=T("不用 USB 線也不用打字：電腦顯示 QR code，手機在「無線偵錯 → 使用 QR code 配對裝置」掃描，自動配對並連線"))
+        self._btn(wf, T("🔐 配對碼配對（Android 11+）"), self.wifi_pair, "#6366F1", "#4F46E5", 3, 0,
+                  tip=T("不用 USB 線：在手機「開發人員選項 → 無線偵錯 → 使用配對碼配對裝置」，輸入畫面上的 IP:埠號與 6 位數配對碼"))
+        self.btn_wifi_scan = self._btn(
+            wf, T("🔍 自動搜尋區網內的手機"), self.wifi_scan, "#0F766E", "#115E59", 3, 1,
+            tip=T("用 mDNS 找出開著「無線偵錯」的手機，並掃描同網段開著 5555 埠的手機，找到後點一下就連線"))
+        self.wifi_results = ctk.CTkFrame(wf, fg_color="transparent", height=1)  # 空的 CTkFrame 預設 200 高，會留一大塊空白
+        self.wifi_results.grid(row=4, column=0, columnspan=2, padx=8, pady=(0, 2), sticky="ew")
+        self.wifi_results.grid_columnconfigure(0, weight=1)
+        opts = ctk.CTkFrame(wf, fg_color="transparent")
+        opts.grid(row=5, column=0, columnspan=2, padx=4, pady=(4, 2), sticky="w")
+        self.wifi_auto = ctk.BooleanVar(value=bool(self.settings.get("wifi_auto", False)))
+        ctk.CTkCheckBox(opts, text=T("開啟程式時自動重新連線上次的 IP"), variable=self.wifi_auto,
+                        command=lambda: (self.settings.__setitem__("wifi_auto", self.wifi_auto.get()), self.save_settings())
+                        ).pack(side="left", padx=8)
+        self.wifi_keep = ctk.BooleanVar(value=bool(self.settings.get("wifi_keep", True)))
+        cb = ctk.CTkCheckBox(opts, text=T("斷線時自動重連"), variable=self.wifi_keep,
+                             command=lambda: (self.settings.__setitem__("wifi_keep", self.wifi_keep.get()), self.save_settings()))
+        cb.pack(side="left", padx=8)
+        Tooltip(cb, T("無線連線中斷（手機螢幕關閉、Wi-Fi 短暫斷線）時，每 10 秒自動重新連線，直到按「⛔ 中斷」為止"))
+        ctk.CTkFrame(wf, fg_color="transparent", height=4).grid(row=6, column=0)
+        self.wifi_section = wf
+        self.make_collapsible(wf, wf_h, "wifi")
+
         # USB 驅動（平常用不到，預設收起）
         dv = ctk.CTkFrame(box)
-        dv.grid(row=5, column=0, padx=8, pady=4, sticky="ew")
+        dv.grid(row=6, column=0, padx=8, pady=4, sticky="ew")
         dv.grid_columnconfigure((0, 1), weight=1, uniform="d")
         dv_h = self.section_label(dv, T("🔌 USB 驅動（偵測不到手機時才需要）"), 0, columnspan=2)
         self._btn(dv, T("🔌 檢查 / 安裝 USB 驅動（偵測不到手機時）"), self.check_usb_driver, "#7C3AED", None, 1, 0, colspan=2, tip=T("檢查 Windows 是否缺少手機的 USB 驅動，缺的話協助下載安裝"))
@@ -2290,7 +2426,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         # Bootloader 解鎖（危險操作，預設收起，標題用紅字）
         ul = ctk.CTkFrame(box)
-        ul.grid(row=6, column=0, padx=8, pady=4, sticky="ew")
+        ul.grid(row=7, column=0, padx=8, pady=4, sticky="ew")
         ul.grid_columnconfigure((0, 1), weight=1, uniform="u")
         ul_h = self.section_label(ul, T("🔓 Bootloader 解鎖（會清除手機所有資料）"), 0, columnspan=2)
         ul_h.configure(text_color="#EF4444")
@@ -2941,14 +3077,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.device_choices = list(seen.items())
         try:
             if mode is None:
-                self.btn_no_dev.pack(side="left", padx=(0, 6), before=self.btn_dl_root)
+                self.btn_no_dev.pack(side="left", padx=(0, 6), before=self.btn_wifi)
             else:
                 self.btn_no_dev.pack_forget()
         except Exception:
             pass
         try:
             if multi:
-                self.btn_pick_dev.pack(side="left", padx=(0, 6), before=self.btn_dl_root)
+                self.btn_pick_dev.pack(side="left", padx=(0, 6), before=self.btn_wifi)
             else:
                 self.btn_pick_dev.pack_forget()
         except Exception:
@@ -2966,7 +3102,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         mode, serial = self.dev_mode, self.dev_serial
         text = self.mode_text(mode)
         if serial:
-            text += f"  ·  {serial}"
+            text += (f"  ·  📶 {serial}" if is_wifi_serial(serial) else f"  ·  {serial}")
         lvl = self.battery.get(serial) if serial else None
         color = None
         if lvl is not None and mode is not None:
@@ -4410,6 +4546,377 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         else:
             self.tlog(T("❌ 驅動安裝失敗，返回碼 {rc}", rc=r.returncode))
         return False
+
+    # ------------------------------------------------------------------ 無線 ADB
+    @staticmethod
+    def normalize_host(text):
+        """「192.168.1.23」→「192.168.1.23:5555」；去掉空白與前面的 adb connect"""
+        h = (text or "").strip()
+        h = re.sub(r"^(adb\s+)?connect\s+", "", h, flags=re.I).strip()
+        if not h:
+            return ""
+        if ":" not in h:
+            h += ":5555"
+        return h
+
+    def remember_host(self, host):
+        hosts = [h for h in (self.settings.get("wifi_hosts") or []) if h != host]
+        hosts.insert(0, host)
+        self.settings["wifi_hosts"] = hosts[:8]
+        self.settings["wifi_last"] = host
+        self.save_settings()
+        try:
+            self.wifi_host.configure(values=self.settings["wifi_hosts"])
+            self.wifi_host.set(host)
+        except Exception:
+            pass
+
+    def _adb_connect(self, host, quiet=False, timeout=20):
+        """在背景執行緒呼叫：adb connect，成功回傳 True"""
+        adb = self.get_tool_cmd("adb")
+        if not quiet:
+            self.tlog(f"❯ adb connect {host}")
+        try:
+            r = self.run_capture([adb, "connect", host], timeout=timeout)
+        except subprocess.TimeoutExpired:
+            r = None
+        except FileNotFoundError:
+            self.tlog(T("❌ 找不到 adb，請先點擊「⬇️ ADB」按鈕下載。"))
+            return False
+        out = (self.proc_output(r) if r is not None else "").strip()
+        ok = r is not None and ("connected to" in out or "already connected" in out) and "failed" not in out.lower()
+        if ok:
+            self._wifi_active = host  # 斷線時 wifi_keepalive 會自動重連這個位址
+            if getattr(self, "_wifi_lost", False):
+                self._wifi_lost = False
+                self.tlog(T("📶 已重新連上 {h}", h=host))
+            self.preferred_serial = host  # 同時也插著 USB 時，優先操作這個無線連線
+            self.ui(self.remember_host, host)
+            self.tlog(T("✅ 已用無線連上 {h}", h=host))
+            if getattr(self, "_dev_event", None):
+                self._dev_event.set()
+        elif not quiet:
+            if out:
+                self.tlog(out)
+            self.tlog(T("❌ 無法連到 {h}。請確認：\n"
+                        "  1. 手機和電腦在同一個 Wi-Fi（不能一個用行動網路）\n"
+                        "  2. 手機已開啟「無線偵錯」，或先用 USB 按「📡 用 USB 開啟無線並連線」開啟 5555 埠\n"
+                        "  3. Android 11 以上的「無線偵錯」埠號每次會變，請看手機畫面上的 IP:埠號\n"
+                        "  4. 第一次連線要在手機上按「允許」；新手機可能要先「🔐 配對碼配對」", h=host))
+        return ok
+
+    def wifi_connect(self):
+        host = self.normalize_host(self.wifi_host.get())
+        if not host:
+            messagebox.showwarning(T("缺少 IP"), T("請輸入手機的 IP，例如 192.168.1.23:5555"))
+            return
+        self.wifi_host.set(host)
+        threading.Thread(target=self._adb_connect, args=(host,), daemon=True).start()
+
+    def wifi_disconnect(self):
+        host = self.normalize_host(self.wifi_host.get())
+        adb = self.get_tool_cmd("adb")
+
+        def task():
+            cmd = [adb, "disconnect"] + ([host] if host else [])
+            self.tlog("❯ " + " ".join(["adb"] + cmd[1:]))
+            try:
+                out = self.proc_output(self.run_capture(cmd, timeout=15)).strip()
+                self.tlog(out or T("✅ 已中斷"))
+            except Exception as e:
+                self.tlog(T("❌ 發生例外錯誤: {e}", e=e))
+            if self.preferred_serial == host:
+                self.preferred_serial = None
+            if not host or getattr(self, "_wifi_active", None) == host:
+                self._wifi_active, self._wifi_lost = None, False  # 使用者主動中斷：不再自動重連
+            if getattr(self, "_dev_event", None):
+                self._dev_event.set()
+        threading.Thread(target=task, daemon=True).start()
+
+    def wifi_enable_from_usb(self):
+        """USB 連著時：抓 wlan IP → adb tcpip 5555 → adb connect IP:5555"""
+        if self.dev_mode != "adb" or not self.dev_serial:
+            messagebox.showinfo(T("需要 USB 連線"), T("請先用 USB 線連接手機，並開機到系統（狀態列顯示「系統 (ADB)」）再按一次。"))
+            return
+        if ":" in self.dev_serial:
+            messagebox.showinfo(T("已是無線連線"), T("目前已經是用無線連線（{s}）。", s=self.dev_serial))
+            return
+        serial = self.dev_serial
+        adb = self.get_tool_cmd("adb")
+
+        def task():
+            self.tlog(T("\n=== 用 USB 開啟無線 ADB ==="))
+            out = self.proc_output(self.run_capture(
+                [adb, "-s", serial, "shell", "ip -f inet addr show wlan0; ip route"], timeout=15))
+            ips = [m for m in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", out) + re.findall(r"src (\d+\.\d+\.\d+\.\d+)", out)
+                   if not m.startswith("127.")]
+            if not ips:
+                self.tlog(T("❌ 抓不到手機的 Wi-Fi IP：請確認手機已連上 Wi-Fi（行動網路不行）。"))
+                return
+            ip = ips[0]
+            self.tlog(T("📶 手機 Wi-Fi IP：{ip}", ip=ip))
+            self.tlog(f"❯ adb -s {serial} tcpip 5555")
+            self.tlog(self.proc_output(self.run_capture([adb, "-s", serial, "tcpip", "5555"], timeout=20)).strip())
+            time.sleep(2.5)  # 手機上的 adbd 重新啟動需要一點時間
+            for _ in range(3):
+                if self._adb_connect(f"{ip}:5555", quiet=_ < 2):
+                    self.tlog(T("💡 現在可以拔掉 USB 線了；手機重開機後要重新用 USB 開啟一次（Android 11 以上也可用無線偵錯配對）。"))
+                    return
+                time.sleep(2)
+        threading.Thread(target=task, daemon=True).start()
+
+    def wifi_pair(self, prefill=None):
+        """Android 11+ 無線偵錯配對：adb pair IP:埠號 配對碼，成功後再連線"""
+        from tkinter import simpledialog
+        addr = prefill or simpledialog.askstring(
+            T("配對碼配對"),
+            T("在手機：設定 → 開發人員選項 → 無線偵錯 → 「使用配對碼配對裝置」\n\n請輸入彈窗上的「IP 位址和通訊埠」（例如 192.168.1.23:37155）："),
+            parent=self)
+        addr = (addr or "").strip()
+        if not addr:
+            return
+        if ":" not in addr:
+            messagebox.showwarning(T("格式不對"), T("配對要包含埠號，例如 192.168.1.23:37155（看手機配對畫面上的數字）。"))
+            return
+        code = simpledialog.askstring(T("配對碼配對"), T("請輸入手機上顯示的 6 位數配對碼："), parent=self)
+        code = re.sub(r"\D", "", code or "")
+        if not code:
+            return
+        adb = self.get_tool_cmd("adb")
+        ip = addr.split(":")[0]
+
+        def task():
+            self.tlog(f"❯ adb pair {addr} ******")
+            try:
+                out = self.proc_output(self.run_capture([adb, "pair", addr, code], timeout=30)).strip()
+            except Exception as e:
+                out = str(e)
+            self.tlog(out)
+            if "Successfully paired" not in out:
+                self.tlog(T("❌ 配對失敗：配對碼約 1 分鐘就會失效，埠號也每次不同，請在手機上重新產生後再試。"))
+                return
+            self.tlog(T("✅ 配對成功"))
+            # 配對後手機會用 mDNS 公告連線用的埠號，先試著自動找到並連線
+            for _ in range(5):
+                time.sleep(1.5)
+                try:
+                    out = self.proc_output(self.run_capture([adb, "mdns", "services"], timeout=8))
+                except Exception:
+                    out = ""
+                m = re.search(r"_adb-tls-connect\S*\s+(" + re.escape(ip) + r":\d+)", out)
+                if m:
+                    self.ui(self.wifi_host.set, m.group(1))
+                    if self._adb_connect(m.group(1)):
+                        return
+                    break
+            self.tlog(T("👉 請輸入「無線偵錯」主畫面上的「IP 位址和通訊埠」（跟配對用的埠號不同）來連線。"))
+            self.ui(self.wifi_host.set, ip + ":")
+            self.ui(self.wifi_host._entry.focus_set)
+        threading.Thread(target=task, daemon=True).start()
+
+    def goto_wifi(self):
+        """狀態列「📶 無線」：切到裝置工具分頁、展開無線區塊、捲到那裡並把游標放進 IP 欄位"""
+        try:
+            self.tabs.set(T("🧰 裝置工具"))
+            self.on_tab_change()
+        except Exception:
+            pass
+        opener = getattr(self, "_section_openers", {}).get("wifi")
+        if opener:
+            opener()
+
+        def scroll():
+            try:
+                self.update_idletasks()
+                canvas = self.tools_scroll._parent_canvas
+                inner_h = max(1, self.tools_scroll.winfo_height())
+                canvas.yview_moveto(max(0.0, (self.wifi_section.winfo_y() - 8) / inner_h))
+                self.wifi_host._entry.focus_set()
+            except Exception:
+                pass
+        self.after(120, scroll)
+
+    def wifi_scan(self):
+        """搜尋區網內可無線連線的手機：先問 adb mDNS（Android 11+ 無線偵錯），再掃同網段的 5555 埠"""
+        self.btn_wifi_scan.configure(state="disabled", text=T("🔍 搜尋中…"))
+        for w in self.wifi_results.winfo_children():
+            w.destroy()
+        adb = self.get_tool_cmd("adb")
+
+        def task():
+            found = {}  # host → (說明, 是否需要配對)
+            try:
+                out = self.proc_output(self.run_capture([adb, "mdns", "services"], timeout=10))
+                for line in out.splitlines():
+                    m = re.search(r"^(\S+)\s+(_adb[\w.-]*)\s+(\d+\.\d+\.\d+\.\d+:\d+)", line.strip())
+                    if not m:
+                        continue
+                    name, svc, host = m.groups()
+                    if "pairing" in svc:
+                        found.setdefault(host, (T("等待配對（{n}）", n=name), True))
+                    else:
+                        found[host] = (T("無線偵錯（{n}）", n=name), False)
+            except Exception:
+                pass
+            for ip in scan_port_5555():
+                found.setdefault(f"{ip}:5555", (T("已開啟 5555 埠"), False))
+            self.ui(self._show_wifi_results, found)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _show_wifi_results(self, found):
+        self.btn_wifi_scan.configure(state="normal", text=T("🔍 自動搜尋區網內的手機"))
+        for w in self.wifi_results.winfo_children():
+            w.destroy()
+        if not found:
+            ctk.CTkLabel(self.wifi_results, text=T("沒找到可連線的手機。請確認手機和電腦在同一個 Wi-Fi，並已開啟「無線偵錯」，或先用 USB 按「📡 用 USB 開啟無線並連線」。"),
+                         text_color=C_MUTED, anchor="w", justify="left", wraplength=520).grid(row=0, column=0, sticky="w", padx=4)
+            self.log(T("📶 區網內沒找到可連線的手機"))
+            return
+        self.log(T("📶 找到 {n} 個可連線的位址，點一下就能連線", n=len(found)))
+        for i, (host, (desc, need_pair)) in enumerate(sorted(found.items())):
+            if need_pair:
+                cmd = lambda h=host: self.wifi_pair(prefill=h)
+                text = f"🔐 {host}  ·  {desc}  ·  " + T("點此配對")
+                color = ("#6366F1", "#4F46E5")
+            else:
+                cmd = lambda h=host: (self.wifi_host.set(h), self.wifi_connect())
+                text = f"🔗 {host}  ·  {desc}"
+                color = ("#0EA5E9", "#0284C7")
+            ctk.CTkButton(self.wifi_results, text=text, anchor="w", height=28, fg_color=color[0], hover_color=color[1],
+                          command=cmd).grid(row=i, column=0, sticky="ew", pady=2)
+
+    def wifi_qr_pair(self):
+        """Android 11+ QR code 配對：電腦顯示 WIFI:T:ADB;S:名稱;P:密碼;; 的 QR code，
+        手機掃描後會用 mDNS 公告 _adb-tls-pairing 服務（名稱就是 S），程式偵測到後自動 adb pair 並連線"""
+        try:
+            import qrcode
+        except ImportError:
+            messagebox.showwarning(T("QR code 配對"), T("找不到 QR code 元件，請改用「🔐 配對碼配對」。"))
+            return
+        import secrets
+        import string
+        name = "flasher-" + secrets.token_hex(3)
+        pw = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
+        qr = qrcode.QRCode(border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+        qr.add_data(f"WIFI:T:ADB;S:{name};P:{pw};;")
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+
+        win = ctk.CTkToplevel(self)
+        win.title(T("QR code 配對"))
+        win.transient(self)
+        win.resizable(False, False)
+        ctk.CTkLabel(win, text=T("在手機：設定 → 開發人員選項 → 無線偵錯 → 「使用 QR code 配對裝置」，\n用手機掃描下面的 QR code（手機和電腦要在同一個 Wi-Fi）。"),
+                     justify="left", anchor="w").pack(padx=18, pady=(16, 8), fill="x")
+        try:  # tk.Canvas 用實際像素，依 Windows 縮放比例放大，讓 QR code 在高解析度螢幕也夠大好掃
+            sc = ctk.ScalingTracker.get_window_scaling(self) or 1.0
+        except Exception:
+            sc = 1.0
+        cell = max(6, round(9 * sc))
+        size = len(matrix) * cell
+        cv = tk.Canvas(win, width=size, height=size, bg="white", highlightthickness=0)
+        for y, row in enumerate(matrix):
+            for x, on in enumerate(row):
+                if on:
+                    cv.create_rectangle(x * cell, y * cell, (x + 1) * cell, (y + 1) * cell, fill="black", width=0)
+        cv.pack(padx=18, pady=4)
+        status = ctk.CTkLabel(win, text=T("⏳ 等待手機掃描…"), text_color=C_MUTED, justify="left", wraplength=420)
+        status.pack(padx=18, pady=(8, 4))
+        stop = threading.Event()
+        ctk.CTkButton(win, text=T("取消"), width=90, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=lambda: (stop.set(), win.destroy())).pack(pady=(4, 16))
+        win.protocol("WM_DELETE_WINDOW", lambda: (stop.set(), win.destroy()))
+        win.after(150, win.lift)
+        adb = self.get_tool_cmd("adb")
+
+        def set_status(text, color=None):
+            def f():
+                try:
+                    status.configure(text=text, **({"text_color": color} if color else {}))
+                except Exception:
+                    pass
+            self.ui(f)
+
+        def mdns():
+            try:
+                return self.proc_output(self.run_capture([adb, "mdns", "services"], timeout=8))
+            except Exception:
+                return ""
+
+        def task():
+            self.tlog(T("📷 QR code 配對：等待手機掃描（{n}）…", n=name))
+            deadline = time.time() + 180
+            host = None
+            while not stop.is_set() and time.time() < deadline:
+                m = re.search(re.escape(name) + r"\S*\s+_adb-tls-pairing\S*\s+(\d+\.\d+\.\d+\.\d+:\d+)", mdns())
+                if m:
+                    host = m.group(1)
+                    break
+                time.sleep(1)
+            if stop.is_set():
+                self.tlog(T("⏹ 已取消 QR code 配對"))
+                return
+            if not host:
+                set_status(T("❌ 3 分鐘內沒偵測到手機掃描。可能是網路擋了 mDNS（公司／訪客網路、AP 隔離），請改用「🔐 配對碼配對」。"), "#E5484D")
+                self.tlog(T("❌ QR code 配對逾時，沒偵測到手機"))
+                return
+            set_status(T("🔐 手機已掃描（{h}），配對中…", h=host))
+            self.tlog(f"❯ adb pair {host} ******")
+            try:
+                out = self.proc_output(self.run_capture([adb, "pair", host, pw], timeout=30)).strip()
+            except Exception as e:
+                out = str(e)
+            self.tlog(out)
+            if "Successfully paired" not in out:
+                set_status(T("❌ 配對失敗，請關閉視窗再試一次，或改用「🔐 配對碼配對」。"), "#E5484D")
+                return
+            ip = host.split(":")[0]
+            set_status(T("✅ 配對成功，正在連線…"), "#2E9E5B")
+            for _ in range(8):
+                m = re.search(r"_adb-tls-connect\S*\s+(" + re.escape(ip) + r":\d+)", mdns())
+                if m:
+                    self.ui(self.wifi_host.set, m.group(1))
+                    if self._adb_connect(m.group(1)):
+                        set_status(T("✅ 已連線 {h}", h=m.group(1)), "#2E9E5B")
+                        self.ui(lambda: win.after(1500, win.destroy))
+                        return
+                    break
+                time.sleep(1.5)
+            set_status(T("✅ 配對成功，但沒找到連線埠號：請在「無線偵錯」主畫面看「IP 位址和通訊埠」，輸入到 IP 欄位後按連線。"), "#D98E04")
+            self.ui(self.wifi_host.set, ip + ":")
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def wifi_keepalive(self):
+        """每 10 秒檢查：之前用無線連上的手機不見了就悄悄重連（直到使用者按「中斷」）"""
+        self.after(10000, self.wifi_keepalive)
+        host = getattr(self, "_wifi_active", None)
+        if not host or not self.wifi_keep.get() or self.is_busy() or getattr(self, "_wifi_retrying", False):
+            return
+        present = any(sr == host and st == "device" for sr, st in (getattr(self, "_adb_devs", None) or []))
+        if present:
+            if getattr(self, "_wifi_lost", False):
+                self._wifi_lost = False
+                self.log(T("📶 已重新連上 {h}", h=host))
+            return
+        if not getattr(self, "_wifi_lost", False):
+            self._wifi_lost = True
+            self.log(T("📶 無線連線 {h} 中斷，背景自動重連中…（按「⛔ 中斷」可停止）", h=host))
+        self._wifi_retrying = True
+
+        def task():
+            try:
+                self._adb_connect(host, quiet=True, timeout=8)
+            finally:
+                self._wifi_retrying = False
+        threading.Thread(target=task, daemon=True).start()
+
+    def wifi_auto_reconnect(self):
+        host = self.settings.get("wifi_last")
+        if self.settings.get("wifi_auto") and host:
+            self.log(T("📶 自動重新連線上次的無線 IP：{h}", h=host))
+            threading.Thread(target=self._adb_connect, args=(host,), daemon=True).start()
 
     def check_adb(self):
         adb = self.get_tool_cmd("adb")
@@ -7043,6 +7550,70 @@ Tips:
   You can drag img / zip / apk files onto the window to fill the matching field"""
 
 EN = {
+    '📷 QR code 配對（Android 11+）': '📷 Pair with QR code (Android 11+)',
+    'QR code 配對': 'Pair with QR code',
+    '不用 USB 線也不用打字：電腦顯示 QR code，手機在「無線偵錯 → 使用 QR code 配對裝置」掃描，自動配對並連線': 'No cable, no typing: the PC shows a QR code; scan it on the phone under Wireless debugging → Pair device with QR code to pair and connect automatically',
+    '⏳ 等待手機掃描…': '⏳ Waiting for the phone to scan…',
+    '📷 QR code 配對：等待手機掃描（{n}）…': '📷 QR pairing: waiting for the phone to scan ({n})…',
+    '🔐 手機已掃描（{h}），配對中…': '🔐 Scanned by the phone ({h}), pairing…',
+    '✅ 配對成功，正在連線…': '✅ Paired, connecting…',
+    '✅ 配對成功，但沒找到連線埠號：請在「無線偵錯」主畫面看「IP 位址和通訊埠」，輸入到 IP 欄位後按連線。': '✅ Paired, but the connection port was not found. Check "IP address & port" on the Wireless debugging screen, enter it in the IP field and press Connect.',
+    '找不到 QR code 元件，請改用「🔐 配對碼配對」。': 'The QR code component is missing; please use "🔐 Pair with code" instead.',
+    '⏹ 已取消 QR code 配對': '⏹ QR code pairing cancelled',
+    '❌ 3 分鐘內沒偵測到手機掃描。可能是網路擋了 mDNS（公司／訪客網路、AP 隔離），請改用「🔐 配對碼配對」。': '❌ No scan detected within 3 minutes. The network may block mDNS (office / guest network, AP isolation); use "🔐 Pair with code" instead.',
+    '❌ QR code 配對逾時，沒偵測到手機': '❌ QR code pairing timed out; no phone detected',
+    '❌ 配對失敗，請關閉視窗再試一次，或改用「🔐 配對碼配對」。': '❌ Pairing failed. Close the window and try again, or use "🔐 Pair with code".',
+    '在手機：設定 → 開發人員選項 → 無線偵錯 → 「使用 QR code 配對裝置」，\n用手機掃描下面的 QR code（手機和電腦要在同一個 Wi-Fi）。': 'On the phone: Settings → Developer options → Wireless debugging → "Pair device with QR code",\nthen scan the QR code below (phone and PC must be on the same Wi-Fi).',
+    '✅ 已連線 {h}': '✅ Connected to {h}',
+    '用 IP 無線連線手機（跳到「裝置工具 → 無線 ADB」）': 'Connect the phone over Wi-Fi by IP (jumps to Device tools → Wireless ADB)',
+    '🔍 自動搜尋區網內的手機': '🔍 Find phones on the local network',
+    '無線連線中斷（手機螢幕關閉、Wi-Fi 短暫斷線）時，每 10 秒自動重新連線，直到按「⛔ 中斷」為止': 'When the wireless connection drops (screen off, brief Wi-Fi loss), reconnect every 10 seconds until you press "⛔ Disconnect"',
+    '📶 找到 {n} 個可連線的位址，點一下就能連線': '📶 Found {n} address(es); click one to connect',
+    '📶 無線': '📶 Wi-Fi',
+    '用 mDNS 找出開著「無線偵錯」的手機，並掃描同網段開著 5555 埠的手機，找到後點一下就連線': 'Finds phones with Wireless debugging on (mDNS) and phones with port 5555 open on the same subnet; click one to connect',
+    '斷線時自動重連': 'Reconnect automatically',
+    '✅ 配對成功': '✅ Paired',
+    '👉 請輸入「無線偵錯」主畫面上的「IP 位址和通訊埠」（跟配對用的埠號不同）來連線。': '👉 Enter the "IP address & port" from the main Wireless debugging screen (different from the pairing port) to connect.',
+    '🔍 搜尋中…': '🔍 Searching…',
+    '📶 區網內沒找到可連線的手機': '📶 No connectable phone found on the local network',
+    '📶 無線連線 {h} 中斷，背景自動重連中…（按「⛔ 中斷」可停止）': '📶 Wireless connection {h} lost; reconnecting in the background… (press "⛔ Disconnect" to stop)',
+    '📶 已重新連上 {h}': '📶 Reconnected to {h}',
+    '點此配對': 'click to pair',
+    '已開啟 5555 埠': 'port 5555 open',
+    '無線偵錯（{n}）': 'Wireless debugging ({n})',
+    '沒找到可連線的手機。請確認手機和電腦在同一個 Wi-Fi，並已開啟「無線偵錯」，或先用 USB 按「📡 用 USB 開啟無線並連線」。': 'No connectable phone found. Make sure the phone and PC are on the same Wi-Fi and Wireless debugging is on, or first use "📡 Enable wireless over USB and connect".',
+    '等待配對（{n}）': 'waiting for pairing ({n})',
+    '📶 無線 ADB（用 IP 連線）': '📶 Wireless ADB (connect by IP)',
+    '輸入手機的 IP（可加 :埠號，沒寫預設 5555），按 Enter 或「連線」。下拉可選之前連過的 IP': 'Enter the phone IP (optionally :port, default 5555) and press Enter or Connect. The drop-down lists IPs used before',
+    '用 adb connect 連到這個 IP（手機和電腦要在同一個 Wi-Fi）': 'Connect to this IP with adb connect (phone and PC must be on the same Wi-Fi)',
+    '中斷這個 IP 的無線連線（欄位空白時中斷全部）': 'Disconnect this IP (disconnects all when the field is empty)',
+    '📡 用 USB 開啟無線並連線': '📡 Enable wireless over USB and connect',
+    '🔐 配對碼配對（Android 11+）': '🔐 Pair with code (Android 11+)',
+    '配對碼配對': 'Pair with code',
+    '在手機：設定 → 開發人員選項 → 無線偵錯 → 「使用配對碼配對裝置」\n\n請輸入彈窗上的「IP 位址和通訊埠」（例如 192.168.1.23:37155）：': 'On the phone: Settings → Developer options → Wireless debugging → "Pair device with pairing code"\n\nEnter the "IP address & port" shown in that dialog (e.g. 192.168.1.23:37155):',
+    '請輸入手機上顯示的 6 位數配對碼：': 'Enter the 6-digit pairing code shown on the phone:',
+    '🔗 連線': '🔗 Connect',
+    '⛔ 中斷': '⛔ Disconnect',
+    '手機先用 USB 連著（系統 ADB 模式）：自動抓手機 IP、開啟 5555 埠並連線，之後就能拔掉 USB 線': 'With the phone on USB (Android, ADB mode): reads its IP, opens port 5555 and connects; then you can unplug the cable',
+    '不用 USB 線：在手機「開發人員選項 → 無線偵錯 → 使用配對碼配對裝置」，輸入畫面上的 IP:埠號與 6 位數配對碼': 'No cable needed: on the phone open Developer options → Wireless debugging → Pair device with pairing code, then enter the IP:port and 6-digit code',
+    '開啟程式時自動重新連線上次的 IP': 'Reconnect to the last IP when the app starts',
+    '✅ 已用無線連上 {h}': '✅ Connected wirelessly to {h}',
+    '缺少 IP': 'IP missing',
+    '請輸入手機的 IP，例如 192.168.1.23:5555': 'Enter the phone IP, e.g. 192.168.1.23:5555',
+    '需要 USB 連線': 'USB connection needed',
+    '請先用 USB 線連接手機，並開機到系統（狀態列顯示「系統 (ADB)」）再按一次。': 'Connect the phone with a USB cable and boot into Android (the status bar shows "System (ADB)"), then press again.',
+    '已是無線連線': 'Already wireless',
+    '目前已經是用無線連線（{s}）。': 'Already connected wirelessly ({s}).',
+    '\n=== 用 USB 開啟無線 ADB ===': '\n=== Enable wireless ADB over USB ===',
+    '📶 手機 Wi-Fi IP：{ip}': '📶 Phone Wi-Fi IP: {ip}',
+    '格式不對': 'Wrong format',
+    '配對要包含埠號，例如 192.168.1.23:37155（看手機配對畫面上的數字）。': 'Pairing needs the port too, e.g. 192.168.1.23:37155 (see the pairing dialog on the phone).',
+    '📶 自動重新連線上次的無線 IP：{h}': '📶 Reconnecting to the last wireless IP: {h}',
+    '❌ 無法連到 {h}。請確認：\n  1. 手機和電腦在同一個 Wi-Fi（不能一個用行動網路）\n  2. 手機已開啟「無線偵錯」，或先用 USB 按「📡 用 USB 開啟無線並連線」開啟 5555 埠\n  3. Android 11 以上的「無線偵錯」埠號每次會變，請看手機畫面上的 IP:埠號\n  4. 第一次連線要在手機上按「允許」；新手機可能要先「🔐 配對碼配對」': '❌ Could not connect to {h}. Check that:\n  1. Phone and PC are on the same Wi-Fi (not mobile data)\n  2. Wireless debugging is on, or open port 5555 first with "📡 Enable wireless over USB and connect"\n  3. On Android 11+ the wireless debugging port changes each time; use the IP:port shown on the phone\n  4. Tap "Allow" on the phone the first time; new phones may need "🔐 Pair with code" first',
+    '❌ 抓不到手機的 Wi-Fi IP：請確認手機已連上 Wi-Fi（行動網路不行）。': '❌ Could not read the phone Wi-Fi IP. Make sure the phone is on Wi-Fi (mobile data will not work).',
+    '❌ 配對失敗：配對碼約 1 分鐘就會失效，埠號也每次不同，請在手機上重新產生後再試。': '❌ Pairing failed. The code expires after about a minute and the port changes each time; generate a new one on the phone and try again.',
+    '✅ 已中斷': '✅ Disconnected',
+    '💡 現在可以拔掉 USB 線了；手機重開機後要重新用 USB 開啟一次（Android 11 以上也可用無線偵錯配對）。': '💡 You can unplug the USB cable now. After the phone reboots, enable it over USB again (or pair via Wireless debugging on Android 11+).',
     '輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史，Tab 補全）': 'Type a command, e.g. adb devices, fastboot getvar all (help for usage, ↑↓ history, Tab to complete)',
     '請依序檢查：\n\n1. 手機在系統畫面時：設定 → 關於手機 → 連點「版本號碼」7 次開啟開發人員選項，再到開發人員選項開啟「USB 偵錯」。\n2. 接上電腦後，手機會跳出「允許 USB 偵錯嗎？」，請勾選「一律允許」再按允許。\n3. 下拉通知列，把 USB 用途改成「檔案傳輸」，不要用「僅充電」。\n4. 換一條傳輸線（很多線只能充電），並改插電腦背面的 USB 孔，避開 USB Hub。\n5. 手機在 Fastboot／Recovery 模式卻偵測不到：多半是 Windows 缺驅動，按下面「檢查 USB 驅動」。\n6. 還是不行：按「匯出診斷報告」，把檔案傳給開發者。': 'Check these in order:\n\n1. With the phone booted: Settings → About phone → tap "Build number" 7 times to enable Developer options, then turn on "USB debugging" there.\n2. After plugging in, the phone asks "Allow USB debugging?". Tick "Always allow" and tap Allow.\n3. Pull down the notification shade and set USB to "File transfer", not "Charging only".\n4. Try another cable (many only charge) and a USB port on the back of the PC, not a hub.\n5. Phone in Fastboot / Recovery but not detected: usually a missing Windows driver. Use "Check USB driver" below.\n6. Still stuck: use "Export diagnostic report" and send the file to the developer.',
     '上下拖曳調整日誌區大小，雙擊可最大化／還原': 'Drag up or down to resize the log; double-click to maximize / restore',
@@ -7313,7 +7884,7 @@ EN = {
     "✨ 自動最佳（{w}×{h}）": "✨ Best fit ({w}×{h})",
     "（螢幕放不下，會自動縮小）": " (too big for this screen, will shrink)",
     "⛶ 最大化視窗": "⛶ Maximize window",
-    "↩ 還原預設（實際 {w}×{h}）": "↩ Restore default (actual {w}×{h})",
+    "↩ 還原預設（依螢幕比例 {w}×{h}）": "↩ Restore default (scaled to screen, {w}×{h})",
     " · 螢幕 {w}×{h}": " · Screen {w}×{h}",
     " · 縮放 {p}%": " · Scale {p}%",
     "找不到可以解壓縮的工具": "No tool found to extract the archive",
