@@ -3,6 +3,11 @@ name: Android 截圖
 # 在 Android 模擬器上執行手機版並自動截圖，存到 docs/mobile/（給 README 用）
 on:
   workflow_dispatch:
+    inputs:
+      test_update:
+        description: "測試自動升級（用舊版本號編譯，檢查是否偵測到 GitHub 上的新版）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -31,7 +36,7 @@ jobs:
 
       - name: 編譯 APK
         working-directory: android
-        run: gradle assembleRelease -PappVersionName=$(cat VERSION)
+        run: gradle assembleRelease -PappVersionName=${{ inputs.test_update && '0.0.1' || '$(cat VERSION)' }}
 
       - name: 模擬器截圖
         uses: reactivecircus/android-emulator-runner@v2
@@ -42,12 +47,20 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: python3 android/tools/shots.py docs/mobile android/app/build/outputs/apk/release/app-release.apk
+          script: python3 android/tools/${{ inputs.test_update && 'update_test.py' || 'shots.py' }} docs/mobile android/app/build/outputs/apk/release/app-release.apk
 
       - name: 提交截圖
+        if: ${{ !inputs.test_update }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/mobile
           git commit -m "手機版截圖（自動產生）" || echo "沒有變更"
           git push
+
+      - name: 上傳測試截圖
+        if: ${{ inputs.test_update }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-test
+          path: docs/mobile/update-*.png
