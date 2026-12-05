@@ -105,7 +105,12 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         stream.openInputStream().use { input ->
             val buf = ByteArray(64 * 1024)
             while (true) {
-                val n = input.read(buf)
+                val n = try {
+                    input.read(buf)
+                } catch (e: java.io.IOException) {
+                    // libadb 在對方送完資料、關閉 stream 時會丟「Stream closed.」，這其實就是讀到結尾
+                    if (stream.isClosed) -1 else throw e
+                }
                 if (n < 0) break
                 out.write(buf, 0, n)
             }
