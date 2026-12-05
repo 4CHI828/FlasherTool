@@ -1,0 +1,131 @@
+package com.chi828.flasher
+
+import android.content.Context
+import android.os.Build
+import android.sun.misc.BASE64Encoder
+import android.sun.security.provider.X509Factory
+import android.sun.security.x509.AlgorithmId
+import android.sun.security.x509.CertificateAlgorithmId
+import android.sun.security.x509.CertificateExtensions
+import android.sun.security.x509.CertificateIssuerName
+import android.sun.security.x509.CertificateSerialNumber
+import android.sun.security.x509.CertificateSubjectName
+import android.sun.security.x509.CertificateValidity
+import android.sun.security.x509.CertificateVersion
+import android.sun.security.x509.CertificateX509Key
+import android.sun.security.x509.KeyIdentifier
+import android.sun.security.x509.PrivateKeyUsageExtension
+import android.sun.security.x509.SubjectKeyIdentifierExtension
+import android.sun.security.x509.X500Name
+import android.sun.security.x509.X509CertImpl
+import android.sun.security.x509.X509CertInfo
+import io.github.muntashirakon.adb.AbsAdbConnectionManager
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.cert.Certificate
+import java.security.cert.CertificateFactory
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Date
+import java.util.Random
+import java.util.concurrent.TimeUnit
+
+/**
+ * 跟另一支手機的 adbd 溝通（Wi-Fi）。金鑰與憑證第一次產生後存在 App 私有資料夾，
+ * 之後連線就用同一組，對方手機按過「一律允許」或配對過一次就不用再確認。
+ */
+class AdbManager private constructor(context: Context) : AbsAdbConnectionManager() {
+
+    private val mKey: PrivateKey
+    private val mCert: Certificate
+
+    init {
+        setApi(Build.VERSION.SDK_INT)
+        setTimeout(15, TimeUnit.SECONDS)
+        val keyFile = File(context.filesDir, "adb_private.key")
+        val certFile = File(context.filesDir, "adb_cert.pem")
+        if (keyFile.exists() && certFile.exists()) {
+            val kf = KeyFactory.getInstance("RSA")
+            mKey = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
+            mCert = FileInputStream(certFile).use { CertificateFactory.getInstance("X.509").generateCertificate(it) }
+        } else {
+            val gen = KeyPairGenerator.getInstance("RSA")
+            gen.initialize(2048, SecureRandom())
+            val pair = gen.generateKeyPair()
+            mKey = pair.private
+            val publicKey = pair.public
+            val algorithm = "SHA512withRSA"
+            val notBefore = Date()
+            val notAfter = Date(System.currentTimeMillis() + 10L * 365 * 86400000L)
+            val ext = CertificateExtensions()
+            ext.set("SubjectKeyIdentifier", SubjectKeyIdentifierExtension(KeyIdentifier(publicKey).identifier))
+            ext.set("PrivateKeyUsage", PrivateKeyUsageExtension(notBefore, notAfter))
+            val name = X500Name("CN=FlasherTool Mobile")
+            val info = X509CertInfo()
+            info.set("version", CertificateVersion(2))
+            info.set("serialNumber", CertificateSerialNumber(Random().nextInt() and Int.MAX_VALUE))
+            info.set("algorithmID", CertificateAlgorithmId(AlgorithmId.get(algorithm)))
+            info.set("subject", CertificateSubjectName(name))
+            info.set("key", CertificateX509Key(publicKey))
+            info.set("validity", CertificateValidity(notBefore, notAfter))
+            info.set("issuer", CertificateIssuerName(name))
+            info.set("extensions", ext)
+            val cert = X509CertImpl(info)
+            cert.sign(mKey, algorithm)
+            mCert = cert
+            FileOutputStream(keyFile).use { it.write(mKey.encoded) }
+            FileOutputStream(certFile).use { os ->
+                os.write(X509Factory.BEGIN_CERT.toByteArray())
+                os.write('\n'.code)
+                BASE64Encoder().encode(mCert.encoded, os)
+                os.write('\n'.code)
+                os.write(X509Factory.END_CERT.toByteArray())
+            }
+        }
+    }
+
+    override fun getPrivateKey(): PrivateKey = mKey
+    override fun getCertificate(): Certificate = mCert
+    override fun getDeviceName(): String = "FlasherTool-Mobile"
+
+    /** 執行 shell 指令，回傳完整輸出（stdout＋stderr） */
+    fun shell(cmd: String): String = String(readAll("shell:$cmd"), Charsets.UTF_8)
+
+    /** 執行指令並取得原始位元組（例如 screencap -p 的 PNG） */
+    fun exec(cmd: String): ByteArray = readAll("exec:$cmd")
+
+    private fun readAll(dest: String): ByteArray {
+        val stream = openStream(dest)
+        val out = ByteArrayOutputStream()
+        stream.openInputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+            }
+        }
+        try { stream.close() } catch (_: Exception) {}
+        return out.toByteArray()
+    }
+
+    /** 送出不需要讀回結果的服務（reboot:、tcpip: 等），送出後連線通常會中斷 */
+    fun fire(dest: String): String {
+        return try {
+            String(readAll(dest), Charsets.UTF_8)
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    companion object {
+        @Volatile private var instance: AdbManager? = null
+        fun get(context: Context): AdbManager =
+            instance ?: synchronized(this) { instance ?: AdbManager(context.applicationContext).also { instance = it } }
+    }
+}

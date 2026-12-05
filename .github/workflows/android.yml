@@ -1,0 +1,95 @@
+name: Build Android APK
+
+# 手機版（android/ 資料夾）：
+# - 推到 android-dev 分支：只編譯，產生測試用 APK（Actions 的 Artifacts）
+# - 手動執行並勾選 release：編譯並發布到 GitHub Releases（標籤 android-v版本號）
+on:
+  push:
+    branches: [android-dev, main]
+    paths: ["android/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "發布到 GitHub Releases"
+        type: boolean
+        default: false
+      version:
+        description: "版本號（例如 0.1.0）"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: 決定版本號
+        id: ver
+        shell: bash
+        run: |
+          v="${{ github.event.inputs.version }}"
+          if [ -z "$v" ]; then v=$(cat android/VERSION 2>/dev/null || echo 0.1.0); fi
+          IFS=. read -r a b c <<< "$v"
+          code=$(( a * 10000 + b * 100 + c ))
+          echo "name=$v" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "版本 $v（versionCode $code）"
+
+      - name: 還原簽章金鑰
+        shell: bash
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "已載入正式簽章"
+          else
+            echo "::warning::沒有設定 ANDROID_KEYSTORE_B64，改用 debug 簽章（之後換正式簽章需要先移除舊版再安裝）"
+          fi
+
+      - name: 編譯 APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: gradle assembleRelease --stacktrace -PappVersionName=${{ steps.ver.outputs.name }} -PappVersionCode=${{ steps.ver.outputs.code }}
+
+      - name: 整理檔案
+        id: apk
+        shell: bash
+        run: |
+          f="FlasherTool-Mobile-v${{ steps.ver.outputs.name }}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$f"
+          echo "file=$f" >> "$GITHUB_OUTPUT"
+          sha256sum "$f"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlasherTool-Mobile-v${{ steps.ver.outputs.name }}
+          path: ${{ steps.apk.outputs.file }}
+
+      - name: 發布到 GitHub Releases
+        if: github.event_name == 'workflow_dispatch' && github.event.inputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          tag="android-v${{ steps.ver.outputs.name }}"
+          notes="android/release-notes/v${{ steps.ver.outputs.name }}.md"
+          [ -f "$notes" ] || echo "刷機小幫手 手機版 v${{ steps.ver.outputs.name }}" > "$notes"
+          gh release create "$tag" "${{ steps.apk.outputs.file }}" --title "手機版 v${{ steps.ver.outputs.name }}" --notes-file "$notes" --target "${{ github.sha }}" --latest=false
