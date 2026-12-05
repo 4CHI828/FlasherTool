@@ -121,7 +121,9 @@ shot("05-command")
 
 # 診斷：印出 App 的執行緒狀態與 logcat，找卡住的地方
 pid = adb("shell", "pidof", PKG).strip()
-adb("logcat", "-d", "-v", "brief", "*:W")
+lc = subprocess.run(["adb", "logcat", "-d", "-v", "brief"], capture_output=True).stdout.decode("utf-8", "replace")
+print("=== LOGCAT (app) ===")
+print("\n".join(l for l in lc.splitlines() if f"({pid})" in l or "System.err" in l or "AdbConnection" in l)[-15000:])
 if pid:
     adb("root")
     time.sleep(3)
