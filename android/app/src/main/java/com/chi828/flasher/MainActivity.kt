@@ -162,7 +162,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildConnectPage(): View {
         val col = column()
         col.addView(card {
-            infoText = TextView(this).apply { setTextColor(fg); textSize = 14f; text = "尚未連線" }
+            infoText = TextView(this@MainActivity).apply { setTextColor(fg); textSize = 14f; text = "尚未連線" }
             addView(infoText)
             addView(row(
                 button("🔄 重新讀取", "#475569") { readInfo() },
