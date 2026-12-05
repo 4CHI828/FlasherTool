@@ -19,7 +19,17 @@ def adb(*a, check=False, timeout=60):
     return out
 
 
+def dismiss_anr():
+    """模擬器偶爾跳出「Pixel Launcher isn't responding」，按 Wait 關掉"""
+    for n in nodes():
+        if "responding" in (n.get("text") or ""):
+            tap_text("Wait", "等待")
+            time.sleep(1)
+            return
+
+
 def shot(name):
+    dismiss_anr()
     time.sleep(1.5)
     with open(os.path.join(OUT, name + ".png"), "wb") as f:
         f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True).stdout)
@@ -97,8 +107,10 @@ adb("shell", "input", "keyevent", "82")
 adb("install", "-r", sys.argv[2] if len(sys.argv) > 2 else "app.apk", timeout=180)
 adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity")
 time.sleep(5)
+dismiss_anr()
 shot("01-start")
 
+dismiss_anr()
 type_into("IP:埠號", "127.0.0.1:5555")
 tap_text("🔗 連線")
 allow_debugging()
