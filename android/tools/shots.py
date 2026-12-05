@@ -1,0 +1,126 @@
+"""在 GitHub Actions 的 Android 模擬器上執行手機版，自動操作並截圖（docs/mobile/*.png）。
+模擬器同時當「對方手機」：App 透過 127.0.0.1:5555 用 Wi-Fi ADB 連回模擬器自己。"""
+import os
+import re
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "docs/mobile"
+os.makedirs(OUT, exist_ok=True)
+PKG = "com.chi828.flasher"
+
+
+def adb(*a, check=False, timeout=60):
+    r = subprocess.run(["adb", *a], capture_output=True, timeout=timeout)
+    out = (r.stdout or b"").decode("utf-8", "replace")
+    print("$ adb", " ".join(a), "→", out.strip()[:200])
+    return out
+
+
+def shot(name):
+    time.sleep(1.5)
+    with open(os.path.join(OUT, name + ".png"), "wb") as f:
+        f.write(subprocess.run(["adb", "exec-out", "screencap", "-p"], capture_output=True).stdout)
+    print("📸", name)
+
+
+def nodes():
+    adb("shell", "uiautomator", "dump", "/sdcard/ui.xml")
+    xml = adb("shell", "cat", "/sdcard/ui.xml")
+    try:
+        return list(ET.fromstring(xml[xml.find("<?xml"):] if "<?xml" in xml else xml).iter("node"))
+    except Exception as e:
+        print("UI dump failed", e)
+        return []
+
+
+def center(n):
+    x1, y1, x2, y2 = map(int, re.findall(r"\d+", n.get("bounds")))
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+
+def tap_text(*texts, attr="text"):
+    for n in nodes():
+        t = (n.get(attr) or "") + " " + (n.get("text") or "") + " " + (n.get("content-desc") or "")
+        if any(s in t for s in texts):
+            x, y = center(n)
+            adb("shell", "input", "tap", str(x), str(y))
+            time.sleep(1)
+            return True
+    print("找不到：", texts)
+    return False
+
+
+def type_into(hint_part, text):
+    for n in nodes():
+        if n.get("class", "").endswith("EditText") and hint_part in ((n.get("text") or "") + (n.get("hint") or "")):
+            x, y = center(n)
+            adb("shell", "input", "tap", str(x), str(y))
+            time.sleep(0.5)
+            adb("shell", "input", "text", text.replace(" ", "%s"))
+            adb("shell", "input", "keyevent", "111")  # 收起鍵盤（ESC）
+            return True
+    print("找不到輸入框：", hint_part)
+    return False
+
+
+def allow_debugging():
+    """對方（模擬器自己）跳出「允許 USB 偵錯嗎？」時勾選一律允許並按允許"""
+    for _ in range(6):
+        time.sleep(2)
+        ns = nodes()
+        if any("allow" in (n.get("text") or "").lower() or "允許" in (n.get("text") or "") for n in ns):
+            for n in ns:
+                if n.get("class", "").endswith("CheckBox") and n.get("checked") == "false":
+                    x, y = center(n)
+                    adb("shell", "input", "tap", str(x), str(y))
+            for n in ns:
+                t = (n.get("text") or "")
+                if t.lower() in ("allow", "允許") or n.get("resource-id", "").endswith("button1"):
+                    x, y = center(n)
+                    adb("shell", "input", "tap", str(x), str(y))
+                    print("已按允許")
+                    return True
+    return False
+
+
+# 讓模擬器的 adbd 同時聽 5555 埠（給 App 用 Wi-Fi ADB 連回自己）
+adb("root")
+time.sleep(4)
+adb("wait-for-device")
+adb("shell", "setprop", "service.adb.tcp.port", "5555")
+subprocess.Popen(["adb", "shell", "stop adbd; start adbd"])
+time.sleep(8)
+adb("wait-for-device", timeout=120)
+adb("shell", "settings", "put", "system", "screen_off_timeout", "1800000")
+adb("shell", "input", "keyevent", "82")
+
+adb("install", "-r", sys.argv[2] if len(sys.argv) > 2 else "app.apk", timeout=180)
+adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity")
+time.sleep(5)
+shot("01-start")
+
+type_into("IP:埠號", "127.0.0.1:5555")
+tap_text("🔗 連線")
+allow_debugging()
+time.sleep(6)
+shot("02-connected")
+
+tap_text("工具")
+time.sleep(1)
+tap_text("擷取畫面")
+time.sleep(6)
+shot("03-tools")
+
+tap_text("App")
+time.sleep(8)
+shot("04-apps")
+
+tap_text("指令")
+time.sleep(1)
+tap_text("機型　getprop")
+time.sleep(4)
+shot("05-command")
+print("done")
