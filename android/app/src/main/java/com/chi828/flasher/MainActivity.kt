@@ -74,6 +74,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cmdEdit: EditText
 
     private var connectedHost: String? = null
+    private var usbBulk: UsbBulk? = null          // OTG 線連著時的 USB 傳輸
+    private var fastboot: Fastboot? = null        // 對方在 Bootloader（Fastboot）模式時
+    private lateinit var fbInfo: TextView
+    private lateinit var flashProgress: android.widget.ProgressBar
+    private lateinit var flashStatus: TextView
+    private var pickAction: ((android.net.Uri) -> Unit)? = null
+    private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
+        val act = pickAction
+        pickAction = null
+        if (uri != null && act != null) act(uri)
+    }
     private var lastShot: ByteArray? = null
     private var packages: List<Pair<String, Boolean>> = emptyList()  // (套件名稱, 是否已停用)
     private var appMode = "-3"
@@ -107,17 +118,17 @@ class MainActivity : AppCompatActivity() {
         root.addView(statusText)
 
         val tabs = TabLayout(this)
-        listOf("📶 連線", "🧰 工具", "📦 App", "⌨️ 指令").forEach { tabs.addTab(tabs.newTab().setText(it)) }
+        listOf("📶 連線", "⚡ 刷機", "🧰 工具", "📦 App", "⌨️ 指令").forEach { tabs.addTab(tabs.newTab().setText(it)) }
         root.addView(tabs)
 
         pages = FrameLayout(this)
         root.addView(pages, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 6f))
-        val pageViews = listOf(buildConnectPage(), buildToolsPage(), buildAppsPage(), buildCmdPage())
+        val pageViews = listOf(buildConnectPage(), buildFlashPage(), buildToolsPage(), buildAppsPage(), buildCmdPage())
         pageViews.forEachIndexed { i, v -> v.visibility = if (i == 0) View.VISIBLE else View.GONE; pages.addView(v) }
         tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
                 pageViews.forEachIndexed { i, v -> v.visibility = if (i == tab.position) View.VISIBLE else View.GONE }
-                if (tab.position == 2 && packages.isEmpty() && connectedHost != null) loadApps()
+                if (tab.position == 3 && packages.isEmpty() && connectedHost != null && fastboot == null) loadApps()
             }
             override fun onTabUnselected(tab: TabLayout.Tab) {}
             override fun onTabReselected(tab: TabLayout.Tab) {}
@@ -159,6 +170,19 @@ class MainActivity : AppCompatActivity() {
         refreshHistory()
         // 可由捷徑或 adb 直接指定要連的位址：am start -n com.chi828.flasher/.MainActivity --es connect 192.168.1.23:5555
         intent?.getStringExtra("connect")?.takeIf { it.isNotBlank() }?.let { connect(it) }
+        handleUsbIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleUsbIntent(intent)
+    }
+
+    /** 插上 OTG 線時系統會把這個 App 叫起來（manifest 的 USB_DEVICE_ATTACHED），自動連線 */
+    private fun handleUsbIntent(i: Intent?) {
+        if (i?.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            main.postDelayed({ connectUsb() }, 600)
+        }
     }
 
     private fun buildConnectPage(): View {
@@ -171,6 +195,10 @@ class MainActivity : AppCompatActivity() {
                 button("⛔ 中斷連線", "#6B7280") { disconnect() },
             ))
         })
+        col.addView(section("🔌 用 USB 線連接（OTG）"))
+        col.addView(hint("用 OTG 轉接頭／雙頭 Type-C 線把兩支手機接起來：這支當主控，對方可以在系統、Recovery、Bootloader（Fastboot）任何模式。"))
+        col.addView(button("🔌 用 USB 線連接", "#2563EB") { connectUsb() })
+
         col.addView(section("🔗 用 IP 連線"))
         hostEdit = edit("對方手機 IP:埠號，例如 192.168.1.23:5555", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         col.addView(hostEdit)
@@ -283,6 +311,7 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             try {
                 try { adb.disconnect() } catch (_: Exception) {}
+                closeUsb()
                 val ok = adb.connect(hp.first, hp.second)
                 if (ok || adb.isConnected) {
                     connectedHost = addr
@@ -360,6 +389,7 @@ class MainActivity : AppCompatActivity() {
     private fun disconnect() {
         io.execute {
             try { adb.disconnect() } catch (_: Exception) {}
+            closeUsb()
             connectedHost = null
             log("⛔ 已中斷連線")
             main.post { updateStatus(); infoText.text = "尚未連線" }
@@ -380,6 +410,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requireConn(): Boolean {
+        if (fastboot != null) {
+            toast("對方現在是 Fastboot 模式，請用「⚡ 刷機」分頁操作")
+            return false
+        }
         if (connectedHost == null || !adb.isConnected) {
             connectedHost = null
             updateStatus()
@@ -392,11 +426,257 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatus() {
         val h = connectedHost
         if (h != null) {
-            statusText.text = "🟢 已連線 · 📶 $h"
+            statusText.text = if (usbBulk != null) "🟢 已連線 · 🔌 $h" else "🟢 已連線 · 📶 $h"
             statusText.setTextColor(Color.parseColor("#10B981"))
         } else {
             statusText.text = "⚪ 尚未連線"
             statusText.setTextColor(muted)
+        }
+    }
+
+    // ------------------------------------------------------------------ USB（OTG）
+    private fun closeUsb() {
+        try { fastboot?.close() } catch (_: Exception) {}
+        try { usbBulk?.close() } catch (_: Exception) {}
+        fastboot = null
+        usbBulk = null
+    }
+
+    private fun connectUsb() {
+        val targets = UsbFinder.find(this)
+        if (targets.isEmpty()) {
+            log("🔌 沒偵測到 USB 裝置。請確認：\n  1. 用 OTG 轉接頭或雙頭 Type-C 線連接，這支手機要當「主控」（有些線要把 OTG 端插在這支）\n" +
+                    "  2. 這支手機的設定裡已開啟 OTG（部分小米、OPPO 需要手動開）\n" +
+                    "  3. 對方在系統模式要開「USB 偵錯」；在 Bootloader／Recovery 模式則不用")
+            return
+        }
+        if (targets.size == 1) {
+            connectUsbTarget(targets[0])
+        } else {
+            AlertDialog.Builder(this).setTitle("選擇要連接的裝置")
+                .setItems(targets.map { it.label }.toTypedArray()) { _, w -> connectUsbTarget(targets[w]) }
+                .show()
+        }
+    }
+
+    private fun connectUsbTarget(t: UsbTarget) {
+        log("🔌 連接 USB：${t.label}")
+        io.execute {
+            try {
+                try { adb.disconnect() } catch (_: Exception) {}
+                closeUsb()
+                if (!UsbFinder.ensurePermission(this, t.device)) {
+                    log("❌ 沒有取得 USB 使用權限：請在跳出的視窗按「確定」")
+                    return@execute
+                }
+                val bulk = UsbFinder.open(this, t)
+                usbBulk = bulk
+                if (t.fastboot) {
+                    val fb = Fastboot(bulk)
+                    fastboot = fb
+                    connectedHost = t.device.productName ?: "Fastboot"
+                    log("✅ 已用 USB 連上（Fastboot 模式）")
+                    main.post { updateStatus(); infoText.text = "Fastboot 模式：請到「⚡ 刷機」分頁操作" }
+                    readFastbootInfo()
+                } else {
+                    log("⏳ 第一次連線請看對方手機螢幕，勾選「一律允許」後按「允許」")
+                    val ok = adb.connect(bulk.input, bulk.adbOutput, bulk)
+                    if (ok || adb.isConnected) {
+                        connectedHost = t.device.productName ?: "USB"
+                        packages = emptyList()
+                        log("✅ 已用 USB 連上 ${connectedHost}")
+                        main.post { updateStatus() }
+                        readInfoNow()
+                    } else {
+                        log("❌ USB 連線沒有回應：請在對方手機按「允許 USB 偵錯」，再按一次「用 USB 線連接」")
+                        closeUsb()
+                    }
+                }
+            } catch (e: Exception) {
+                log("❌ USB 連線失敗：${e.message ?: e.javaClass.simpleName}")
+                closeUsb()
+            }
+            main.post { updateStatus() }
+        }
+    }
+
+    // ------------------------------------------------------------------ 刷機（Fastboot／Sideload）
+    private fun buildFlashPage(): View {
+        val col = column()
+        col.addView(hint("刷機要用 OTG 線連接（Bootloader／Recovery 模式沒有 Wi-Fi）。先在「連線」頁按「🔌 用 USB 線連接」。"))
+        col.addView(section("⚡ Fastboot（Bootloader 模式）"))
+        col.addView(card {
+            fbInfo = TextView(this@MainActivity).apply { setTextColor(fg); textSize = 14f; text = "尚未連上 Fastboot 裝置" }
+            addView(fbInfo)
+            addView(button("🔄 讀取資訊", "#475569") { io.execute { readFastbootInfo() } })
+        })
+        col.addView(button("💾 刷入鏡像（boot / init_boot / vendor_boot / dtbo / vbmeta…）", "#DC2626") { pickFlash() })
+        col.addView(row(
+            button("切到 A 槽", "#3B82F6") { fbSimple("set_active:a", "切換到 A 槽") },
+            button("切到 B 槽", "#3B82F6") { fbSimple("set_active:b", "切換到 B 槽") },
+        ))
+        col.addView(row(
+            button("重開到系統", "#10B981") { fbSimple("reboot", "重新啟動到系統", closeAfter = true) },
+            button("Bootloader", "#6B7280") { fbSimple("reboot-bootloader", "重新啟動到 Bootloader", closeAfter = true) },
+        ))
+        col.addView(row(
+            button("Recovery", "#6B7280") { fbSimple("reboot-recovery", "重新啟動到 Recovery", closeAfter = true) },
+            button("Fastbootd", "#6B7280") { fbSimple("reboot-fastboot", "重新啟動到 Fastbootd", closeAfter = true) },
+        ))
+
+        col.addView(section("📦 Sideload 刷入 ROM（Recovery）"))
+        col.addView(hint("對方手機進 Recovery → 選「Apply update from ADB」（或用「🧰 工具 → Sideload 模式」），再用 USB 線連接，然後選擇 ROM 的 zip。"))
+        col.addView(button("📦 選擇 ROM 並開始 Sideload", "#7C3AED") { pickSideload() })
+
+        flashStatus = hint("")
+        col.addView(flashStatus)
+        flashProgress = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            visibility = View.GONE
+        }
+        col.addView(flashProgress)
+        return scroll(col)
+    }
+
+    private fun setProgress(text: String, done: Long, total: Long) {
+        main.post {
+            flashStatus.text = text
+            flashProgress.visibility = View.VISIBLE
+            flashProgress.progress = if (total > 0) (done * 1000 / total).toInt() else 0
+        }
+    }
+
+    private fun readFastbootInfo() {
+        val fb = fastboot ?: run {
+            main.post { fbInfo.text = "尚未連上 Fastboot 裝置：對方重開到 Bootloader 後，在「連線」頁按「🔌 用 USB 線連接」" }
+            return
+        }
+        try {
+            val product = fb.getvar("product")
+            val slot = fb.getvar("current-slot")
+            val unlocked = fb.getvar("unlocked")
+            val userspace = fb.getvar("is-userspace")
+            val maxDl = Fastboot.parseNum(fb.getvar("max-download-size"))
+            val bl = when (unlocked) { "yes" -> "🔓 已解鎖"; "no" -> "🔒 已鎖定"; else -> "—" }
+            val mode = if (userspace == "yes") "Fastbootd" else "Bootloader"
+            val text = "機型：${product.ifEmpty { "—" }}　模式：$mode\n槽位：${slot.uppercase().ifEmpty { "—" }}　Bootloader：$bl\n" +
+                    "單次可傳：${if (maxDl > 0) "${maxDl / 1048576} MB" else "—"}"
+            main.post { fbInfo.text = text }
+            log("⚡ Fastboot：$product · 槽位 ${slot.ifEmpty { "—" }} · $bl")
+            if (unlocked == "no") log("💡 Bootloader 已鎖定，刷入鏡像會被拒絕（Flashing is not allowed in Lock State）")
+        } catch (e: Exception) {
+            log("❌ 讀取 Fastboot 資訊失敗：${e.message}")
+            if (usbBulk?.isOpen != true) { closeUsb(); connectedHost = null; main.post { updateStatus() } }
+        }
+    }
+
+    private fun requireFastboot(): Fastboot? {
+        val fb = fastboot
+        if (fb == null) toast("請先讓對方進 Bootloader（Fastboot）模式，並在「連線」頁按「🔌 用 USB 線連接」")
+        return fb
+    }
+
+    private fun fbSimple(cmd: String, label: String, closeAfter: Boolean = false) {
+        val fb = requireFastboot() ?: return
+        AlertDialog.Builder(this).setTitle(label).setMessage("確定要執行「$label」嗎？")
+            .setPositiveButton("確定") { _, _ ->
+                log("❯ fastboot $cmd")
+                io.execute {
+                    try {
+                        val r = fb.command(cmd, { log("  $it") })
+                        log("✅ $label 完成" + (if (r.isNotBlank()) "：$r" else ""))
+                        if (closeAfter) {
+                            closeUsb(); connectedHost = null
+                            log("🔁 對方重新啟動中，USB 連線已中斷；進入新模式後再按一次「🔌 用 USB 線連接」")
+                            main.post { updateStatus(); fbInfo.text = "尚未連上 Fastboot 裝置" }
+                        } else readFastbootInfo()
+                    } catch (e: Exception) {
+                        log("❌ $label 失敗：${e.message}")
+                    }
+                }
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun pickFlash() {
+        requireFastboot() ?: return
+        val parts = arrayOf("boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "recovery")
+        AlertDialog.Builder(this).setTitle("要刷入哪個分割區？").setItems(parts) { _, w ->
+            val part = parts[w]
+            pickAction = { uri -> confirmFlash(part, uri) }
+            picker.launch(arrayOf("*/*"))
+        }.show()
+    }
+
+    private fun uriName(uri: android.net.Uri): String {
+        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) return it.getString(0) ?: "檔案"
+        }
+        return uri.lastPathSegment ?: "檔案"
+    }
+
+    private fun uriSize(uri: android.net.Uri): Long =
+        contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
+
+    private fun confirmFlash(part: String, uri: android.net.Uri) {
+        val name = uriName(uri)
+        val size = uriSize(uri)
+        if (size <= 0) return toast("讀不到檔案大小")
+        if (!name.lowercase().endsWith(".img")) log("💡 選的檔案不是 .img（$name），請確認是要刷的鏡像")
+        AlertDialog.Builder(this).setTitle("確認刷入")
+            .setMessage("即將把\n\n  $name（${size / 1024} KB）\n\n刷入對方手機的「$part」分割區。\n刷錯檔案可能無法開機，確定嗎？\n\n目標：$connectedHost")
+            .setPositiveButton("刷入") { _, _ -> doFlash(part, uri, name, size) }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun doFlash(part: String, uri: android.net.Uri, name: String, size: Long) {
+        val fb = requireFastboot() ?: return
+        log("❯ fastboot flash $part $name")
+        io.execute {
+            try {
+                contentResolver.openInputStream(uri)!!.use { input ->
+                    val target = fb.flash(part, input, size, { log("  $it") }) { done ->
+                        setProgress("傳送 $name：${done / 1048576} / ${size / 1048576} MB", done, size)
+                    }
+                    setProgress("✅ 已刷入 $target", size, size)
+                    log("🎉 已刷入 $target ← $name")
+                }
+            } catch (e: Exception) {
+                log("❌ 刷入失敗：${e.message}")
+                setProgress("❌ 刷入失敗", 0, 1)
+            }
+        }
+    }
+
+    private fun pickSideload() {
+        if (fastboot != null) return toast("對方現在是 Fastboot 模式；Sideload 要在 Recovery 的「Apply update from ADB」畫面")
+        if (connectedHost == null || !adb.isConnected) return toast("請先讓對方進入 Recovery 的 Sideload 畫面，並用 USB 線連接")
+        pickAction = { uri ->
+            val name = uriName(uri)
+            val size = uriSize(uri)
+            if (size <= 0) toast("讀不到檔案大小")
+            else AlertDialog.Builder(this).setTitle("確認 Sideload")
+                .setMessage("即將把\n\n  $name（${size / 1048576} MB）\n\n透過 Sideload 刷入對方手機。過程中不要拔線、兩支手機都要有足夠電量，確定嗎？")
+                .setPositiveButton("開始") { _, _ -> doSideload(uri, name, size) }
+                .setNegativeButton("取消", null).show()
+        }
+        picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+    }
+
+    private fun doSideload(uri: android.net.Uri, name: String, size: Long) {
+        log("❯ adb sideload $name")
+        io.execute {
+            try {
+                contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                    adb.sideload(pfd, size) { done ->
+                        setProgress("Sideload $name：${done * 100 / size}%（${done / 1048576} / ${size / 1048576} MB）", done, size)
+                    }
+                }
+                setProgress("✅ Sideload 完成", size, size)
+                log("🎉 Sideload 傳送完成，請看對方手機 Recovery 的畫面確認安裝結果")
+            } catch (e: Exception) {
+                log("❌ Sideload 失敗：${e.message}")
+                setProgress("❌ Sideload 失敗", 0, 1)
+            }
         }
     }
 
@@ -685,7 +965,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        io.execute { try { adb.disconnect() } catch (_: Exception) {} }
+        io.execute { try { adb.disconnect() } catch (_: Exception) {}; closeUsb() }
         io.shutdown()
         bg.shutdownNow()
     }

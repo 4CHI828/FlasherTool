@@ -382,6 +382,24 @@ public abstract class AbsAdbConnectionManager implements Closeable {
     }
 
     /**
+     * FlasherTool: connect over arbitrary streams (USB OTG). One write() per ADB message.
+     */
+    @WorkerThread
+    public boolean connect(@NonNull java.io.InputStream in, @NonNull java.io.OutputStream out,
+                           @NonNull java.io.Closeable transport)
+            throws IOException, InterruptedException, AdbPairingRequiredException {
+        synchronized (mLock) {
+            if (isConnected()) {
+                return false;
+            }
+            mHostAddress = "usb";
+            mAdbConnection = AdbConnection.create(in, out, transport, getAdbKeyPair(), mApi);
+            mAdbConnection.setDeviceName(Objects.requireNonNull(getDeviceName()));
+            return mAdbConnection.connect(mTimeout, mTimeoutUnit, mThrowOnUnauthorised);
+        }
+    }
+
+    /**
      * Disconnect the underlying {@link AdbConnection}.
      *
      * @throws IOException If the underlying socket fails to close

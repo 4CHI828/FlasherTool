@@ -125,6 +125,10 @@ for attempt in range(3):
     time.sleep(2)
 shot("02-connected")
 
+tap_text("刷機")
+time.sleep(2)
+shot("06-flash")
+
 tap_text("工具")
 time.sleep(1)
 tap_text("擷取畫面")

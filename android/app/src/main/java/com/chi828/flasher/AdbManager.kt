@@ -129,6 +129,58 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         }
     }
 
+    /**
+     * adb sideload（Recovery 的 Apply update from ADB）：開啟 sideload-host:大小:區塊 服務，
+     * 手機會送出 8 位數的區塊編號要資料，電腦（這裡是我們）回傳該區塊，直到手機送出 DONEDONE。
+     */
+    fun sideload(pfd: android.os.ParcelFileDescriptor, size: Long, progress: (Long) -> Unit) {
+        val block = 65536
+        val stream = openStream("sideload-host:$size:$block")
+        val input = stream.openInputStream()
+        val output = stream.openOutputStream()
+        val channel = java.io.FileInputStream(pfd.fileDescriptor).channel
+        val maxData = try { adbConnection?.maxData ?: 4096 } catch (_: Exception) { 4096 }
+        val req = ByteArray(8)
+        val buf = java.nio.ByteBuffer.allocate(block)
+        var sent = 0L
+        val total = (size + block - 1) / block
+        while (true) {
+            var got = 0
+            while (got < 8) {
+                val n = try { input.read(req, got, 8 - got) } catch (e: java.io.IOException) { -1 }
+                if (n < 0) {
+                    if (sent >= total) return  // 手機收完直接關閉
+                    throw java.io.IOException("Sideload 連線中斷（已傳 $sent／$total 區塊）")
+                }
+                got += n
+            }
+            val s = String(req, Charsets.US_ASCII)
+            if (s == "DONEDONE") break
+            if (s == "FAILFAIL") throw java.io.IOException("手機回報 Sideload 失敗")
+            val idx = s.trim().toLongOrNull() ?: throw java.io.IOException("看不懂手機的要求：$s")
+            val offset = idx * block
+            if (offset >= size) throw java.io.IOException("手機要求的區塊超出檔案範圍")
+            val len = minOf(block.toLong(), size - offset).toInt()
+            buf.clear(); buf.limit(len)
+            var pos = offset
+            while (buf.hasRemaining()) {
+                val r = channel.read(buf, pos)
+                if (r < 0) throw java.io.IOException("檔案讀取中斷")
+                pos += r
+            }
+            var o = 0
+            while (o < len) {  // 每次最多送 maxData，避免一次送出多個 WRTE
+                val n = minOf(maxData, len - o)
+                output.write(buf.array(), o, n)
+                o += n
+            }
+            output.flush()
+            sent++
+            progress(minOf(size, (idx + 1) * block))
+        }
+        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+    }
+
     companion object {
         @Volatile private var instance: AdbManager? = null
         fun get(context: Context): AdbManager =

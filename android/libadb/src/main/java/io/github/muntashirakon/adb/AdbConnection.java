@@ -38,8 +38,13 @@ public class AdbConnection implements Closeable {
     /**
      * The underlying socket that this class uses to communicate with the target device.
      */
-    @NonNull
+    @Nullable
     private final Socket mSocket;
+
+    /** FlasherTool: non-socket transport (USB OTG); closed together with the connection */
+    @Nullable
+    private final java.io.Closeable mCustomTransport;
+    private volatile boolean mCustomOpen;
 
     @NonNull
     private final String mHost;
@@ -186,6 +191,34 @@ public class AdbConnection implements Closeable {
     }
 
     /**
+     * FlasherTool: create a connection over arbitrary streams (e.g. USB bulk endpoints).
+     * The output stream receives one write() per ADB message (header + payload).
+     */
+    @NonNull
+    static AdbConnection create(@NonNull InputStream in, @NonNull OutputStream out, @NonNull java.io.Closeable transport,
+                                @NonNull KeyPair keyPair, int api) {
+        return new AdbConnection(in, out, transport, keyPair, api);
+    }
+
+    private AdbConnection(@NonNull InputStream in, @NonNull OutputStream out, @NonNull java.io.Closeable transport,
+                          @NonNull KeyPair keyPair, int api) {
+        this.mHost = "usb";
+        this.mPort = 0;
+        this.mApi = api;
+        this.mProtocolVersion = AdbProtocol.getProtocolVersion(mApi);
+        this.mMaxData = AdbProtocol.getMaxData(api);
+        this.mKeyPair = Objects.requireNonNull(keyPair);
+        this.mSocket = null;
+        this.mCustomTransport = transport;
+        this.mCustomOpen = true;
+        this.mPlainInputStream = in;
+        this.mPlainOutputStream = out;
+        this.mOpenedStreams = new ConcurrentHashMap<>();
+        this.mLastLocalId = 0;
+        this.mConnectionThread = createConnectionThread();
+    }
+
+    /**
      * Internal constructor to initialize some internal state
      */
     @WorkerThread
@@ -196,6 +229,7 @@ public class AdbConnection implements Closeable {
         this.mProtocolVersion = AdbProtocol.getProtocolVersion(mApi);
         this.mMaxData = AdbProtocol.getMaxData(api);
         this.mKeyPair = Objects.requireNonNull(keyPair);
+        this.mCustomTransport = null;
         try {
             this.mSocket = new Socket(host, port);
         } catch (Throwable th) {
@@ -278,7 +312,7 @@ public class AdbConnection implements Closeable {
                             break;
                         }
                         case AdbProtocol.A_STLS: {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.GINGERBREAD) {
+                            if (mSocket != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.GINGERBREAD) {
                                 sendPacket(AdbProtocol.generateStls());
 
                                 SSLContext sslContext = SslUtils.getSslContext(mKeyPair);
@@ -349,6 +383,7 @@ public class AdbConnection implements Closeable {
             }
 
             // This thread takes care of cleaning up pending streams
+            mCustomOpen = false;
             synchronized (AdbConnection.this) {
                 cleanupStreams();
                 AdbConnection.this.notifyAll();
@@ -412,6 +447,7 @@ public class AdbConnection implements Closeable {
      * Whether the underlying socket is connected to an ADB daemon and is not in a closed state.
      */
     public boolean isConnected() {
+        if (mSocket == null) return mCustomOpen;
         return !mSocket.isClosed() && mSocket.isConnected();
     }
 
@@ -584,7 +620,12 @@ public class AdbConnection implements Closeable {
     @Override
     public void close() throws IOException {
         // Closing the socket will kick the connection thread
-        mSocket.close();
+        if (mSocket != null) {
+            mSocket.close();
+        } else if (mCustomTransport != null) {
+            mCustomOpen = false;
+            mCustomTransport.close();
+        }
 
         // Wait for the connection thread to die
         mConnectionThread.interrupt();
