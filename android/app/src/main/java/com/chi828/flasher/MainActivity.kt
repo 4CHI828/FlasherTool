@@ -114,7 +114,8 @@ class MainActivity : AppCompatActivity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(fg)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(smallButton("🔄 檢查更新") { checkUpdate(silent = false) })
+        head.addView(button("🔄 更新", "#475569") { checkUpdate(silent = false) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(head)
         statusText = TextView(this).apply {
             textSize = 15f
@@ -179,7 +180,8 @@ class MainActivity : AppCompatActivity() {
         handleUsbIntent(intent)
         // 開啟時在背景檢查一次新版（一天最多一次），有新版才跳出提示
         val lastCheck = prefs.getLong("update_checked", 0)
-        if (System.currentTimeMillis() - lastCheck > 6 * 3600 * 1000L) main.postDelayed({ checkUpdate(silent = true) }, 2500)
+        if (intent?.getBooleanExtra("check_update", false) == true) main.postDelayed({ checkUpdate(silent = false) }, 1500)
+        else if (System.currentTimeMillis() - lastCheck > 6 * 3600 * 1000L) main.postDelayed({ checkUpdate(silent = true) }, 2500)
     }
 
     // ------------------------------------------------------------------ 檢查更新
@@ -212,8 +214,8 @@ class MainActivity : AppCompatActivity() {
                         .show()
                 }
                 log("🆕 有新版 v${rel.version}")
-            } catch (e: Exception) {
-                if (!silent) log("❌ 檢查更新失敗：${e.message ?: e.javaClass.simpleName}")
+            } catch (e: Throwable) {
+                log((if (silent) "ℹ️ 自動檢查更新失敗：" else "❌ 檢查更新失敗：") + (e.message ?: e.javaClass.simpleName))
             }
         }
     }
