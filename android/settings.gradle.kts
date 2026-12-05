@@ -14,4 +14,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "FlasherToolMobile"
-include(":app")
+include(":app", ":libadb")

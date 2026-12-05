@@ -287,6 +287,7 @@ class MainActivity : AppCompatActivity() {
                     rememberHost(addr)
                     log("✅ 已連上 $addr")
                     packages = emptyList()
+                    main.post { updateStatus() }
                     readInfoNow()
                 } else {
                     log("❌ 無法連到 $addr")

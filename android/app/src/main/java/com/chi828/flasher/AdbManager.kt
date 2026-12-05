@@ -115,7 +115,8 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
                 out.write(buf, 0, n)
             }
         }
-        try { stream.close() } catch (_: Exception) {}
+        // 對方已經關閉的 stream 不要再 close（libadb 會卡在等回應）
+        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
         return out.toByteArray()
     }
 
