@@ -86,6 +86,8 @@ def allow_debugging():
     return False
 
 
+adb("root")  # 先切成 root（之後 dump 執行緒要讀 /data/anr），放在 App 連線之前，免得重啟 adbd 把連線斷掉
+time.sleep(4)
 # 模擬器內的 adbd 預設就在 5555 埠監聽（主機的 emulator-5554 也是靠它），App 直接連 127.0.0.1:5555 即可
 adb("wait-for-device", timeout=120)
 adb("shell", "netstat -tln 2>/dev/null | grep 5555 || ss -tln | grep 5555")
@@ -125,9 +127,6 @@ lc = subprocess.run(["adb", "logcat", "-d", "-v", "brief"], capture_output=True)
 print("=== LOGCAT (app) ===")
 print("\n".join(l for l in lc.splitlines() if f"({pid})" in l or "System.err" in l or "AdbConnection" in l)[-15000:])
 if pid:
-    adb("root")
-    time.sleep(3)
-    adb("wait-for-device")
     adb("shell", "kill", "-3", pid)
     time.sleep(3)
     tr = adb("shell", "ls -t /data/anr/ | head -1")
