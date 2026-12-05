@@ -111,10 +111,18 @@ dismiss_anr()
 shot("01-start")
 
 dismiss_anr()
-type_into("IP:埠號", "127.0.0.1:5555")
-tap_text("🔗 連線")
-allow_debugging()
-time.sleep(6)
+# 直接用 intent 帶入位址連線（模擬器上用鍵盤輸入不穩定）
+adb("shell", "am", "force-stop", PKG)
+time.sleep(1)
+for attempt in range(3):
+    adb("shell", "am", "start", "-n", f"{PKG}/.MainActivity", "--es", "connect", "127.0.0.1:5555")
+    allow_debugging()
+    time.sleep(6)
+    dismiss_anr()
+    if any("已連線" in (n.get("text") or "") for n in nodes()):
+        break
+    adb("shell", "am", "force-stop", PKG)
+    time.sleep(2)
 shot("02-connected")
 
 tap_text("工具")

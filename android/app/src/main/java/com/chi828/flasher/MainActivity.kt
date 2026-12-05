@@ -157,6 +157,8 @@ class MainActivity : AppCompatActivity() {
         log("👉 對方手機要先開「開發人員選項 → 無線偵錯」，第一次需要配對；兩支手機要在同一個 Wi-Fi")
         prefs.getString("last_host", null)?.let { hostEdit.setText(it) }
         refreshHistory()
+        // 可由捷徑或 adb 直接指定要連的位址：am start -n com.chi828.flasher/.MainActivity --es connect 192.168.1.23:5555
+        intent?.getStringExtra("connect")?.takeIf { it.isNotBlank() }?.let { connect(it) }
     }
 
     private fun buildConnectPage(): View {
