@@ -13,6 +13,29 @@
 
 </details>
 
+## 📱 手機版（APK）
+
+**[⬇️ 下載手機版 APK（v0.1.0）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.1.0/FlasherTool-Mobile-v0.1.0.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
+
+用一支手機透過 **Wi-Fi** 操作另一支手機，手邊沒有電腦也能查看裝置狀態、重開到各模式、截圖與管理 App。
+
+| 連線 | 工具 | App 管理 | 指令 |
+|:---:|:---:|:---:|:---:|
+| <img src="docs/mobile/02-connected.png" width="200"> | <img src="docs/mobile/03-tools.png" width="200"> | <img src="docs/mobile/04-apps.png" width="200"> | <img src="docs/mobile/05-command.png" width="200"> |
+
+- **📶 連線**：輸入 IP 連線（記住最近 8 個）、Android 11+ 配對碼配對（配對後自動找連線埠號）、自動搜尋區網內開著無線偵錯或 5555 埠的手機；顯示型號、Android 版本、槽位、Bootloader 狀態、電量
+- **🧰 工具**：重新啟動到系統／Bootloader／Recovery／Fastbootd／Sideload（會先確認）、擷取對方畫面（存到相簿 `圖片/FlasherTool` 或分享）、開啟 5555 埠讓之後免配對重連
+- **📦 App 管理**：第三方／全部／已停用清單與搜尋，點一下即可停用、啟用、移除（僅目前使用者，可用指令恢復）
+- **⌨️ 指令**：在對方手機執行 shell 指令，內建常用指令；下方彩色執行日誌可複製
+
+**使用方式**
+1. 兩支手機連同一個 Wi-Fi。
+2. 對方手機開啟「設定 → 開發人員選項 → 無線偵錯」。
+3. 第一次連線：在對方手機選「使用配對碼配對裝置」，把畫面上的 IP:埠號與 6 位數配對碼輸入到「🔐 配對」，配對成功會自動連線。之後直接輸入 IP 或點歷史紀錄即可。
+
+> 需要 Android 10 以上；對方手機需要 Android 11 以上才能用配對碼（Android 10 以下請先用電腦執行 `adb tcpip 5555`）。
+> Bootloader／Recovery 模式沒有 Wi-Fi，刷機請用電腦版；OTG 線直接連接刷機規劃在之後的版本。
+
 ## 功能
 
 - **一鍵完整刷機**：刷前置鏡像 → 重啟 Recovery → Sideload ROM → 刷 Magisk / KSU → 開機，需要手動操作時才跳提示
