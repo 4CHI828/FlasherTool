@@ -86,14 +86,9 @@ def allow_debugging():
     return False
 
 
-# 讓模擬器的 adbd 同時聽 5555 埠（給 App 用 Wi-Fi ADB 連回自己）
-adb("root")
-time.sleep(4)
-adb("wait-for-device")
-adb("shell", "setprop", "service.adb.tcp.port", "5555")
-subprocess.Popen(["adb", "shell", "stop adbd; start adbd"])
-time.sleep(8)
+# 模擬器內的 adbd 預設就在 5555 埠監聽（主機的 emulator-5554 也是靠它），App 直接連 127.0.0.1:5555 即可
 adb("wait-for-device", timeout=120)
+adb("shell", "netstat -tln 2>/dev/null | grep 5555 || ss -tln | grep 5555")
 adb("shell", "settings", "put", "system", "screen_off_timeout", "1800000")
 adb("shell", "input", "keyevent", "82")
 
