@@ -50,7 +50,6 @@ jobs:
           script: python3 android/tools/${{ inputs.test_update && 'update_test.py' || 'shots.py' }} docs/mobile android/app/build/outputs/apk/release/app-release.apk
 
       - name: 提交截圖
-        if: ${{ !inputs.test_update }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
