@@ -63,6 +63,20 @@ def tap_text(*texts, attr="text"):
     return False
 
 
+def tap_tab(text):
+    """分頁標籤：文字要完全相同（避免點到標題「⚡ 刷機小幫手」）"""
+    for _ in range(3):
+        for n in nodes():
+            if (n.get("text") or "").strip() == text:
+                x, y = center(n)
+                adb("shell", "input", "tap", str(x), str(y))
+                time.sleep(1.5)
+                return True
+        dismiss_anr()
+    print("找不到分頁：", text)
+    return False
+
+
 def type_into(hint_part, text):
     for n in nodes():
         if n.get("class", "").endswith("EditText") and hint_part in ((n.get("text") or "") + (n.get("hint") or "")):
@@ -102,6 +116,8 @@ time.sleep(4)
 adb("wait-for-device", timeout=120)
 adb("shell", "netstat -tln 2>/dev/null | grep 5555 || ss -tln | grep 5555")
 adb("shell", "settings", "put", "system", "screen_off_timeout", "1800000")
+# CI 的模擬器很慢，Pixel Launcher 常跳「沒有回應」擋住畫面：截圖時用不到桌面，先停用
+adb("shell", "pm", "disable-user", "--user", "0", "com.google.android.apps.nexuslauncher")
 adb("shell", "input", "keyevent", "82")
 
 adb("install", "-r", sys.argv[2] if len(sys.argv) > 2 else "app.apk", timeout=180)
@@ -125,23 +141,23 @@ for attempt in range(3):
     time.sleep(2)
 shot("02-connected")
 
-tap_text("刷機")
+tap_tab("⚡ 刷機")
 time.sleep(2)
 shot("06-flash")
 
-tap_text("工具")
+tap_tab("🧰 工具")
 time.sleep(1)
 tap_text("擷取畫面")
 time.sleep(6)
 shot("03-tools")
 
-tap_text("App")
+tap_tab("📦 App")
 time.sleep(4)
 tap_text("全部")
 time.sleep(8)
 shot("04-apps")
 
-tap_text("指令")
+tap_tab("⌨️ 指令")
 time.sleep(1)
 tap_text("機型　getprop")
 time.sleep(4)
