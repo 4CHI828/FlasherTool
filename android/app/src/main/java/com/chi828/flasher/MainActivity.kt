@@ -357,7 +357,7 @@ class MainActivity : AppCompatActivity() {
         outer.addView(row(
             appSortBtn,
             button("🔄 重新整理", "#334155") { loadApps() },
-            button("📥 安裝 APK", "#16A34A") { pickApk() },
+            button("安裝 APK", "#16A34A") { pickApk() },
         ))
         appCatRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         outer.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(appCatRow) })
