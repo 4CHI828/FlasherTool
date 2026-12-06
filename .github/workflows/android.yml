@@ -62,6 +62,10 @@ jobs:
             echo "::warning::沒有設定 ANDROID_KEYSTORE_B64，改用 debug 簽章（之後換正式簽章需要先移除舊版再安裝）"
           fi
 
+      - name: 單元測試（大檔分段等）
+        working-directory: android
+        run: gradle :app:testReleaseUnitTest --stacktrace
+
       - name: 編譯 APK
         working-directory: android
         env:

@@ -64,4 +64,5 @@ dependencies {
     implementation("com.github.MuntashirAkon:sun-security-android:1.1")
     // 配對需要 TLS 1.3：使用自帶的 Conscrypt，不依賴系統隱藏 API
     implementation("org.conscrypt:conscrypt-android:2.5.3")
+    testImplementation("junit:junit:4.13.2")
 }
