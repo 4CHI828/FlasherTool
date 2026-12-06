@@ -142,6 +142,37 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         return total
     }
 
+    /**
+     * 執行指令並把 input 的 size 個位元組送給它的標準輸入，再讀回輸出。
+     * 指令要自己知道讀多少（例如 cmd package install -S 大小、head -c 大小 > 檔案）。
+     */
+    fun execIn(cmd: String, input: java.io.InputStream, size: Long, progress: (Long) -> Unit = {}): String {
+        val stream = openStream("exec:$cmd")
+        val maxData = try { adbConnection?.maxData ?: 4096 } catch (_: Exception) { 4096 }
+        val output = stream.openOutputStream()
+        val buf = ByteArray(maxData)
+        var sent = 0L
+        while (sent < size) {
+            val n = input.read(buf, 0, minOf(buf.size.toLong(), size - sent).toInt())
+            if (n < 0) throw java.io.IOException("檔案讀取中斷（$sent／$size）")
+            output.write(buf, 0, n)
+            sent += n
+            progress(sent)
+        }
+        output.flush()
+        val res = ByteArrayOutputStream()
+        stream.openInputStream().use { inp ->
+            val b = ByteArray(16 * 1024)
+            while (true) {
+                val n = try { inp.read(b) } catch (e: java.io.IOException) { if (stream.isClosed) -1 else throw e }
+                if (n < 0) break
+                res.write(b, 0, n)
+            }
+        }
+        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+        return String(res.toByteArray(), Charsets.UTF_8)
+    }
+
     /** 送出不需要讀回結果的服務（reboot:、tcpip: 等），送出後連線通常會中斷 */
     fun fire(dest: String): String {
         return try {

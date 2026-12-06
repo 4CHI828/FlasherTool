@@ -86,8 +86,14 @@ class MainActivity : AppCompatActivity() {
         if (uri != null && act != null) act(uri)
     }
     private var lastShot: ByteArray? = null
-    private var packages: List<Pair<String, Boolean>> = emptyList()  // (套件名稱, 是否已停用)
-    private var appMode = "-3"
+    private var apps: List<AppInfo> = emptyList()
+    private var appMode = "user"                       // user／all／disabled
+    private var appCat = ""                            // 空字串＝全部分類，"\u0000"＝未分類
+    private var appSort = "name"
+    private var appCats: MutableMap<String, String> = mutableMapOf()   // 手動分類（存在對方手機，跟電腦版共用）
+    private var appsDetailed = false
+    private lateinit var appCatRow: LinearLayout
+    private lateinit var appSortBtn: MaterialButton
 
     private val dark get() = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
@@ -135,7 +141,7 @@ class MainActivity : AppCompatActivity() {
         tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
                 pageViews.forEachIndexed { i, v -> v.visibility = if (i == tab.position) View.VISIBLE else View.GONE }
-                if (tab.position == 3 && packages.isEmpty() && connectedHost != null && fastboot == null) loadApps()
+                if (tab.position == 3 && apps.isEmpty() && connectedHost != null && fastboot == null) loadApps()
             }
             override fun onTabUnselected(tab: TabLayout.Tab) {}
             override fun onTabReselected(tab: TabLayout.Tab) {}
@@ -334,18 +340,26 @@ class MainActivity : AppCompatActivity() {
     private fun buildAppsPage(): View {
         val outer = column()
         outer.addView(row(
-            button("第三方", "#0EA5E9") { appMode = "-3"; loadApps() },
-            button("全部", "#475569") { appMode = ""; loadApps() },
-            button("已停用", "#475569") { appMode = "-d"; loadApps() },
+            button("第三方", "#0EA5E9") { setAppMode("user") },
+            button("全部", "#475569") { setAppMode("all") },
+            button("已停用", "#475569") { setAppMode("disabled") },
         ))
-        appFilter = edit("搜尋套件名稱", InputType.TYPE_CLASS_TEXT)
+        appFilter = edit("搜尋 App 名稱或套件名稱", InputType.TYPE_CLASS_TEXT)
         appFilter.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) { renderApps() }
         })
         outer.addView(appFilter)
-        appCount = hint("切到這頁會自動載入；點一下 App 可以停用／啟用／移除")
+        appSortBtn = smallButton("排序：名稱") { chooseSort() }
+        outer.addView(row(
+            appSortBtn,
+            smallButton("🔄 重新整理") { loadApps() },
+            smallButton("📥 安裝 APK") { pickApk() },
+        ))
+        appCatRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        outer.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(appCatRow) })
+        appCount = hint("切到這頁會自動載入；點一下 App 可以停用／啟用／移除／設定分類")
         outer.addView(appCount)
         appList = column(padding = 0)
         outer.addView(appList)
@@ -397,7 +411,7 @@ class MainActivity : AppCompatActivity() {
                     connectedHost = addr
                     rememberHost(addr)
                     log("✅ 已連上 $addr")
-                    packages = emptyList()
+                    apps = emptyList()
                     main.post { updateStatus() }
                     readInfoNow()
                 } else {
@@ -568,7 +582,7 @@ class MainActivity : AppCompatActivity() {
                 val c = adb.connect(bulk.input, bulk.adbOutput, bulk)
                 if (c || adb.isConnected) {
                     connectedHost = t.device.productName ?: "USB"
-                    packages = emptyList()
+                    apps = emptyList()
                     log("✅ 已用 USB 連上 ${connectedHost}")
                     main.post { updateStatus() }
                     readInfoNow()
@@ -636,6 +650,8 @@ class MainActivity : AppCompatActivity() {
         col.addView(button("💾 刷入鏡像（選分割區）", "#DC2626") { pickFlash() })
         col.addView(button("📂 一次刷多個鏡像（依檔名自動對應分割區）", "#B91C1C") { pickFlashMany() })
         col.addView(hint("system／vendor／product 等動態分割區要在 Fastbootd 模式刷；超過單次上限的大檔會自動分段傳送。"))
+        col.addView(button("♻️ 從備份還原（選「🧰 工具 → 備份」存的 .img）", "#0F766E") { pickRestore() })
+        col.addView(hint("刷壞開不了機時：讓對方進 Bootloader，選備份資料夾（下載/FlasherTool/backup_日期）裡的檔案，會依檔名刷回原本的分割區（含 _a／_b 槽位）。"))
         col.addView(row(
             button("切到 A 槽", "#3B82F6") { fbSimple("set_active:a", "切換到 A 槽") },
             button("切到 B 槽", "#3B82F6") { fbSimple("set_active:b", "切換到 B 槽") },
@@ -693,6 +709,7 @@ class MainActivity : AppCompatActivity() {
             val text = "機型：${product.ifEmpty { "—" }}　模式：$mode\n槽位：${slot.uppercase().ifEmpty { "—" }}　Bootloader：$bl\n" +
                     "單次可傳：${if (maxDl > 0) "${maxDl / 1048576} MB" else "—"}"
             main.post { fbInfo.text = text }
+            rememberDevice(product)
             log("⚡ Fastboot：$product · $mode · 槽位 ${slot.ifEmpty { "—" }} · $bl")
             if (unlocked == "no") log("💡 Bootloader 已鎖定，刷入鏡像會被拒絕（Flashing is not allowed in Lock State）")
         } catch (e: Exception) {
@@ -797,6 +814,42 @@ class MainActivity : AppCompatActivity() {
         return flashParts.dropLast(1).firstOrNull { it == base }
     }
 
+    // ------------------------------------------------------------------ 從備份還原
+    private val restorePicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        val items = mutableListOf<Pair<String, android.net.Uri>>()
+        val skipped = mutableListOf<String>()
+        for (u in uris) {
+            val part = restorePart(uriName(u))
+            if (part != null) items += part to u else skipped += uriName(u)
+        }
+        if (skipped.isNotEmpty()) log("💡 不是備份的分割區鏡像，已略過：${skipped.joinToString("、")}")
+        if (items.isEmpty()) { toast("沒有可以還原的 .img 檔"); return@registerForActivityResult }
+        val lines = items.joinToString("\n") { (p, u) -> "  • $p ← ${uriName(u)}（${"%.1f".format(uriSize(u) / 1048576.0)} MB）" }
+        val sensitive = items.map { it.first.substringBefore("_a").substringBefore("_b") }
+            .filter { it in setOf("persist", "modem", "efs", "efs1", "efs2", "fsg", "modemst1", "modemst2", "nvdata", "nvram", "sec_efs") }
+        AlertDialog.Builder(this).setTitle("♻️ 從備份還原")
+            .setMessage("即將把備份刷回對方手機：\n\n$lines\n\n" +
+                    "會刷到檔名上的分割區（例如 boot_a 就刷 A 槽的 boot），不管目前是哪個槽位。\n" +
+                    (if (sensitive.isNotEmpty()) "\n⚠️ ${sensitive.joinToString("、")} 存有基頻／IMEI／校正資料，只能刷回「同一支手機」自己的備份，刷別支手機的會讓網路或感測器失效。\n" else "") +
+                    "\n目標：$connectedHost")
+            .setPositiveButton("還原") { _, _ -> io.execute { log("\n=== ♻️ 從備份還原 ==="); flashItems(items) } }
+            .setNegativeButton("取消", null).show()
+    }
+
+    /** 備份檔名 → 分割區：boot_a.img → boot_a、persist.img → persist */
+    private fun restorePart(name: String): String? {
+        val n = name.lowercase()
+        if (!n.endsWith(".img")) return null
+        val base = n.removeSuffix(".img").replace(Regex(" \\(\\d+\\)$"), "")  // 下載重複時系統會加「 (1)」
+        return base.takeIf { Regex("^[a-z0-9_]{2,40}$").matches(it) && !it.startsWith("magisk_patched") }
+    }
+
+    private fun pickRestore() {
+        requireFastboot() ?: return
+        restorePicker.launch(arrayOf("*/*"))
+    }
+
     private fun pickFlashMany() {
         requireFastboot() ?: return
         multiPicker.launch(arrayOf("*/*"))
@@ -852,15 +905,67 @@ class MainActivity : AppCompatActivity() {
         if (fastboot != null) return toast("對方現在是 Fastboot 模式；Sideload 要在 Recovery 的「Apply update from ADB」畫面")
         if (connectedHost == null || !adb.isConnected) return toast("請先讓對方進入 Recovery 的 Sideload 畫面，並用 USB 線連接")
         pickAction = { uri ->
-            val name = uriName(uri)
-            val size = uriSize(uri)
-            if (size <= 0) toast("讀不到檔案大小")
-            else AlertDialog.Builder(this).setTitle("確認 Sideload $label")
-                .setMessage("即將把\n\n  $name（${size / 1048576} MB）\n\n透過 Sideload 刷入對方手機。過程中不要拔線、兩支手機都要有足夠電量，確定嗎？")
-                .setPositiveButton("開始") { _, _ -> io.execute { sideloadUri(uri, label) } }
-                .setNegativeButton("取消", null).show()
+            if (label == "ROM") checkRom(uri) { confirmSideload(uri, label) } else confirmSideload(uri, label)
         }
         picker.launch(arrayOf("application/zip", "application/vnd.android.package-archive", "application/octet-stream", "*/*"))
+    }
+
+    private fun confirmSideload(uri: android.net.Uri, label: String) {
+        val name = uriName(uri)
+        val size = uriSize(uri)
+        if (size <= 0) toast("讀不到檔案大小")
+        else AlertDialog.Builder(this).setTitle("確認 Sideload $label")
+            .setMessage("即將把\n\n  $name（${size / 1048576} MB）\n\n透過 Sideload 刷入對方手機。過程中不要拔線、兩支手機都要有足夠電量，確定嗎？")
+            .setPositiveButton("開始") { _, _ -> io.execute { sideloadUri(uri, label) } }
+            .setNegativeButton("取消", null).show()
+    }
+
+    // ------------------------------------------------------------------ ROM 檢查
+    private fun rememberDevice(code: String) {
+        val c = code.trim()
+        if (c.isNotEmpty() && c != "—") prefs.edit().putString("last_device", c).apply()
+    }
+
+    /** 檢查 ROM：檔案壞掉就擋下；機型不符就警告，使用者確認後才呼叫 ok */
+    private fun checkRom(uri: android.net.Uri, ok: () -> Unit) {
+        val name = uriName(uri)
+        log("🔎 檢查 ROM：$name")
+        setProgress("檢查 ROM 中…", 0, 0)
+        bg.execute {
+            val info = try {
+                contentResolver.openFileDescriptor(uri, "r")!!.use { pfd -> RomCheck.read(File("/proc/self/fd/${pfd.fd}"), pfd.statSize) }
+            } catch (e: Exception) {
+                null.also { log("💡 無法檢查這個檔案（${e.message}），略過 ROM 檢查") }
+            }
+            main.post {
+                flashProgress.visibility = View.GONE; flashStatus.text = ""
+                if (info == null) { ok(); return@post }
+                if (info.error != null) {
+                    log("❌ ROM 檢查失敗：${info.error}")
+                    AlertDialog.Builder(this).setTitle("❌ ROM 檔案有問題")
+                        .setMessage("$name\n\n${info.error}\n\n請重新下載後再刷，刷入損壞的 ROM 可能讓對方無法開機。")
+                        .setPositiveButton("好", null).show()
+                    return@post
+                }
+                val summary = info.summary().ifEmpty { "（沒有機型資訊）" }
+                log("📄 $summary")
+                info.warnings.forEach { log("💡 $it") }
+                val device = prefs.getString("last_device", null)
+                val match = info.matches(device)
+                val msgs = mutableListOf<String>()
+                if (match == false) msgs += "⚠️ 這個 ROM 是給「${info.devices.joinToString("、")}」的，但對方手機是「$device」！\n刷錯機型的 ROM 很可能變磚。"
+                if (match == null && info.devices.isNotEmpty())
+                    msgs += "還不知道對方的機型代號（先用 ADB 或 Fastboot 連一次就會記住），請自行確認對方是「${info.devices.joinToString("、")}」。"
+                msgs += info.warnings
+                if (match == true) log("✅ 機型相符：$device")
+                if (match == false) log("❌ 機型不符：ROM 給 ${info.devices.joinToString("、")}，對方是 $device")
+                if (msgs.isEmpty() || (match == true && info.warnings.isEmpty())) { ok(); return@post }
+                AlertDialog.Builder(this).setTitle(if (match == false) "⚠️ 機型不符" else "ROM 檢查")
+                    .setMessage("$name\n$summary\n\n" + msgs.joinToString("\n\n"))
+                    .setPositiveButton(if (match == false) "我確定，仍要刷" else "繼續") { _, _ -> ok() }
+                    .setNegativeButton("取消", null).show()
+            }
+        }
     }
 
     private fun sideloadUri(uri: android.net.Uri, label: String): Boolean =
@@ -947,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle("步驟 2／3：選擇 ROM")
             .setMessage("選擇要用 Sideload 刷入的 ROM（.zip）。")
             .setPositiveButton("選擇 ROM") { _, _ ->
-                pickAction = { uri -> ocRom = uri; ocAskRoot() }
+                pickAction = { uri -> checkRom(uri) { ocRom = uri; ocAskRoot() } }
                 picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
             }
             .setNegativeButton("取消", null).show()
@@ -1045,6 +1150,7 @@ class MainActivity : AppCompatActivity() {
             val slot = v(4).removePrefix("_").uppercase().ifEmpty { "—" }
             val text = "型號：${v(0)}（${v(1)}）\nAndroid：${v(2)}　版本：${v(3)}\n槽位：$slot　Bootloader：$boot　🔋 $battery"
             main.post { infoText.text = text }
+            rememberDevice(v(1))
             log("📱 ${v(0)} · Android ${v(2)} · 槽位 $slot · $boot · 電量 $battery")
         } catch (e: Exception) {
             log("❌ 讀取裝置資訊失敗：${e.message}")
@@ -1183,54 +1289,266 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------ App 管理
+    private val helperRemote = "/data/local/tmp/flasher_helper.jar"
+
     private fun loadApps() {
         if (!requireConn()) return
         appCount.text = "讀取中…"
         io.execute {
             try {
-                val list = adb.shell("pm list packages $appMode").lines()
-                    .mapNotNull { it.trim().removePrefix("package:").takeIf { p -> p.isNotEmpty() && !p.contains(" ") } }
-                val disabled = adb.shell("pm list packages -d").lines().map { it.trim().removePrefix("package:") }.toSet()
-                packages = list.sorted().map { it to (it in disabled) }
-                main.post { renderApps() }
+                apps = readAppsDetailed() ?: readAppsBasic()
+                appCats = Categories.parse(adb.shell("cat ${Categories.REMOTE} 2>/dev/null"))
+                main.post { renderCatChips(); renderApps() }
             } catch (e: Exception) {
                 log("❌ 讀取 App 清單失敗：${e.message}")
+                main.post { appCount.text = "讀取失敗" }
             }
         }
     }
 
-    private fun renderApps() {
-        val q = appFilter.text.toString().trim().lowercase()
-        val shown = packages.filter { q.isEmpty() || it.first.lowercase().contains(q) }
-        appCount.text = "共 ${packages.size} 個，顯示 ${shown.size} 個（點一下可停用／啟用／移除）"
-        appList.removeAllViews()
-        shown.take(400).forEach { (pkg, off) ->
-            appList.addView(TextView(this).apply {
-                text = (if (off) "⛔ " else "📦 ") + pkg
-                textSize = 14f
-                setTextColor(if (off) muted else fg)
-                setPadding(dp(8), dp(10), dp(8), dp(10))
-                setOnClickListener { appActions(pkg, off) }
-            })
+    /** 用小程式 flasher_helper.jar 讀 App 名稱、版本、大小、安裝日期（跟電腦版同一支） */
+    private fun readAppsDetailed(): List<AppInfo>? = try {
+        val jar = assets.open("flasher_helper.jar").use { it.readBytes() }
+        val remoteSize = adb.shell("stat -c %s $helperRemote 2>/dev/null").trim().toLongOrNull()
+        if (remoteSize != jar.size.toLong()) {
+            adb.execIn("sh -c 'head -c ${jar.size} > $helperRemote; chmod 644 $helperRemote'", jar.inputStream(), jar.size.toLong())
         }
-        if (shown.size > 400) appList.addView(hint("只顯示前 400 個，請用搜尋縮小範圍"))
+        val out = String(adb.exec("CLASSPATH=$helperRemote app_process / flasher.AppLister"), Charsets.UTF_8)
+        AppParse.parse(out)?.takeIf { it.isNotEmpty() }.also { appsDetailed = it != null }
+    } catch (e: Exception) {
+        log("💡 讀不到 App 名稱（${e.message}），改用套件名稱")
+        null
     }
 
-    private fun appActions(pkg: String, off: Boolean) {
-        val items = arrayOf(if (off) "✅ 啟用" else "⛔ 停用（可隨時再啟用）", "🗑 移除（僅目前使用者，可用指令恢復）", "📋 複製套件名稱")
-        AlertDialog.Builder(this).setTitle(pkg).setItems(items) { _, which ->
+    private fun readAppsBasic(): List<AppInfo> {
+        appsDetailed = false
+        val all = AppParse.pmList(adb.shell("pm list packages"))
+        val sys = AppParse.pmList(adb.shell("pm list packages -s"))
+        val off = AppParse.pmList(adb.shell("pm list packages -d"))
+        return all.map { AppInfo(it, it, system = it in sys, enabled = it !in off) }
+    }
+
+    private fun setAppMode(m: String) {
+        appMode = m
+        if (apps.isEmpty()) { loadApps(); return }
+        appCat = ""
+        renderCatChips(); renderApps()
+    }
+
+    private fun catOf(a: AppInfo): String = appCats[a.pkg] ?: Categories.guess(a.pkg, a.label, a.system)
+
+    private fun modeApps(): List<AppInfo> = when (appMode) {
+        "user" -> apps.filter { !it.system }
+        "disabled" -> apps.filter { !it.enabled }
+        else -> apps
+    }
+
+    private fun renderCatChips() {
+        appCatRow.removeAllViews()
+        val counts = modeApps().groupingBy { catOf(it) }.eachCount()
+        val names = (Categories.names + appCats.values).distinct().filter { (counts[it] ?: 0) > 0 } +
+                (if ((counts[""] ?: 0) > 0) listOf("\u0000") else emptyList())
+        fun chip(key: String, text: String, color: String) {
+            val on = appCat == key
+            appCatRow.addView(TextView(this).apply {
+                this.text = text
+                textSize = 13f
+                setTextColor(if (on) Color.WHITE else fg)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(16).toFloat()
+                    if (on) setColor(Color.parseColor(color)) else setStroke(dp(1), Color.parseColor(color))
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6); topMargin = dp(4); bottomMargin = dp(4) }
+                setOnClickListener { appCat = key; renderCatChips(); renderApps() }
+            })
+        }
+        chip("", "全部 ${modeApps().size}", "#475569")
+        names.forEach { n ->
+            if (n == "\u0000") chip(n, "未分類 ${counts[""] ?: 0}", "#64748B")
+            else chip(n, "$n ${counts[n] ?: 0}", Categories.color(n))
+        }
+    }
+
+    private val sortNames = linkedMapOf("name" to "名稱", "pkg" to "套件名稱", "size" to "大小（大→小）",
+        "install" to "安裝日期（新→舊）", "update" to "更新日期（新→舊）", "cat" to "分類")
+
+    private fun chooseSort() {
+        val keys = sortNames.keys.toList()
+        AlertDialog.Builder(this).setTitle("排序方式").setSingleChoiceItems(sortNames.values.toTypedArray(), keys.indexOf(appSort)) { d, w ->
+            appSort = keys[w]; d.dismiss(); renderApps()
+            if (!appsDetailed && appSort in setOf("size", "install", "update")) toast("目前讀不到大小／日期，需要能執行 flasher_helper.jar")
+        }.show()
+    }
+
+    private fun fmtSize(b: Long) = when {
+        b <= 0 -> ""
+        b >= 1L shl 30 -> "%.1f GB".format(b / 1073741824.0)
+        b >= 1L shl 20 -> "%.1f MB".format(b / 1048576.0)
+        else -> "${b / 1024} KB"
+    }
+
+    private fun renderApps() {
+        appSortBtn.text = "排序：" + (sortNames[appSort] ?: "名稱").substringBefore("（")
+        if (appCatRow.childCount == 0 && apps.isNotEmpty()) renderCatChips()
+        val q = appFilter.text.toString().trim().lowercase()
+        var shown = modeApps().filter { q.isEmpty() || it.pkg.lowercase().contains(q) || it.label.lowercase().contains(q) }
+        when (appCat) {
+            "" -> {}
+            "\u0000" -> shown = shown.filter { catOf(it).isEmpty() }
+            else -> shown = shown.filter { catOf(it) == appCat }
+        }
+        val byName = compareBy<AppInfo, String>(java.text.Collator.getInstance(Locale.TAIWAN)) { it.label }
+        shown = when (appSort) {
+            "pkg" -> shown.sortedBy { it.pkg }
+            "size" -> shown.sortedByDescending { it.size }
+            "install" -> shown.sortedByDescending { it.firstInstall }
+            "update" -> shown.sortedByDescending { it.lastUpdate }
+            "cat" -> shown.sortedWith(compareBy<AppInfo> { catOf(it).ifEmpty { "￿" } }.then(byName))
+            else -> shown.sortedWith(byName)
+        }
+        val total = modeApps().size
+        appCount.text = "共 $total 個，顯示 ${shown.size} 個（點一下可停用／啟用／移除／設定分類）"
+        appList.removeAllViews()
+        val df = SimpleDateFormat("yyyy/MM/dd", Locale.US)
+        shown.take(400).forEach { a ->
+            val cat = catOf(a)
+            val off = !a.enabled
+            appList.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(TextView(this@MainActivity).apply {
+                        text = (if (off) "⛔ " else "") + a.label
+                        textSize = 15f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(if (off) muted else fg)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    if (cat.isNotEmpty()) addView(TextView(this@MainActivity).apply {
+                        text = cat
+                        textSize = 11f
+                        setTextColor(Color.WHITE)
+                        setPadding(dp(8), dp(2), dp(8), dp(2))
+                        background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(Color.parseColor(Categories.color(cat))) }
+                    })
+                })
+                val meta = mutableListOf(a.pkg)
+                if (a.version.isNotEmpty()) meta += "v${a.version}"
+                fmtSize(a.size).takeIf { it.isNotEmpty() }?.let { meta += it }
+                when (appSort) {
+                    "install" -> if (a.firstInstall > 0) meta += "安裝 ${df.format(Date(a.firstInstall))}"
+                    "update" -> if (a.lastUpdate > 0) meta += "更新 ${df.format(Date(a.lastUpdate))}"
+                }
+                if (a.system) meta += "系統"
+                addView(TextView(this@MainActivity).apply { text = meta.joinToString(" · "); textSize = 12f; setTextColor(muted) })
+                setOnClickListener { appActions(a) }
+            })
+        }
+        if (shown.size > 400) appList.addView(hint("只顯示前 400 個，請用搜尋或分類縮小範圍"))
+    }
+
+    private fun appActions(a: AppInfo) {
+        val off = !a.enabled
+        val pkg = a.pkg
+        val items = arrayOf(if (off) "✅ 啟用" else "⛔ 停用（可隨時再啟用）", "🗑 移除（僅目前使用者，可用指令恢復）",
+            "🏷 設定分類（目前：${catOf(a).ifEmpty { "未分類" }}）", "📋 複製套件名稱")
+        AlertDialog.Builder(this).setTitle(if (a.label != pkg) "${a.label}\n$pkg" else pkg).setItems(items) { _, which ->
             when (which) {
                 0 -> runAppCmd(if (off) "pm enable $pkg" else "pm disable-user --user 0 $pkg")
                 1 -> AlertDialog.Builder(this).setTitle("移除 App")
-                    .setMessage("確定要移除 $pkg 嗎？\n\n系統 App 移除後可用指令恢復：\ncmd package install-existing $pkg")
+                    .setMessage("確定要移除 ${a.label}（$pkg）嗎？\n\n系統 App 移除後可用指令恢復：\ncmd package install-existing $pkg")
                     .setPositiveButton("移除") { _, _ -> runAppCmd("pm uninstall --user 0 $pkg") }
                     .setNegativeButton("取消", null).show()
-                2 -> {
+                2 -> chooseCategory(a)
+                3 -> {
                     (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("pkg", pkg))
                     toast("已複製")
                 }
             }
         }.show()
+    }
+
+    private fun chooseCategory(a: AppInfo) {
+        val names = (Categories.names + appCats.values).distinct()
+        val items = names + listOf("＋ 新分類…", "↩️ 清除手動分類（改回自動判斷）")
+        AlertDialog.Builder(this).setTitle("${a.label} 的分類").setItems(items.toTypedArray()) { _, w ->
+            when {
+                w < names.size -> saveCategory(a.pkg, names[w])
+                w == names.size -> {
+                    val e = edit("分類名稱", InputType.TYPE_CLASS_TEXT)
+                    AlertDialog.Builder(this).setTitle("新分類").setView(e)
+                        .setPositiveButton("確定") { _, _ -> e.text.toString().trim().takeIf { it.isNotEmpty() }?.let { saveCategory(a.pkg, it) } }
+                        .setNegativeButton("取消", null).show()
+                }
+                else -> saveCategory(a.pkg, null)
+            }
+        }.show()
+    }
+
+    /** 分類存在對方手機的 /sdcard/FlasherTool/app_categories.json，電腦版讀得到 */
+    private fun saveCategory(pkg: String, cat: String?) {
+        if (!requireConn()) return
+        io.execute {
+            try {
+                val m = Categories.parse(adb.shell("cat ${Categories.REMOTE} 2>/dev/null"))
+                if (cat == null) m.remove(pkg) else m[pkg] = cat
+                val data = Categories.toJson(m).toByteArray(Charsets.UTF_8)
+                adb.execIn("sh -c 'mkdir -p ${Categories.REMOTE_DIR} && head -c ${data.size} > ${Categories.REMOTE}'", data.inputStream(), data.size.toLong())
+                appCats = m
+                log("🏷 $pkg → ${cat ?: "自動判斷"}（已存到對方手機，電腦版也會套用）")
+                main.post { renderCatChips(); renderApps() }
+            } catch (e: Exception) {
+                log("❌ 儲存分類失敗：${e.message}")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 安裝 APK
+    private val apkPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        val names = uris.joinToString("\n") { "  • ${uriName(it)}（${fmtSize(uriSize(it))}）" }
+        AlertDialog.Builder(this).setTitle("安裝 APK")
+            .setMessage("即將安裝到對方手機（已安裝的會直接更新）：\n\n$names\n\n目標：$connectedHost")
+            .setPositiveButton("安裝") { _, _ -> io.execute { installApks(uris) } }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun pickApk() {
+        if (!requireConn()) return
+        apkPicker.launch(arrayOf("application/vnd.android.package-archive", "application/octet-stream"))
+    }
+
+    private fun installApks(uris: List<android.net.Uri>) {
+        var ok = 0
+        for ((i, u) in uris.withIndex()) {
+            val name = uriName(u)
+            if (!name.lowercase().endsWith(".apk")) {
+                log("⏭️ $name 不是 .apk，略過" + if (name.lowercase().matches(Regex(".*\\.(apks|xapk|apkm)$"))) "（分割安裝包請先解壓縮）" else "")
+                continue
+            }
+            log("❯ 安裝 $name（${i + 1}/${uris.size}）")
+            try {
+                val res = contentResolver.openFileDescriptor(u, "r")!!.use { pfd ->
+                    val size = pfd.statSize
+                    var lastPct = -1L
+                    java.io.FileInputStream(pfd.fileDescriptor).use { input ->
+                        adb.execIn("cmd package install -r -S $size", input, size) { d ->
+                            val pct = d * 100 / size.coerceAtLeast(1)
+                            if (pct != lastPct) lastPct = pct else return@execIn
+                            main.post { appCount.text = "安裝 $name：${d * 100 / size.coerceAtLeast(1)}%（${fmtSize(d)}／${fmtSize(size)}）" }
+                        }
+                    }
+                }.trim()
+                if (res.contains("Success")) { ok++; log("✅ 已安裝 $name") }
+                else log("❌ 安裝 $name 失敗：${res.ifEmpty { "沒有回應" }}")
+            } catch (e: Exception) {
+                log("❌ 安裝 $name 失敗：${e.message}")
+            }
+        }
+        main.post { toast("安裝完成 $ok／${uris.size}"); loadApps() }
     }
 
     private fun runAppCmd(cmd: String) {
@@ -1262,7 +1580,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ------------------------------------------------------------------ 小工具
+    private val hintShown = HashMap<Int, Long>()
+
     private fun log(msg: String) {
+        logLine(msg)
+        if (msg.startsWith("💡") || msg.startsWith("❯")) return
+        val (rule, hint) = ErrorHints.explain(msg) ?: return
+        val now = System.currentTimeMillis()
+        synchronized(hintShown) {
+            if (now - (hintShown[rule] ?: 0L) < 20_000) return
+            hintShown[rule] = now
+        }
+        logLine("💡 $hint")
+    }
+
+    private fun logLine(msg: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
         main.post {
             val color = when {
