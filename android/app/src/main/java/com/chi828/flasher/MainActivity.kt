@@ -321,6 +321,10 @@ class MainActivity : AppCompatActivity() {
         shotView = ImageView(this).apply { adjustViewBounds = true; visibility = View.GONE }
         col.addView(shotView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(360)))
 
+        col.addView(section("💾 備份對方分割區（需要 Root）"))
+        col.addView(button("💾 選擇分割區並備份", "#0D9488") { backupParts() })
+        col.addView(hint("對方手機開機進系統、已 Root（Magisk／KSU 要允許 Shell 的 Root 請求），備份檔存到這支手機的「下載/FlasherTool」。刷機前先備份 boot／init_boot，刷壞了可以刷回去。"))
+
         col.addView(section("📡 免配對重連"))
         col.addView(button("開啟 5555 埠（adb tcpip 5555）", "#0891B2") { tcpip() })
         col.addView(hint("開啟後可直接用「IP:5555」連線，不用每次找無線偵錯的埠號；對方手機重新開機後會失效。"))
@@ -537,56 +541,101 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectUsbTarget(t: UsbTarget) {
         log("🔌 連接 USB：${t.label}")
-        io.execute {
-            try {
-                try { adb.disconnect() } catch (_: Exception) {}
-                closeUsb()
-                if (!UsbFinder.ensurePermission(this, t.device)) {
-                    log("❌ 沒有取得 USB 使用權限：請在跳出的視窗按「確定」")
-                    return@execute
-                }
-                val bulk = UsbFinder.open(this, t)
-                usbBulk = bulk
-                if (t.fastboot) {
-                    val fb = Fastboot(bulk)
-                    fastboot = fb
-                    connectedHost = t.device.productName ?: "Fastboot"
-                    log("✅ 已用 USB 連上（Fastboot 模式）")
-                    main.post { updateStatus(); infoText.text = "Fastboot 模式：請到「⚡ 刷機」分頁操作" }
-                    readFastbootInfo()
-                } else {
-                    log("⏳ 第一次連線請看對方手機螢幕，勾選「一律允許」後按「允許」")
-                    val ok = adb.connect(bulk.input, bulk.adbOutput, bulk)
-                    if (ok || adb.isConnected) {
-                        connectedHost = t.device.productName ?: "USB"
-                        packages = emptyList()
-                        log("✅ 已用 USB 連上 ${connectedHost}")
-                        main.post { updateStatus() }
-                        readInfoNow()
-                    } else {
-                        log("❌ USB 連線沒有回應：請在對方手機按「允許 USB 偵錯」，再按一次「用 USB 線連接」")
-                        closeUsb()
-                    }
-                }
-            } catch (e: Exception) {
-                log("❌ USB 連線失敗：${e.message ?: e.javaClass.simpleName}")
-                closeUsb()
+        io.execute { openUsbTarget(t) }
+    }
+
+    /** 在 io 執行緒呼叫：取得權限、開啟 USB，依模式連上 ADB 或 Fastboot；成功回傳 true */
+    private fun openUsbTarget(t: UsbTarget): Boolean {
+        var ok = false
+        try {
+            try { adb.disconnect() } catch (_: Exception) {}
+            closeUsb()
+            if (!UsbFinder.ensurePermission(this, t.device)) {
+                log("❌ 沒有取得 USB 使用權限：請在跳出的視窗按「確定」")
+                return false
             }
-            main.post { updateStatus() }
+            val bulk = UsbFinder.open(this, t)
+            usbBulk = bulk
+            if (t.fastboot) {
+                fastboot = Fastboot(bulk)
+                connectedHost = t.device.productName ?: "Fastboot"
+                log("✅ 已用 USB 連上（Fastboot 模式）")
+                main.post { updateStatus(); infoText.text = "Fastboot 模式：請到「⚡ 刷機」分頁操作" }
+                readFastbootInfo()
+                ok = true
+            } else {
+                log("⏳ 第一次連線請看對方手機螢幕，勾選「一律允許」後按「允許」")
+                val c = adb.connect(bulk.input, bulk.adbOutput, bulk)
+                if (c || adb.isConnected) {
+                    connectedHost = t.device.productName ?: "USB"
+                    packages = emptyList()
+                    log("✅ 已用 USB 連上 ${connectedHost}")
+                    main.post { updateStatus() }
+                    readInfoNow()
+                    ok = true
+                } else {
+                    log("❌ USB 連線沒有回應：請在對方手機按「允許 USB 偵錯」，再按一次「用 USB 線連接」")
+                    closeUsb()
+                }
+            }
+        } catch (e: Exception) {
+            log("❌ USB 連線失敗：${e.message ?: e.javaClass.simpleName}")
+            closeUsb()
         }
+        main.post { updateStatus() }
+        return ok
+    }
+
+    /** 等對方重開到指定模式後自動重新連線（一鍵流程用），最多等 timeoutSec 秒 */
+    private fun waitUsb(fastbootMode: Boolean, timeoutSec: Int = 90): Boolean {
+        val end = System.currentTimeMillis() + timeoutSec * 1000L
+        log(if (fastbootMode) "⏳ 等待對方進入 Fastboot 模式…" else "⏳ 等待對方的 ADB（Recovery／Sideload）出現…")
+        while (System.currentTimeMillis() < end) {
+            val t = UsbFinder.find(this).firstOrNull { it.fastboot == fastbootMode }
+            if (t != null && openUsbTarget(t)) return true
+            Thread.sleep(1500)
+        }
+        log("❌ 等了 $timeoutSec 秒還沒偵測到對方，請確認 OTG 線與對方手機的畫面")
+        return false
+    }
+
+    /** 從背景執行緒跳出對話框並等使用者回答 */
+    private fun askBlocking(title: String, msg: String, ok: String = "繼續", cancel: String = "取消"): Boolean {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var answer = false
+        main.post {
+            AlertDialog.Builder(this).setTitle(title).setMessage(msg).setCancelable(false)
+                .setPositiveButton(ok) { _, _ -> answer = true; latch.countDown() }
+                .setNegativeButton(cancel) { _, _ -> latch.countDown() }
+                .show()
+        }
+        latch.await()
+        return answer
     }
 
     // ------------------------------------------------------------------ 刷機（Fastboot／Sideload）
+    private val flashParts = arrayOf(
+        "boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "vbmeta_vendor", "recovery",
+        "system", "system_ext", "vendor", "product", "odm", "vendor_dlkm", "system_dlkm", "super", "自訂分割區名稱…",
+    )
+
     private fun buildFlashPage(): View {
         val col = column()
         col.addView(hint("刷機要用 OTG 線連接（Bootloader／Recovery 模式沒有 Wi-Fi）。先在「連線」頁按「🔌 用 USB 線連接」。"))
-        col.addView(section("⚡ Fastboot（Bootloader 模式）"))
+
+        col.addView(section("🚀 一鍵完整刷機流程"))
+        col.addView(hint("依序：刷前置鏡像（Fastboot）→ 重開到 Recovery → Sideload ROM → Sideload Root（可選）→ 開機。每一步需要你在對方手機上操作時會跳出提示。"))
+        col.addView(button("🚀 開始一鍵流程", "#7C3AED") { startOneClick() })
+
+        col.addView(section("⚡ Fastboot（Bootloader／Fastbootd 模式）"))
         col.addView(card {
             fbInfo = TextView(this@MainActivity).apply { setTextColor(fg); textSize = 14f; text = "尚未連上 Fastboot 裝置" }
             addView(fbInfo)
             addView(button("🔄 讀取資訊", "#475569") { io.execute { readFastbootInfo() } })
         })
-        col.addView(button("💾 刷入鏡像（boot / init_boot / vendor_boot / dtbo / vbmeta…）", "#DC2626") { pickFlash() })
+        col.addView(button("💾 刷入鏡像（選分割區）", "#DC2626") { pickFlash() })
+        col.addView(button("📂 一次刷多個鏡像（依檔名自動對應分割區）", "#B91C1C") { pickFlashMany() })
+        col.addView(hint("system／vendor／product 等動態分割區要在 Fastbootd 模式刷；超過單次上限的大檔會自動分段傳送。"))
         col.addView(row(
             button("切到 A 槽", "#3B82F6") { fbSimple("set_active:a", "切換到 A 槽") },
             button("切到 B 槽", "#3B82F6") { fbSimple("set_active:b", "切換到 B 槽") },
@@ -599,10 +648,16 @@ class MainActivity : AppCompatActivity() {
             button("Recovery", "#6B7280") { fbSimple("reboot-recovery", "重新啟動到 Recovery", closeAfter = true) },
             button("Fastbootd", "#6B7280") { fbSimple("reboot-fastboot", "重新啟動到 Fastbootd", closeAfter = true) },
         ))
+        col.addView(button("🔓 解鎖 Bootloader（會清除對方所有資料）", "#991B1B") { unlockBootloader() })
 
-        col.addView(section("📦 Sideload 刷入 ROM（Recovery）"))
-        col.addView(hint("對方手機進 Recovery → 選「Apply update from ADB」（或用「🧰 工具 → Sideload 模式」），再用 USB 線連接，然後選擇 ROM 的 zip。"))
-        col.addView(button("📦 選擇 ROM 並開始 Sideload", "#7C3AED") { pickSideload() })
+        col.addView(section("📦 Sideload（Recovery 的 Apply update from ADB）"))
+        col.addView(hint("對方手機進 Recovery → 選「Apply update from ADB」（或用「🧰 工具 → Sideload 模式」），再用 USB 線連接。"))
+        col.addView(button("📦 Sideload 刷入 ROM", "#7C3AED") { pickSideload("ROM") })
+        col.addView(row(
+            button("🧩 Sideload 刷入 Root zip", "#0D9488") { pickSideload("Root（Magisk／KSU）") },
+            button("⬇️ 下載最新 Magisk", "#0F766E") { downloadMagisk(thenFlash = false) },
+        ))
+        col.addView(hint("Magisk 的 APK 可以直接當 zip 用 Sideload 刷入；KernelSU／APatch 請選它們提供的刷機 zip。"))
 
         flashStatus = hint("")
         col.addView(flashStatus)
@@ -638,7 +693,7 @@ class MainActivity : AppCompatActivity() {
             val text = "機型：${product.ifEmpty { "—" }}　模式：$mode\n槽位：${slot.uppercase().ifEmpty { "—" }}　Bootloader：$bl\n" +
                     "單次可傳：${if (maxDl > 0) "${maxDl / 1048576} MB" else "—"}"
             main.post { fbInfo.text = text }
-            log("⚡ Fastboot：$product · 槽位 ${slot.ifEmpty { "—" }} · $bl")
+            log("⚡ Fastboot：$product · $mode · 槽位 ${slot.ifEmpty { "—" }} · $bl")
             if (unlocked == "no") log("💡 Bootloader 已鎖定，刷入鏡像會被拒絕（Flashing is not allowed in Lock State）")
         } catch (e: Exception) {
             log("❌ 讀取 Fastboot 資訊失敗：${e.message}")
@@ -673,14 +728,78 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("取消", null).show()
     }
 
+    private fun unlockBootloader() {
+        val fb = requireFastboot() ?: return
+        AlertDialog.Builder(this).setTitle("⚠️ 解鎖 Bootloader")
+            .setMessage("解鎖會清除對方手機的所有資料（照片、App、帳號），而且部分品牌會失去保固。\n\n" +
+                    "解鎖前對方手機要先在「開發人員選項」開啟「OEM 解鎖」。小米／Redmi／POCO 要用官方解鎖工具，這裡無法解鎖。\n\n確定要解鎖嗎？")
+            .setPositiveButton("我了解，繼續") { _, _ ->
+                AlertDialog.Builder(this).setTitle("最後確認")
+                    .setMessage("送出後請看對方手機，用音量鍵選「Unlock the bootloader」，再按電源鍵確認。")
+                    .setPositiveButton("送出解鎖指令") { _, _ ->
+                        io.execute {
+                            try {
+                                log("❯ fastboot flashing unlock")
+                                try {
+                                    fb.command("flashing unlock", { log("  $it") }, 120_000)
+                                } catch (e: FastbootException) {
+                                    if (e.message?.contains("unknown", true) == true) {
+                                        log("❯ fastboot oem unlock（舊機型）")
+                                        fb.command("oem unlock", { log("  $it") }, 120_000)
+                                    } else throw e
+                                }
+                                log("✅ 已送出解鎖指令，請在對方手機上確認；完成後手機會清除資料並重開")
+                            } catch (e: Exception) {
+                                log("❌ 解鎖失敗：${e.message}\n  請確認已開啟「OEM 解鎖」，或這個品牌需要官方解鎖工具")
+                            }
+                        }
+                    }.setNegativeButton("取消", null).show()
+            }.setNegativeButton("取消", null).show()
+    }
+
     private fun pickFlash() {
         requireFastboot() ?: return
-        val parts = arrayOf("boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "recovery")
-        AlertDialog.Builder(this).setTitle("要刷入哪個分割區？").setItems(parts) { _, w ->
-            val part = parts[w]
-            pickAction = { uri -> confirmFlash(part, uri) }
-            picker.launch(arrayOf("*/*"))
+        AlertDialog.Builder(this).setTitle("要刷入哪個分割區？").setItems(flashParts) { _, w ->
+            if (w == flashParts.size - 1) {
+                val e = edit("分割區名稱，例如 modem", InputType.TYPE_CLASS_TEXT)
+                AlertDialog.Builder(this).setTitle("自訂分割區").setView(e)
+                    .setPositiveButton("選擇檔案") { _, _ ->
+                        val part = e.text.toString().trim()
+                        if (part.isNotEmpty()) { pickAction = { uri -> confirmFlash(listOf(part to uri)) }; picker.launch(arrayOf("*/*")) }
+                    }.setNegativeButton("取消", null).show()
+            } else {
+                val part = flashParts[w]
+                pickAction = { uri -> confirmFlash(listOf(part to uri)) }
+                picker.launch(arrayOf("*/*"))
+            }
         }.show()
+    }
+
+    private val multiPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        val items = mutableListOf<Pair<String, android.net.Uri>>()
+        val skipped = mutableListOf<String>()
+        for (u in uris) {
+            val part = partFromName(uriName(u))
+            if (part != null) items += part to u else skipped += uriName(u)
+        }
+        if (skipped.isNotEmpty()) log("💡 看不出要刷哪個分割區，已略過：${skipped.joinToString("、")}")
+        if (items.isEmpty()) toast("沒有可以對應分割區的 .img 檔") else confirmFlash(items)
+    }
+
+    /** 依檔名判斷分割區：boot.img → boot、magisk_patched-xxx.img → boot（需要確認）、vendor_boot_a.img → vendor_boot */
+    private fun partFromName(name: String): String? {
+        val n = name.lowercase()
+        if (!n.endsWith(".img")) return null
+        var base = n.removeSuffix(".img").removeSuffix("_a").removeSuffix("_b")
+        if (base.startsWith("magisk_patched") || base.startsWith("kernelsu") || base.startsWith("apatch")) return null
+        base = base.replace('-', '_')
+        return flashParts.dropLast(1).firstOrNull { it == base }
+    }
+
+    private fun pickFlashMany() {
+        requireFastboot() ?: return
+        multiPicker.launch(arrayOf("*/*"))
     }
 
     private fun uriName(uri: android.net.Uri): String {
@@ -693,66 +812,215 @@ class MainActivity : AppCompatActivity() {
     private fun uriSize(uri: android.net.Uri): Long =
         contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
 
-    private fun confirmFlash(part: String, uri: android.net.Uri) {
-        val name = uriName(uri)
-        val size = uriSize(uri)
-        if (size <= 0) return toast("讀不到檔案大小")
-        if (!name.lowercase().endsWith(".img")) log("💡 選的檔案不是 .img（$name），請確認是要刷的鏡像")
+    private fun confirmFlash(items: List<Pair<String, android.net.Uri>>) {
+        val lines = items.joinToString("\n") { (p, u) -> "  • $p ← ${uriName(u)}（${uriSize(u) / 1048576} MB）" }
+        items.forEach { (_, u) -> if (!uriName(u).lowercase().endsWith(".img")) log("💡 ${uriName(u)} 不是 .img，請確認是要刷的鏡像") }
         AlertDialog.Builder(this).setTitle("確認刷入")
-            .setMessage("即將把\n\n  $name（${size / 1024} KB）\n\n刷入對方手機的「$part」分割區。\n刷錯檔案可能無法開機，確定嗎？\n\n目標：$connectedHost")
-            .setPositiveButton("刷入") { _, _ -> doFlash(part, uri, name, size) }
+            .setMessage("即將刷入對方手機：\n\n$lines\n\n刷錯檔案可能無法開機，確定嗎？\n\n目標：$connectedHost")
+            .setPositiveButton("刷入") { _, _ -> io.execute { flashItems(items) } }
             .setNegativeButton("取消", null).show()
     }
 
-    private fun doFlash(part: String, uri: android.net.Uri, name: String, size: Long) {
-        val fb = requireFastboot() ?: return
-        log("❯ fastboot flash $part $name")
-        io.execute {
+    /** 在 io 執行緒依序刷入，任何一個失敗就停止；回傳是否全部成功 */
+    private fun flashItems(items: List<Pair<String, android.net.Uri>>): Boolean {
+        val fb = fastboot ?: run { log("❌ 沒有連上 Fastboot 裝置"); return false }
+        for ((i, pair) in items.withIndex()) {
+            val (part, uri) = pair
+            val name = uriName(uri)
+            log("❯ fastboot flash $part $name（${i + 1}/${items.size}）")
             try {
-                contentResolver.openInputStream(uri)!!.use { input ->
-                    val target = fb.flash(part, input, size, { log("  $it") }) { done ->
-                        setProgress("傳送 $name：${done / 1048576} / ${size / 1048576} MB", done, size)
+                contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                    val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
+                    val size = pfd.statSize
+                    val target = fb.flashImage(part, ch, size, { log("  $it") }) { done, total ->
+                        setProgress("刷入 $part（${i + 1}/${items.size}）：${done / 1048576} / ${total / 1048576} MB", done, total)
                     }
-                    setProgress("✅ 已刷入 $target", size, size)
-                    log("🎉 已刷入 $target ← $name")
+                    log("✅ 已刷入 $target ← $name")
                 }
             } catch (e: Exception) {
-                log("❌ 刷入失敗：${e.message}")
-                setProgress("❌ 刷入失敗", 0, 1)
+                log("❌ 刷入 $part 失敗：${e.message}")
+                setProgress("❌ 刷入 $part 失敗", 0, 1)
+                return false
             }
         }
+        setProgress("✅ 全部刷入完成（${items.size} 個）", 1, 1)
+        log("🎉 ${items.size} 個鏡像全部刷入成功")
+        return true
     }
 
-    private fun pickSideload() {
+    private fun pickSideload(label: String) {
         if (fastboot != null) return toast("對方現在是 Fastboot 模式；Sideload 要在 Recovery 的「Apply update from ADB」畫面")
         if (connectedHost == null || !adb.isConnected) return toast("請先讓對方進入 Recovery 的 Sideload 畫面，並用 USB 線連接")
         pickAction = { uri ->
             val name = uriName(uri)
             val size = uriSize(uri)
             if (size <= 0) toast("讀不到檔案大小")
-            else AlertDialog.Builder(this).setTitle("確認 Sideload")
+            else AlertDialog.Builder(this).setTitle("確認 Sideload $label")
                 .setMessage("即將把\n\n  $name（${size / 1048576} MB）\n\n透過 Sideload 刷入對方手機。過程中不要拔線、兩支手機都要有足夠電量，確定嗎？")
-                .setPositiveButton("開始") { _, _ -> doSideload(uri, name, size) }
+                .setPositiveButton("開始") { _, _ -> io.execute { sideloadUri(uri, label) } }
                 .setNegativeButton("取消", null).show()
         }
-        picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+        picker.launch(arrayOf("application/zip", "application/vnd.android.package-archive", "application/octet-stream", "*/*"))
     }
 
-    private fun doSideload(uri: android.net.Uri, name: String, size: Long) {
-        log("❯ adb sideload $name")
-        io.execute {
-            try {
-                contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
-                    adb.sideload(pfd, size) { done ->
-                        setProgress("Sideload $name：${done * 100 / size}%（${done / 1048576} / ${size / 1048576} MB）", done, size)
+    private fun sideloadUri(uri: android.net.Uri, label: String): Boolean =
+        contentResolver.openFileDescriptor(uri, "r")?.use { sideloadPfd(it, uriName(uri), label) } ?: false
+
+    private fun sideloadPfd(pfd: android.os.ParcelFileDescriptor, name: String, label: String): Boolean {
+        val size = pfd.statSize
+        log("❯ adb sideload $name（$label）")
+        return try {
+            adb.sideload(pfd, size) { done ->
+                setProgress("Sideload $label：${done * 100 / size}%（${done / 1048576} / ${size / 1048576} MB）", done, size)
+            }
+            setProgress("✅ Sideload $label 完成", size, size)
+            log("🎉 Sideload $label 傳送完成，請看對方手機 Recovery 的畫面確認安裝結果")
+            true
+        } catch (e: Exception) {
+            log("❌ Sideload $label 失敗：${e.message}")
+            setProgress("❌ Sideload 失敗", 0, 1)
+            false
+        }
+    }
+
+    /** 從 GitHub 下載最新的 Magisk（APK 可直接當 zip Sideload），存在 App 的資料夾 */
+    private fun downloadMagisk(thenFlash: Boolean, done: ((File?) -> Unit)? = null) {
+        log("⬇️ 查詢最新的 Magisk…")
+        bg.execute {
+            val f = try {
+                val conn = java.net.URL("https://api.github.com/repos/topjohnwu/Magisk/releases/latest").openConnection() as java.net.HttpURLConnection
+                conn.setRequestProperty("User-Agent", "FlasherTool-Mobile")
+                val json = org.json.JSONObject(conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                val assets = json.getJSONArray("assets")
+                var rel: AppRelease? = null
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    val name = a.getString("name")
+                    if (name.endsWith(".apk") && !name.contains("debug")) {
+                        rel = AppRelease(json.optString("tag_name"), "", a.getString("browser_download_url"), name,
+                            a.optLong("size"), a.optString("digest", "").removePrefix("sha256:").lowercase().ifEmpty { null })
+                        break
                     }
                 }
-                setProgress("✅ Sideload 完成", size, size)
-                log("🎉 Sideload 傳送完成，請看對方手機 Recovery 的畫面確認安裝結果")
+                rel ?: throw java.io.IOException("找不到 Magisk APK")
+                log("📥 下載 ${rel.apkName}（${rel.size / 1048576} MB）")
+                val file = Updater.download(rel, File(filesDir, "root")) { d, t -> setProgress("下載 Magisk：${d / 1048576} / ${t / 1048576} MB", d, t) }
+                setProgress("✅ 已下載 ${rel.apkName}", 1, 1)
+                log("✅ 已下載 ${rel.apkName}（SHA-256 校驗通過）")
+                prefs.edit().putString("magisk_file", file.absolutePath).apply()
+                file
             } catch (e: Exception) {
-                log("❌ Sideload 失敗：${e.message}")
-                setProgress("❌ Sideload 失敗", 0, 1)
+                log("❌ 下載 Magisk 失敗：${e.message}")
+                null
             }
+            if (done != null) done(f)
+            else if (f != null && !thenFlash) main.post {
+                AlertDialog.Builder(this).setTitle("已下載 Magisk")
+                    .setMessage("${f.name}\n\n對方手機在 Recovery 的「Apply update from ADB」並用 USB 連上後，可以直接刷入。要現在刷入嗎？")
+                    .setPositiveButton("刷入") { _, _ ->
+                        if (fastboot != null || !adb.isConnected) toast("請先讓對方進入 Recovery 的 Sideload 畫面，並用 USB 線連接")
+                        else io.execute { android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { sideloadPfd(it, f.name, "Root（Magisk）") } }
+                    }.setNegativeButton("稍後", null).show()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 一鍵流程
+    private var ocImages: List<Pair<String, android.net.Uri>> = emptyList()
+    private var ocRom: android.net.Uri? = null
+
+    private val ocImagesPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        ocImages = (uris ?: emptyList()).mapNotNull { u -> partFromName(uriName(u))?.let { it to u } }
+        ocAskRom()
+    }
+
+    private fun startOneClick() {
+        AlertDialog.Builder(this).setTitle("🚀 一鍵完整刷機流程")
+            .setMessage("步驟 1／3：要先用 Fastboot 刷前置鏡像嗎？（例如新 ROM 附的 boot、init_boot、vendor_boot、dtbo、vbmeta）\n\n" +
+                    "選「選擇鏡像」可一次選多個 .img，會依檔名自動對應分割區。")
+            .setPositiveButton("選擇鏡像") { _, _ -> ocImagesPicker.launch(arrayOf("*/*")) }
+            .setNeutralButton("略過") { _, _ -> ocImages = emptyList(); ocAskRom() }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun ocAskRom() {
+        AlertDialog.Builder(this).setTitle("步驟 2／3：選擇 ROM")
+            .setMessage("選擇要用 Sideload 刷入的 ROM（.zip）。")
+            .setPositiveButton("選擇 ROM") { _, _ ->
+                pickAction = { uri -> ocRom = uri; ocAskRoot() }
+                picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun ocAskRoot() {
+        val saved = prefs.getString("magisk_file", null)?.let { File(it) }?.takeIf { it.exists() }
+        val items = mutableListOf("不刷 Root", "選擇 Root zip（Magisk／KSU／APatch）", "下載最新 Magisk 並刷入")
+        if (saved != null) items.add(1, "使用已下載的 ${saved.name}")
+        AlertDialog.Builder(this).setTitle("步驟 3／3：要一起刷 Root 嗎？")
+            .setItems(items.toTypedArray()) { _, w ->
+                when (items[w]) {
+                    "不刷 Root" -> ocConfirm(null, null)
+                    "下載最新 Magisk 並刷入" -> downloadMagisk(thenFlash = true) { f -> main.post { if (f != null) ocConfirm(null, f) } }
+                    "選擇 Root zip（Magisk／KSU／APatch）" -> {
+                        pickAction = { uri -> ocConfirm(uri, null) }
+                        picker.launch(arrayOf("application/zip", "application/vnd.android.package-archive", "*/*"))
+                    }
+                    else -> ocConfirm(null, saved)
+                }
+            }.show()
+    }
+
+    private fun ocConfirm(rootUri: android.net.Uri?, rootFile: File?) {
+        val rom = ocRom ?: return
+        val steps = mutableListOf<String>()
+        if (ocImages.isNotEmpty()) steps += "刷入前置鏡像：" + ocImages.joinToString("、") { it.first }
+        steps += "重開到 Recovery → Sideload ROM：${uriName(rom)}"
+        val rootName = rootUri?.let { uriName(it) } ?: rootFile?.name
+        if (rootName != null) steps += "Sideload Root：$rootName"
+        steps += "完成後在對方 Recovery 選「Reboot system now」"
+        AlertDialog.Builder(this).setTitle("確認一鍵流程")
+            .setMessage(steps.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n") +
+                    "\n\n過程中不要拔線，兩支手機都要有足夠電量。需要你在對方手機上操作時會跳出提示。\n\n目標：${connectedHost ?: "（稍後用 USB 連接）"}")
+            .setPositiveButton("開始") { _, _ -> io.execute { runOneClick(ocImages, rom, rootUri, rootFile) } }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun runOneClick(images: List<Pair<String, android.net.Uri>>, rom: android.net.Uri, rootUri: android.net.Uri?, rootFile: File?) {
+        log("\n=== 🚀 一鍵完整刷機流程 ===")
+        if (images.isNotEmpty()) {
+            if (fastboot == null) {
+                if (adb.isConnected && connectedHost != null) {
+                    log("🔁 對方目前在 ADB 模式，重開到 Bootloader…")
+                    adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (_: Exception) {}; closeUsb()
+                } else if (!askBlocking("連接 Fastboot", "請讓對方手機進入 Bootloader（Fastboot）模式並接上 OTG 線，然後按「繼續」。")) return
+                if (!waitUsb(fastbootMode = true)) return
+            }
+            if (!flashItems(images)) { log("⏹ 一鍵流程已停止（刷入鏡像失敗）"); return }
+            log("🔁 重開到 Recovery…")
+            try { fastboot?.command("reboot-recovery", { log("  $it") }) } catch (e: Exception) { log("⚠️ ${e.message}") }
+            closeUsb(); connectedHost = null; main.post { updateStatus() }
+        }
+        if (!askBlocking("進入 Sideload", "請在對方手機的 Recovery 選「Apply update」→「Apply from ADB」（或 Install update from ADB），出現等待畫面後按「繼續」。")) {
+            log("⏹ 一鍵流程已取消"); return
+        }
+        if (!(adb.isConnected && fastboot == null && connectedHost != null) && !waitUsb(fastbootMode = false)) return
+        if (!sideloadUri(rom, "ROM")) { log("⏹ 一鍵流程已停止（Sideload ROM 失敗）"); return }
+        if (rootUri != null || rootFile != null) {
+            try { adb.disconnect() } catch (_: Exception) {}
+            closeUsb(); connectedHost = null; main.post { updateStatus() }
+            if (!askBlocking("刷入 Root", "ROM 已傳送完成。\n\n請等對方 Recovery 顯示安裝完成；如果它要求「先重開到 Recovery」請照做。\n然後再選一次「Apply from ADB」，出現等待畫面後按「繼續」。")) {
+                log("⏹ 已略過 Root"); return
+            }
+            if (!waitUsb(fastbootMode = false)) return
+            val ok = if (rootUri != null) sideloadUri(rootUri, "Root")
+            else android.os.ParcelFileDescriptor.open(rootFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { sideloadPfd(it, rootFile!!.name, "Root") }
+            if (!ok) { log("⏹ Root 刷入失敗，ROM 已刷好，可以先開機再另外刷 Root"); return }
+        }
+        log("🎉 一鍵流程完成！請在對方 Recovery 選「Reboot system now」開機（第一次開機會比較久）")
+        main.post {
+            AlertDialog.Builder(this).setTitle("🎉 完成").setMessage("請在對方手機的 Recovery 選「Reboot system now」開機，第一次開機會比較久。")
+                .setPositiveButton("好", null).show()
         }
     }
 
@@ -801,6 +1069,54 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    private fun backupParts() {
+        if (!requireConn()) return
+        val parts = arrayOf("boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "vbmeta_system", "recovery", "persist", "modem", "efs")
+        val checked = BooleanArray(parts.size) { it < 2 }
+        AlertDialog.Builder(this).setTitle("要備份哪些分割區？")
+            .setMultiChoiceItems(parts, checked) { _, w, c -> checked[w] = c }
+            .setPositiveButton("開始備份") { _, _ ->
+                val sel = parts.filterIndexed { i, _ -> checked[i] }
+                if (sel.isNotEmpty()) io.execute { doBackup(sel) }
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun doBackup(parts: List<String>) {
+        log("\n=== 💾 備份分割區 ===")
+        try {
+            if (!adb.shell("su -c id 2>&1").contains("uid=0")) {
+                log("❌ 沒有 Root 權限：請確認對方已 Root，並在 Magisk／KSU 允許「Shell」的 Root 請求（對方螢幕可能有跳出詢問）")
+                return
+            }
+            val suffix = adb.shell("getprop ro.boot.slot_suffix").trim()
+            val folder = "FlasherTool/backup_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            var ok = 0
+            for (p in parts) {
+                val cands = listOf("$p$suffix", p).distinct().flatMap { listOf("/dev/block/by-name/$it", "/dev/block/bootdevice/by-name/$it") }
+                val path = cands.firstOrNull { adb.shell("su -c 'ls $it' 2>/dev/null").trim() == it }
+                if (path == null) { log("⏭️ 沒有 $p 分割區，略過"); continue }
+                val name = path.substringAfterLast("/") + ".img"
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + folder)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw IllegalStateException("無法建立檔案")
+                log("📥 備份 $path …")
+                val n = contentResolver.openOutputStream(uri)!!.use { out ->
+                    adb.execTo("su -c 'cat $path'", out) { d -> setProgress("備份 $name：${d / 1048576} MB", d, 0) }
+                }
+                if (n <= 0) { contentResolver.delete(uri, null, null); log("❌ $name 讀不到資料"); continue }
+                log("✅ $name（${"%.1f".format(n / 1048576.0)} MB）")
+                ok++
+            }
+            log("🎉 備份完成 $ok 個，存在這支手機的「下載/$folder」")
+            main.post { flashStatus.text = "✅ 備份完成：下載/$folder" }
+        } catch (e: Exception) {
+            log("❌ 備份失敗：${e.message}")
+        }
     }
 
     private fun tcpip() {

@@ -120,6 +120,28 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         return out.toByteArray()
     }
 
+    /** 執行指令並把輸出直接寫進 out（大檔案用，例如備份分割區），回傳位元組數 */
+    fun execTo(cmd: String, out: java.io.OutputStream, progress: (Long) -> Unit = {}): Long {
+        val stream = openStream("exec:$cmd")
+        var total = 0L
+        stream.openInputStream().use { input ->
+            val buf = ByteArray(256 * 1024)
+            while (true) {
+                val n = try {
+                    input.read(buf)
+                } catch (e: java.io.IOException) {
+                    if (stream.isClosed) -1 else throw e
+                }
+                if (n < 0) break
+                out.write(buf, 0, n)
+                total += n
+                progress(total)
+            }
+        }
+        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+        return total
+    }
+
     /** 送出不需要讀回結果的服務（reboot:、tcpip: 等），送出後連線通常會中斷 */
     fun fire(dest: String): String {
         return try {

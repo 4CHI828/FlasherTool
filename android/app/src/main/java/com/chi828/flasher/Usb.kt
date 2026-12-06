@@ -233,6 +233,46 @@ class Fastboot(private val usb: UsbBulk) : Closeable {
         return target
     }
 
+    /**
+     * 刷入鏡像（檔案要能隨機讀取）：
+     * - A/B 機型且分割區有槽位時自動加上目前槽位的後綴
+     * - 動態分割區（system／vendor／product…）要在 Fastbootd，先依鏡像大小調整分割區
+     * - 超過手機單次可接收大小時切成多段 sparse 依序刷入
+     */
+    fun flashImage(partition: String, ch: java.nio.channels.FileChannel, size: Long,
+                   onInfo: (String) -> Unit, progress: (Long, Long) -> Unit): String {
+        val max = parseNum(getvar("max-download-size"))
+        var target = partition
+        if (getvar("has-slot:$partition") == "yes") {
+            val slot = getvar("current-slot").removePrefix("_")
+            if (slot.isNotEmpty()) target = "${partition}_$slot"
+        }
+        if (getvar("is-logical:$target") == "yes") {
+            if (getvar("is-userspace") != "yes") {
+                throw FastbootException("「$partition」是動態分割區，要在 Fastbootd 模式刷：請按「Fastbootd」重開，再重新用 USB 連接")
+            }
+            val expanded = Sparse.expandedSize(ch, size)
+            onInfo("調整動態分割區 $target 大小為 ${expanded / 1048576} MB")
+            command("resize-logical-partition:$target:$expanded", onInfo, 60_000)
+        }
+        val pieces = Sparse.plan(ch, size, max)
+        if (pieces == null) {
+            download(java.nio.channels.Channels.newInputStream(ch.position(0)), size, onInfo) { progress(it, size) }
+            command("flash:$target", onInfo, 300_000)
+        } else {
+            onInfo("檔案 ${size / 1048576} MB 超過單次上限 ${max / 1048576} MB，分成 ${pieces.size} 段傳送")
+            val total = pieces.sumOf { it.size }
+            var before = 0L
+            for ((i, p) in pieces.withIndex()) {
+                onInfo("第 ${i + 1}／${pieces.size} 段")
+                download(p.open(ch), p.size, onInfo) { progress(before + it, total) }
+                command("flash:$target", onInfo, 300_000)
+                before += p.size
+            }
+        }
+        return target
+    }
+
     override fun close() = usb.close()
 
     companion object {
