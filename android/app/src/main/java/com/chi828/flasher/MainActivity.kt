@@ -94,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     private var appsDetailed = false
     private lateinit var appCatRow: LinearLayout
     private lateinit var appSortBtn: MaterialButton
+    private var appModeBtns: List<Pair<String, MaterialButton>> = emptyList()
 
     private val dark get() = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
@@ -339,11 +340,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildAppsPage(): View {
         val outer = column()
-        outer.addView(row(
-            button("第三方", "#0EA5E9") { setAppMode("user") },
-            button("全部", "#475569") { setAppMode("all") },
-            button("已停用", "#475569") { setAppMode("disabled") },
-        ))
+        appModeBtns = listOf(
+            "user" to button("第三方", "#0EA5E9") { setAppMode("user") },
+            "all" to button("全部", "#475569") { setAppMode("all") },
+            "disabled" to button("已停用", "#475569") { setAppMode("disabled") },
+        )
+        outer.addView(row(*appModeBtns.map { it.second }.toTypedArray()))
         appFilter = edit("搜尋 App 名稱或套件名稱", InputType.TYPE_CLASS_TEXT)
         appFilter.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -351,11 +353,11 @@ class MainActivity : AppCompatActivity() {
             override fun afterTextChanged(s: Editable?) { renderApps() }
         })
         outer.addView(appFilter)
-        appSortBtn = smallButton("排序：名稱") { chooseSort() }
+        appSortBtn = button("排序：名稱", "#334155") { chooseSort() }
         outer.addView(row(
             appSortBtn,
-            smallButton("🔄 重新整理") { loadApps() },
-            smallButton("📥 安裝 APK") { pickApk() },
+            button("🔄 重新整理", "#334155") { loadApps() },
+            button("📥 安裝 APK", "#16A34A") { pickApk() },
         ))
         appCatRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         outer.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(appCatRow) })
@@ -1389,6 +1391,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderApps() {
+        appModeBtns.forEach { (m, b) ->
+            b.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(if (m == appMode) "#0EA5E9" else "#475569"))
+        }
         appSortBtn.text = "排序：" + (sortNames[appSort] ?: "名稱").substringBefore("（")
         if (appCatRow.childCount == 0 && apps.isNotEmpty()) renderCatChips()
         val q = appFilter.text.toString().trim().lowercase()
@@ -1683,7 +1688,9 @@ class MainActivity : AppCompatActivity() {
         textSize = 12f
         minHeight = 0
         minimumHeight = 0
-        setPadding(dp(10), dp(2), dp(10), dp(2))
+        insetTop = 0
+        insetBottom = 0
+        setPadding(dp(10), dp(6), dp(10), dp(6))
         setOnClickListener { onClick() }
     }
 
