@@ -63,7 +63,7 @@ class SparseTest {
     }
 
     @Test fun smallFileNeedsNoSplit() {
-        val f = File.createTempFile("s", ".img").apply { writeBytes(ByteArray(1000)); deleteOnExit() }
+        val f = File.createTempFile("small", ".img").apply { writeBytes(ByteArray(1000)); deleteOnExit() }
         RandomAccessFile(f, "r").channel.use { assertNull(Sparse.plan(it, 1000, 4096)) }
     }
 
@@ -79,7 +79,7 @@ class SparseTest {
         out.write(le(blk, 4)); out.write(le(total, 4)); out.write(le(5, 4)); out.write(le(0, 4))
         fun chunk(t: Int, n: Int, payload: ByteArray) { out.write(le(t, 2)); out.write(le(0, 2)); out.write(le(n, 4)); out.write(le(12 + payload.size, 4)); out.write(payload) }
         chunk(0xCAC1, 50, raw1); chunk(0xCAC3, 30, ByteArray(0)); chunk(0xCAC2, 20, byteArrayOf(1, 2, 3, 4)); chunk(0xCAC1, 80, raw2); chunk(0xCAC3, 10, ByteArray(0))
-        val f = File.createTempFile("sp", ".img").apply { writeBytes(out.toByteArray()); deleteOnExit() }
+        val f = File.createTempFile("sparse", ".img").apply { writeBytes(out.toByteArray()); deleteOnExit() }
         val expected = ByteArray(total * blk) { 0x55 }
         System.arraycopy(raw1, 0, expected, 0, raw1.size)
         for (i in 0 until 20 * blk) expected[80 * blk + i] = (i % 4 + 1).toByte()
