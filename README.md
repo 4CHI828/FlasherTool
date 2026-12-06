@@ -25,7 +25,7 @@
 
 - **📶 連線**：🔌 OTG 線直接連接（對方在系統、Recovery、Bootloader 任何模式都可以，插線時會自動開啟）；Wi-Fi 輸入 IP 連線、Android 11+ 配對碼配對、自動搜尋區網內的手機；顯示型號、Android 版本、槽位、Bootloader 狀態、電量
 - **⚡ 刷機（OTG）**：🚀 一鍵完整流程（前置鏡像 → Recovery → Sideload ROM → Root）；刷入任一分割區（含 system／vendor／super 等大檔，自動分段、動態分割區自動調整大小）、一次刷多個鏡像（依檔名對應）；Sideload ROM／Magisk／KSU zip、一鍵下載最新 Magisk；切換 A／B 槽、重開到各模式、解鎖 Bootloader
-- **🧰 工具**：重新啟動到系統／Bootloader／Recovery／Fastbootd／Sideload、擷取對方畫面（存相簿或分享）、開啟 5555 埠讓之後免配對重連
+- **🧰 工具**：重新啟動到系統／Bootloader／Recovery／Fastbootd／Sideload、擷取對方畫面（存相簿或分享）、備份對方分割區（需 Root，存到「下載/FlasherTool」）、開啟 5555 埠讓之後免配對重連
 - **📦 App 管理**：第三方／全部／已停用清單與搜尋，點一下即可停用、啟用、移除（僅目前使用者，可用指令恢復）
 - **⌨️ 指令**：在對方手機執行 shell 指令，內建常用指令；下方彩色執行日誌可複製
 - **🔄 自動升級**：開啟時自動檢查 GitHub 上的新版，按「下載並安裝」即可升級（驗證 SHA-256）；也可按右上角「🔄 更新」手動檢查
