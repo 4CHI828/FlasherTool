@@ -140,6 +140,7 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 主題（跟隨系統／淺色／深色）
     private var currentTab = 0
     private var tabsView: TabLayout? = null
+    private lateinit var themeBtn: MaterialButton
 
     /** 標題列的小按鈕：不要預設的最小寬度，讓標題有空間 */
     private fun compact(b: MaterialButton) {
@@ -161,6 +162,7 @@ class MainActivity : AppCompatActivity() {
         val next = when (prefs.getString("theme", "system")) { "system" -> "light"; "light" -> "dark"; else -> "system" }
         prefs.edit().putString("theme", next).apply()
         toast("主題：" + when (next) { "light" -> "淺色"; "dark" -> "深色"; else -> "跟隨系統" })
+        themeBtn.text = themeLabel()
         applyThemeMode()
         main.postDelayed({ if (dark != lastDark) rebuildUi() }, 150)
     }
@@ -213,7 +215,8 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         fontBtn = button(fontLabel(), "#334155") { cycleFont() }.also { compact(it) }
         head.addView(fontBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-        head.addView(button(themeLabel(), "#334155") { cycleTheme() }.also { compact(it) },
+        themeBtn = button(themeLabel(), "#334155") { cycleTheme() }.also { compact(it) }
+        head.addView(themeBtn,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
         head.addView(button("🔄 更新", "#475569") { checkUpdate(silent = false) }.also { compact(it) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
