@@ -104,9 +104,38 @@ class MainActivity : AppCompatActivity() {
     private val muted get() = Color.parseColor("#8B95A5")
     private val cardBg get() = if (dark) Color.parseColor("#1F2937") else Color.parseColor("#F1F5F9")
 
+    // ------------------------------------------------------------------ 字體大小
+    private val fontSteps = listOf(0.85f to "小", 1.0f to "中", 1.2f to "大", 1.4f to "特大")
+    private var fontScale = 1.0f
+    private lateinit var fontBtn: MaterialButton
+    private lateinit var rootView: View
+
+    private fun fontLabel() = "Aa " + (fontSteps.firstOrNull { it.first == fontScale }?.second ?: "中")
+
+    private fun cycleFont() {
+        val i = fontSteps.indexOfFirst { it.first == fontScale }
+        fontScale = fontSteps[(i + 1) % fontSteps.size].first
+        prefs.edit().putFloat("font_scale", fontScale).apply()
+        fontBtn.text = fontLabel()
+        applyFont(rootView)
+        toast("字體：" + fontLabel().removePrefix("Aa "))
+    }
+
+    /** 依目前倍率調整所有文字（記住每個元件原本的大小，重複套用不會越變越大） */
+    private fun applyFont(v: View) {
+        if (v is TextView && v.getTag(R.id.tag_applied_scale) != fontScale) {
+            val base = (v.getTag(R.id.tag_base_sp) as? Float)
+                ?: (v.textSize / resources.displayMetrics.scaledDensity).also { v.setTag(R.id.tag_base_sp, it) }
+            v.setTag(R.id.tag_applied_scale, fontScale)
+            v.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, base * fontScale)
+        }
+        if (v is ViewGroup) for (i in 0 until v.childCount) applyFont(v.getChildAt(i))
+    }
+
     // ------------------------------------------------------------------ 版面
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        fontScale = prefs.getFloat("font_scale", 1.0f).takeIf { f -> fontSteps.any { it.first == f } } ?: 1.0f
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(if (dark) Color.parseColor("#111827") else Color.WHITE)
@@ -123,6 +152,8 @@ class MainActivity : AppCompatActivity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(fg)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        fontBtn = button(fontLabel(), "#334155") { cycleFont() }
+        head.addView(fontBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
         head.addView(button("🔄 更新", "#475569") { checkUpdate(silent = false) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(head)
@@ -193,6 +224,9 @@ class MainActivity : AppCompatActivity() {
             setMargins(dp(8), dp(2), dp(8), dp(8))
         })
         setContentView(root)
+        rootView = root
+        // 之後才建立的元件（App 清單、分類標籤…）在下一次排版時套用字體大小
+        root.viewTreeObserver.addOnGlobalLayoutListener { applyFont(root) }
 
         updateStatus()
         log("💡 歡迎使用刷機小幫手手機版：用這支手機透過 Wi-Fi 操作另一支手機")
