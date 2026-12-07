@@ -310,6 +310,16 @@ class ChannelZip(private val ch: java.nio.channels.FileChannel, private val leng
         }
     }
 
+    /** 串流讀取一個檔案（大檔也不會整個讀進記憶體） */
+    fun openStream(e: Entry): java.io.InputStream {
+        val raw = ChannelRangeStream(ch, dataStart(e), e.compSize)
+        return when (e.method) {
+            0 -> raw
+            8 -> java.util.zip.InflaterInputStream(raw.buffered(1 shl 16), java.util.zip.Inflater(true), 1 shl 16)
+            else -> throw ZipFormatException("${e.name} 使用不支援的壓縮方式（${e.method}）")
+        }
+    }
+
     fun text(name: String): String? = this[name]?.let { String(readBytes(it), Charsets.UTF_8) }
 }
 

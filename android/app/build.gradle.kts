@@ -50,7 +50,7 @@ android {
         abortOnError = false
     }
     packaging {
-        resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES")
+        resources.excludes += setOf("META-INF/versions/9/OSGI-INF/MANIFEST.MF", "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*")
     }
 }
 
@@ -64,6 +64,12 @@ dependencies {
     implementation("com.github.MuntashirAkon:sun-security-android:1.1")
     // 配對需要 TLS 1.3：使用自帶的 Conscrypt，不依賴系統隱藏 API
     implementation("org.conscrypt:conscrypt-android:2.5.3")
+    // 從 payload.bin 提取鏡像：xz／bzip2／zstd 解壓縮
+    implementation("org.tukaani:xz:1.10")
+    implementation("org.apache.commons:commons-compress:1.27.1")
+    implementation("com.github.luben:zstd-jni:1.5.6-8@aar")
+    // 無線偵錯 QR Code 配對：產生 QR Code
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
