@@ -115,7 +115,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fontBtn: MaterialButton
     private lateinit var rootView: View
 
-    private fun fontLabel() = "Aa " + (fontSteps.firstOrNull { it.first == fontScale }?.second ?: "中")
+    private fun fontLabel() = "Aa" + (fontSteps.firstOrNull { it.first == fontScale }?.second ?: "中")
 
     private fun cycleFont() {
         val i = fontSteps.indexOfFirst { it.first == fontScale }
@@ -123,7 +123,7 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putFloat("font_scale", fontScale).apply()
         fontBtn.text = fontLabel()
         applyFont(rootView)
-        toast("字體：" + fontLabel().removePrefix("Aa "))
+        toast("字體：" + fontLabel().removePrefix("Aa"))
     }
 
     /** 依目前倍率調整所有文字（記住每個元件原本的大小，重複套用不會越變越大） */
@@ -140,6 +140,12 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 主題（跟隨系統／淺色／深色）
     private var currentTab = 0
     private var tabsView: TabLayout? = null
+
+    /** 標題列的小按鈕：不要預設的最小寬度，讓標題有空間 */
+    private fun compact(b: MaterialButton) {
+        b.minWidth = 0; b.minimumWidth = 0
+        b.setPadding(dp(10), b.paddingTop, dp(10), b.paddingBottom)
+    }
 
     private fun themeLabel() = when (prefs.getString("theme", "system")) { "light" -> "☀️"; "dark" -> "🌙"; else -> "🌓" }
 
@@ -205,11 +211,11 @@ class MainActivity : AppCompatActivity() {
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(fg)
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        fontBtn = button(fontLabel(), "#334155") { cycleFont() }
+        fontBtn = button(fontLabel(), "#334155") { cycleFont() }.also { compact(it) }
         head.addView(fontBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-        head.addView(button(themeLabel(), "#334155") { cycleTheme() },
+        head.addView(button(themeLabel(), "#334155") { cycleTheme() }.also { compact(it) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-        head.addView(button("🔄 更新", "#475569") { checkUpdate(silent = false) },
+        head.addView(button("🔄 更新", "#475569") { checkUpdate(silent = false) }.also { compact(it) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(head)
         statusText = TextView(this).apply {

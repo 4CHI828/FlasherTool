@@ -164,21 +164,35 @@ time.sleep(4)
 shot("05-command")
 
 # ---- 暫時測試 ----
+def find_scroll(text, tries=6):
+    for _ in range(tries):
+        for n in nodes():
+            if text in (n.get("text") or ""):
+                return True
+        adb("shell", "input", "swipe", "500", "1200", "500", "500", "300")
+        time.sleep(1)
+    return False
+
+def alive():
+    out = adb("shell", "dumpsys", "activity", "activities")
+    print("resumed:", [l.strip() for l in str(out).splitlines() if "mResumedActivity" in l or "ResumedActivity" in l][:2])
+
 tap_tab("🧰 工具")
 time.sleep(1)
-adb("shell", "input", "swipe", "500", "1500", "500", "400", "300")
-time.sleep(1)
+find_scroll("Logcat 檢視")
 shot("91-tools-bottom")
 tap_text("Logcat 檢視")
-time.sleep(5)
+time.sleep(6)
 shot("92-logcat")
-adb("shell", "input", "keyevent", "4")
+tap_text("關閉")
 time.sleep(1)
+find_scroll("查看刷機紀錄")
 tap_text("查看刷機紀錄")
 time.sleep(2)
 shot("93-history")
-adb("shell", "input", "keyevent", "4")
+tap_text("關閉")
 time.sleep(1)
+alive()
 tap_tab("📦 App")
 time.sleep(2)
 for n in nodes():
@@ -193,11 +207,13 @@ time.sleep(1)
 tap_text("🌓")
 time.sleep(3)
 shot("95-theme")
-adb("shell", "input", "swipe", "500", "1300", "500", "300", "300")
-time.sleep(1)
+alive()
+find_scroll("QR Code 配對")
 tap_text("QR Code 配對")
 time.sleep(2)
 shot("96-qr")
-adb("shell", "input", "keyevent", "4")
+tap_text("取消")
+alive()
+print(adb("logcat", "-d", "-b", "crash"))
 
 print("done")
