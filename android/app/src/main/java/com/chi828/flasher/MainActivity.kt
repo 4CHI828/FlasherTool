@@ -105,7 +105,8 @@ class MainActivity : AppCompatActivity() {
         else -> (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
     }
-    private val fg get() = if (dark) Color.parseColor("#E5E7EB") else Color.parseColor("#111827")
+    private fun fgFor(d: Boolean) = if (d) Color.parseColor("#E5E7EB") else Color.parseColor("#111827")
+    private val fg get() = fgFor(dark)
     private val muted get() = Color.parseColor("#8B95A5")
     private val cardBg get() = if (dark) Color.parseColor("#1F2937") else Color.parseColor("#F1F5F9")
 
@@ -178,7 +179,12 @@ class MainActivity : AppCompatActivity() {
     /** 換主題時重建畫面，保留連線、日誌、目前分頁 */
     private fun rebuildUi() {
         if (!::logView.isInitialized) return
-        val log = logView.text
+        val oldFg = fgFor(lastDark)
+        // 一般文字的顏色跟著主題換：拿掉舊主題的前景色
+        val log = android.text.SpannableStringBuilder(logView.text).also { sb ->
+            sb.getSpans(0, sb.length, android.text.style.ForegroundColorSpan::class.java)
+                .filter { it.foregroundColor == oldFg }.forEach { sb.removeSpan(it) }
+        }
         val info = infoText.text
         val fb = fbInfo.text
         val host = hostEdit.text.toString()
