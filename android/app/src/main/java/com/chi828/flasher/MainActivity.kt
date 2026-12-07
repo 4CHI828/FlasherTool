@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(12), dp(10), dp(2))
         }
         head.addView(TextView(this).apply {
-            text = "⚡ 刷機小幫手 · 手機版 v${BuildConfigCompat.versionName(this@MainActivity)}"
+            text = "⚡ 刷機小幫手 v${BuildConfigCompat.versionName(this@MainActivity)}"
             textSize = 20f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(fg)

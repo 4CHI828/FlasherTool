@@ -163,14 +163,4 @@ tap_text("機型　getprop")
 time.sleep(4)
 shot("05-command")
 
-# 字體大小：切到「大」截一張測試圖，再切回「中」
-tap_tab("📶 連線")
-time.sleep(1)
-tap_text("Aa 中")
-time.sleep(2)
-shot("99-font-large")
-for _ in range(3):
-    tap_text("Aa 大", "Aa 特大", "Aa 小")
-    time.sleep(1)
-
 print("done")
