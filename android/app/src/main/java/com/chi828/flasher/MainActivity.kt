@@ -601,6 +601,23 @@ class MainActivity : AppCompatActivity() {
     private fun connectUsb() {
         val targets = UsbFinder.find(this)
         if (targets.isEmpty()) {
+            val usbMgr = getSystemService(Context.USB_SERVICE) as android.hardware.usb.UsbManager
+            val others = usbMgr.deviceList.values.toList()
+            val batt = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val plugged = batt?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            if (others.isEmpty() && plugged == android.os.BatteryManager.BATTERY_PLUGGED_USB) {
+                log("🔌 沒偵測到對方，而且這支手機正在「被充電」：代表 USB 角色反了，這支變成了被控端。\n" +
+                        "  • 把線拔掉，兩頭對調再插（OTG 轉接頭要插在這支）\n" +
+                        "  • 或到「設定 → 其他連線方式／更多設定 → OTG」重新開啟（小米、OPPO 閒置約 10 分鐘會自動關閉 OTG）\n" +
+                        "  • 部分機型插上後，下拉通知「USB 用途」可切換成「這支手機供電／主控」")
+                return
+            }
+            if (others.isNotEmpty()) {
+                log("🔌 有接到 USB 裝置（${others.joinToString("、") { it.productName ?: "未知裝置" }}），但它沒有開放 ADB／Fastboot：\n" +
+                        "  • 對方在系統模式：開啟「開發人員選項 → USB 偵錯」，USB 用途選「檔案傳輸」\n" +
+                        "  • 對方畫面若跳出「允許 USB 偵錯」，請按允許後再按一次「用 USB 線連接」")
+                return
+            }
             log("🔌 沒偵測到 USB 裝置。請確認：\n  1. 用 OTG 轉接頭或雙頭 Type-C 線連接，這支手機要當「主控」（有些線要把 OTG 端插在這支）\n" +
                     "  2. 這支手機的設定裡已開啟 OTG（部分小米、OPPO 需要手動開）\n" +
                     "  3. 對方在系統模式要開「USB 偵錯」；在 Bootloader／Recovery 模式則不用")
