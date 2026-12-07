@@ -15,7 +15,7 @@
 
 ## 📱 手機版（APK）
 
-**[⬇️ 下載手機版 APK（v0.5.1）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.5.1/FlasherTool-Mobile-v0.5.1.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
+**[⬇️ 下載手機版 APK（v0.5.2）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.5.2/FlasherTool-Mobile-v0.5.2.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
 
 用一支手機操作另一支手機：**Wi-Fi** 連線可以查看裝置、截圖、管理 App；接上 **OTG 線**還能在 Bootloader／Recovery 模式刷鏡像、切槽位、Sideload ROM，手邊沒有電腦也能救機。
 
@@ -29,6 +29,8 @@
 - **📦 App 管理**：顯示 App 名稱、版本、大小；分類（自動判斷＋手動設定，與電腦版共用）、依名稱／大小／安裝或更新日期排序、搜尋；📥 安裝 APK（可多選）；點一下即可停用、啟用、移除（僅目前使用者，可用指令恢復）
 - **⌨️ 指令**：在對方手機執行 shell 指令，內建常用指令；下方彩色執行日誌可複製
 - **💡 錯誤中文說明**：常見錯誤（Bootloader 鎖定、沒有分割區、配對、USB 傳輸、APK 安裝失敗等）自動補上中文說明與解法
+- **📊 進度與速度**：刷入、Sideload、備份、安裝 APK、下載時顯示百分比、即時速度、已用與剩餘時間
+- **🔠 字體大小**：右上角「Aa」切換 小／中／大／特大，自動記住
 - **🔄 自動升級**：開啟時自動檢查 GitHub 上的新版，按「下載並安裝」即可升級（驗證 SHA-256）；也可按右上角「🔄 更新」手動檢查
 
 **使用方式**
