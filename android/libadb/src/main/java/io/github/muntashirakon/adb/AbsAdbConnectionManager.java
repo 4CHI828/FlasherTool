@@ -30,7 +30,7 @@ import io.github.muntashirakon.adb.android.AdbMdns;
 public abstract class AbsAdbConnectionManager implements Closeable {
     private final Object mLock = new Object();
     @Nullable
-    private AdbConnection mAdbConnection;
+    private volatile AdbConnection mAdbConnection;
     private String mHostAddress = "127.0.0.1";
     private int mApi = Build.VERSION_CODES.BASE;
     private long mTimeout = Long.MAX_VALUE;
@@ -150,9 +150,9 @@ public abstract class AbsAdbConnectionManager implements Closeable {
     @CallSuper
     @Nullable
     public AdbConnection getAdbConnection() {
-        synchronized (mLock) {
-            return mAdbConnection;
-        }
+        // FlasherTool: no lock — connect()/pair() hold mLock while waiting for the device, and the UI thread
+        // calls this; a volatile read is enough and avoids "app not responding".
+        return mAdbConnection;
     }
 
     /**
@@ -161,9 +161,9 @@ public abstract class AbsAdbConnectionManager implements Closeable {
      * @return {@code true} if connected, {@code false} otherwise.
      */
     public boolean isConnected() {
-        synchronized (mLock) {
-            return mAdbConnection != null && mAdbConnection.isConnected() && mAdbConnection.isConnectionEstablished();
-        }
+        // FlasherTool: lock-free for the same reason as getAdbConnection()
+        AdbConnection c = mAdbConnection;
+        return c != null && c.isConnected() && c.isConnectionEstablished();
     }
 
     /**
@@ -426,16 +426,17 @@ public abstract class AbsAdbConnectionManager implements Closeable {
     @WorkerThread
     @NonNull
     public AdbStream openStream(String destination) throws IOException, InterruptedException {
-        synchronized (mLock) {
-            if (mAdbConnection != null && mAdbConnection.isConnected()) {
-                try {
-                    return mAdbConnection.open(destination);
-                } catch (AdbPairingRequiredException e) {
-                    throw new IllegalStateException(e);
-                }
+        // FlasherTool: don't hold mLock while waiting for the device to accept the stream,
+        // so several streams (logcat, commands) can be opened at once and the UI never waits.
+        AdbConnection c = mAdbConnection;
+        if (c != null && c.isConnected()) {
+            try {
+                return c.open(destination);
+            } catch (AdbPairingRequiredException e) {
+                throw new IllegalStateException(e);
             }
-            throw new IOException("Not connected to ADB.");
         }
+        throw new IOException("Not connected to ADB.");
     }
 
     /**
@@ -452,16 +453,15 @@ public abstract class AbsAdbConnectionManager implements Closeable {
     @NonNull
     public AdbStream openStream(@LocalServices.Services int service, @NonNull String... args)
             throws IOException, InterruptedException {
-        synchronized (mLock) {
-            if (mAdbConnection != null && mAdbConnection.isConnected()) {
-                try {
-                    return mAdbConnection.open(service, args);
-                } catch (AdbPairingRequiredException e) {
-                    throw new IllegalStateException(e);
-                }
+        AdbConnection c = mAdbConnection;
+        if (c != null && c.isConnected()) {
+            try {
+                return c.open(service, args);
+            } catch (AdbPairingRequiredException e) {
+                throw new IllegalStateException(e);
             }
-            throw new IOException("Not connected to ADB.");
         }
+        throw new IOException("Not connected to ADB.");
     }
 
     /**

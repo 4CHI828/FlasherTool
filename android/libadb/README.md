@@ -9,3 +9,4 @@
 - `AdbConnection`: stream local ids start at a random value instead of 1, so stale packets left in the USB pipe
   from an earlier session (e.g. a `CLSE` for stream 1) are not taken as a rejection of a new stream.
 - `AdbConnection.getBanner()`: the device's CNXN banner, used to tell system / recovery / sideload mode apart.
+- `AbsAdbConnectionManager`: `getAdbConnection()`, `isConnected()` and `openStream()` no longer take the manager lock (it is held for the whole of `connect()`/`pair()`), so the UI thread never blocks and several streams can be opened concurrently; stream ids are allocated atomically.

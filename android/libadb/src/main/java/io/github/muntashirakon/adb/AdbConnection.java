@@ -546,7 +546,10 @@ public class AdbConnection implements Closeable {
     @NonNull
     public AdbStream open(@NonNull String destination)
             throws IOException, InterruptedException, AdbPairingRequiredException {
-        int localId = ++mLastLocalId;
+        int localId;
+        synchronized (mOpenedStreams) {   // FlasherTool: streams may now be opened from several threads
+            localId = ++mLastLocalId;
+        }
 
         if (!mConnectAttempted) {
             throw new IllegalStateException("connect() must be called first");
