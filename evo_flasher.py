@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.24"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.25"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -996,10 +996,28 @@ class Tooltip:
             self.tip = tk.Toplevel(self.widget)
             self.tip.wm_overrideredirect(True)
             self.tip.wm_geometry(f"+{x}+{y}")
-            kw = {"font": self.font} if self.font else {}
+            font = self.font
+            if font is None:  # 沒指定就用主視窗的提示字型（比系統預設大，跟著視窗縮放）
+                getter = getattr(self.widget.winfo_toplevel(), "tooltip_font", None)
+                font = getter() if callable(getter) else None
+            kw = {"font": font} if font else {}
+            wrap = 0 if self.font else (int(font[1] * 34) if font else 320)
             tk.Label(self.tip, text=self.text, justify="left", background="#111827", foreground="#F9FAFB",
-                     relief="solid", borderwidth=1, padx=10 if self.font else 8, pady=6 if self.font else 4,
-                     wraplength=0 if self.font else 320, **kw).pack()
+                     relief="solid", borderwidth=1, padx=12 if font else 8, pady=7 if font else 4,
+                     wraplength=wrap, **kw).pack()
+            # 靠近螢幕右邊或下緣時往內移，避免提示被切掉
+            self.tip.update_idletasks()
+            tw, th = self.tip.winfo_width(), self.tip.winfo_height()
+            sw, sh = self.tip.winfo_screenwidth(), self.tip.winfo_screenheight()
+            top = self.widget.winfo_toplevel()
+            right = top.winfo_rootx() + top.winfo_width()
+            if x + tw > right - 8:  # 盡量留在主視窗範圍內
+                x = max(top.winfo_rootx() + 8, right - tw - 8)
+            if x + tw > sw - 8:
+                x = max(8, sw - tw - 8)
+            if y + th > sh - 8:
+                y = max(8, self.widget.winfo_rooty() - th - 6)
+            self.tip.wm_geometry(f"+{x}+{y}")
         except Exception:
             self.tip = None
 
@@ -1462,6 +1480,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception:
             pass
         return "break"
+
+    def tooltip_font(self):
+        """滑鼠停在按鈕上顯示的說明文字：比系統預設大，跟著視窗縮放"""
+        return ("Microsoft JhengHei UI", max(13, int(15 * self._scale())))
 
     def menu_font(self):
         """彈出選單（tk.Menu）用的字型：預設的 Tk 選單字很小，這裡放大並跟著視窗縮放"""
