@@ -506,8 +506,8 @@ class MainActivity : AppCompatActivity() {
             button("🗑 移除", "#DC2626") { batch("移除") },
         ))
         batchBar.addView(row(
-            button("💾 備份 APK", "#0D9488") { batch("備份") },
-            button("全選目前清單", "#475569") { selectAllShown() },
+            button("💾 備份", "#0D9488") { batch("備份") },
+            button("全選", "#475569") { selectAllShown() },
             button("取消選取", "#6B7280") { selected.clear(); renderApps() },
         ))
         outer.addView(batchBar)
