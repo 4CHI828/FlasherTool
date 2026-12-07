@@ -1151,9 +1151,10 @@ class MainActivity : AppCompatActivity() {
         col.addView(button("📦 Sideload 刷入 ROM", "#7C3AED") { pickSideload("ROM") })
         col.addView(row(
             button("🧩 Sideload 刷入 Root zip", "#0D9488") { pickSideload("Root（Magisk／KSU）") },
-            button("⬇️ 下載最新 Magisk", "#0F766E") { downloadMagisk(thenFlash = false) },
+            button("⬇️ 下載 Root App", "#0F766E") { chooseRootApp() },
         ))
-        col.addView(hint("Magisk 的 APK 可以直接當 zip 用 Sideload 刷入；KernelSU／APatch 請選它們提供的刷機 zip。"))
+        col.addView(button("📂 已下載的 Root App（安裝／傳到對方手機）", "#115E59") { showRootFiles() })
+        col.addView(hint("可下載 Magisk、KernelSU、KernelSU Next、APatch 的最新版 APK，再用 ADB 直接安裝到對方手機，或傳到對方的「下載」資料夾。Magisk 的 APK 也可以直接當 zip 用 Sideload 刷入。"))
 
         col.addView(section("🩹 Root 修補（不用電腦）"))
         col.addView(button("📤 從 ROM 提取 boot／init_boot（payload.bin）", "#9333EA") { extractFromRom() })
@@ -1805,6 +1806,145 @@ class MainActivity : AppCompatActivity() {
     private var patchDialog: AlertDialog? = null
 
     /** 從 GitHub 下載最新的 Magisk（APK 可直接當 zip Sideload），存在 App 的資料夾 */
+    private val rootApps = listOf(
+        "Magisk" to "topjohnwu/Magisk",
+        "KernelSU" to "tiann/KernelSU",
+        "KernelSU Next" to "KernelSU-Next/KernelSU-Next",
+        "APatch" to "bmax121/APatch",
+    )
+
+    private fun chooseRootApp() {
+        AlertDialog.Builder(this).setTitle("下載哪個 Root App？")
+            .setItems(rootApps.map { it.first + "（GitHub 最新版）" }.toTypedArray()) { _, w ->
+                val (name, repo) = rootApps[w]
+                downloadRootApp(name, repo) { f -> if (f != null) main.post { rootFileActions(f) } }
+            }.show()
+    }
+
+    /** 從 GitHub 下載 Root App 的最新 APK（驗證 SHA-256），存在 App 的資料夾 */
+    private fun downloadRootApp(name: String, repo: String, done: (File?) -> Unit) {
+        log("⬇️ 查詢最新的 $name…")
+        bg.execute {
+            val f = try {
+                val conn = java.net.URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as java.net.HttpURLConnection
+                conn.setRequestProperty("User-Agent", "FlasherTool-Mobile")
+                val json = org.json.JSONObject(conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                val assets = json.getJSONArray("assets")
+                var rel: AppRelease? = null
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    val an = a.getString("name")
+                    if (an.endsWith(".apk") && !an.contains("debug", true)) {
+                        rel = AppRelease(json.optString("tag_name"), "", a.getString("browser_download_url"), an,
+                            a.optLong("size"), a.optString("digest", "").removePrefix("sha256:").lowercase().ifEmpty { null })
+                        break
+                    }
+                }
+                rel ?: throw java.io.IOException("$name 的最新版沒有 APK")
+                log("📥 下載 ${rel.apkName}（${rel.size / 1048576} MB）")
+                val file = Updater.download(rel, File(filesDir, "root")) { d, t -> setProgress("下載 $name", d, t) }
+                progFinish("✅ 已下載 ${rel.apkName}")
+                log("✅ 已下載 ${rel.apkName}" + if (rel.sha256 != null) "（SHA-256 校驗通過）" else "")
+                if (name == "Magisk") prefs.edit().putString("magisk_file", file.absolutePath).apply()
+                addHistory("下載 Root App", rel.apkName, true)
+                file
+            } catch (e: Exception) {
+                progFinish("❌ 下載 $name 失敗", ok = false)
+                log("❌ 下載 $name 失敗：${e.message}")
+                null
+            }
+            done(f)
+        }
+    }
+
+    private fun showRootFiles() {
+        val files = File(filesDir, "root").listFiles { f -> f.name.endsWith(".apk") }?.sortedByDescending { it.lastModified() }.orEmpty()
+        if (files.isEmpty()) return toast("還沒有下載過，先按「⬇️ 下載 Root App」")
+        AlertDialog.Builder(this).setTitle("已下載的 Root App")
+            .setItems(files.map { "${it.name}（${mb(it.length())}）" }.toTypedArray()) { _, w -> rootFileActions(files[w]) }
+            .setNeutralButton("全部刪除") { _, _ -> files.forEach { it.delete() }; prefs.edit().remove("magisk_file").apply(); toast("已刪除") }
+            .show()
+    }
+
+    /** 下載好的 Root App：安裝到對方、傳到對方、存到這支、Sideload 刷入 */
+    private fun rootFileActions(f: File) {
+        val items = listOf(
+            "📲 用 ADB 安裝到對方手機" to { installFileToTarget(f) },
+            "📤 傳到對方手機的「下載」資料夾" to { pushFileToTarget(f) },
+            "💾 存到這支手機的「下載/FlasherTool」" to { saveFileHere(f) },
+            "🧩 Sideload 刷入（對方在 Recovery 的 Apply from ADB）" to {
+                if (fastboot != null || !adb.isConnected || connectedHost == null) toast("請先讓對方進入 Recovery 的 Sideload 畫面，並用 USB 線連接")
+                else batteryCheck { io.execute { sideloadFile(f, "Root（${f.name}）") } }
+            },
+        )
+        AlertDialog.Builder(this).setTitle(f.name)
+            .setItems(items.map { it.first }.toTypedArray()) { _, w -> items[w].second() }
+            .setNegativeButton("關閉", null).show()
+    }
+
+    private fun installFileToTarget(f: File) {
+        if (!requireConn()) return
+        io.execute {
+            log("❯ adb install ${f.name}")
+            try {
+                val res = f.inputStream().use { adb.execIn("cmd package install -r -S ${f.length()}", it, f.length()) { d -> setProgress("安裝 ${f.name}", d, f.length()) } }.trim()
+                if (res.contains("Success")) {
+                    progFinish("✅ 已安裝 ${f.name}", bytes = f.length())
+                    log("✅ 已安裝到對方手機：${f.name}（在對方的 App 清單找它，第一次開啟可能要再下載完整版）")
+                    addHistory("安裝 Root App", f.name, true)
+                } else {
+                    progFinish("❌ 安裝失敗", ok = false)
+                    log("❌ 安裝 ${f.name} 失敗：${res.ifEmpty { "沒有回應" }}")
+                    addHistory("安裝 Root App", "${f.name}：$res", false)
+                }
+            } catch (e: Exception) {
+                progFinish("❌ 安裝失敗", ok = false)
+                log("❌ 安裝 ${f.name} 失敗：${e.message}")
+            }
+        }
+    }
+
+    private fun pushFileToTarget(f: File) {
+        if (!requireConn()) return
+        io.execute {
+            val remote = "/sdcard/Download/${f.name}"
+            log("❯ adb push ${f.name} $remote")
+            try {
+                f.inputStream().use { adb.execIn("sh -c 'mkdir -p /sdcard/Download && head -c ${f.length()} > \"$remote\"'", it, f.length()) { d -> setProgress("傳送 ${f.name}", d, f.length()) } }
+                val sz = adb.shell("stat -c %s \"$remote\"").trim().toLongOrNull()
+                if (sz == f.length()) {
+                    progFinish("✅ 已傳到對方「下載/${f.name}」", bytes = f.length())
+                    log("✅ 已傳到對方手機的「下載/${f.name}」，可以在對方用檔案管理員點它安裝，或在 Recovery 刷入")
+                    addHistory("傳送檔案", f.name, true)
+                } else {
+                    progFinish("❌ 傳送失敗", ok = false)
+                    log("❌ 傳送後大小不符（$sz／${f.length()}）")
+                }
+            } catch (e: Exception) {
+                progFinish("❌ 傳送失敗", ok = false)
+                log("❌ 傳送 ${f.name} 失敗：${e.message}")
+            }
+        }
+    }
+
+    private fun saveFileHere(f: File) {
+        bg.execute {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, f.name)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FlasherTool")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw java.io.IOException("無法建立檔案")
+                contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+                log("✅ 已存到這支手機的「下載/FlasherTool/${f.name}」")
+                main.post { toast("已存到 下載/FlasherTool") }
+            } catch (e: Exception) {
+                log("❌ 存檔失敗：${e.message}")
+            }
+        }
+    }
+
     private fun downloadMagisk(thenFlash: Boolean, done: ((File?) -> Unit)? = null) {
         log("⬇️ 查詢最新的 Magisk…")
         bg.execute {
