@@ -93,6 +93,11 @@ public final class AppLister {
         return s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ').trim();
     }
 
+    /** 給同一個 jar 裡的其他小程式用 */
+    static Context systemContextPublic() throws Exception {
+        return systemContext();
+    }
+
     /** 取得系統 Context：跟 scrcpy 一樣建立 ActivityThread，不需要任何權限 */
     private static Context systemContext() throws Exception {
         if (Looper.getMainLooper() == null) {

@@ -1,10 +1,12 @@
 import contextlib
+import encodings.idna  # noqa: F401  打包成 EXE 時 urllib 連網需要（否則會出現 unknown encoding: idna）
 import hashlib
 import io
 import json
 import locale
 import os
 import platform
+import posixpath
 import queue
 import re
 import shlex
@@ -36,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.26"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.27"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2985,7 +2987,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.after(10, self.handle_dropped_files, paths)
         return getattr(event, "action", "copy")
 
-    DROP_EXTS = (".img", ".zip", ".apk", ".bin")
+    DROP_EXTS = (".img", ".zip", ".apk", ".bin", ".xapk", ".apks", ".apkm")
 
     def expand_dropped(self, paths):
         """資料夾展開成裡面的檔案 (往下最多兩層)；回傳 (檔案清單, 掃描過的資料夾數)"""
@@ -3062,7 +3064,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 else:
                     self.addon_path.set(p)
                     results.append((name, T("→ 附加元件（不是 ROM 包，已放到 Magisk / KSU 欄位）"), True))
-            elif ext == ".apk":
+            elif ext in (".apk",) + SPLIT_APK_EXTS:
                 if folders:
                     results.append((name, T("APK 已略過（資料夾掃描不安裝 APK）"), False))
                 else:
@@ -7159,6 +7161,74 @@ ROOT_SOURCES = [
 ]
 
 
+SPLIT_APK_EXTS = (".xapk", ".apks", ".apkm")
+APK_EXTS = (".apk",) + SPLIT_APK_EXTS
+
+
+def is_split_package(path):
+    return path.lower().endswith(SPLIT_APK_EXTS)
+
+
+def install_split_package(app, path, flags=(), log=None):
+    """安裝 .xapk／.apks／.apkm：解出裡面所有 APK 用 adb install-multiple 一次裝好；
+    XAPK 附的 OBB 資料檔會推到手機的 Android/obb。回傳 (成功與否, 輸出文字)。"""
+    log = log or app.tlog
+    tmp = tempfile.mkdtemp(prefix="flasher_xapk_")
+    try:
+        try:
+            zf = zipfile.ZipFile(path)
+        except zipfile.BadZipFile:
+            return False, T("不是有效的安裝包（不是 zip 格式）")
+        with zf:
+            names = zf.namelist()
+            apk_names = [n for n in names if n.lower().endswith(".apk") and not n.endswith("/")]
+            if not apk_names:
+                if any(n.lower().endswith((".apk.enc", ".enc")) for n in names) or "info.json" in names and path.lower().endswith(".apkm"):
+                    return False, T("這個 .apkm 有加密，請用 APKMirror Installer 安裝")
+                return False, T("安裝包裡沒有 APK")
+            # XAPK 的 manifest.json 會列出 OBB 要放的位置
+            obbs = []
+            if "manifest.json" in names:
+                try:
+                    man = json.loads(zf.read("manifest.json").decode("utf-8", "replace"))
+                    for ex in man.get("expansions") or []:
+                        f, dst = ex.get("file"), ex.get("install_path")
+                        if f in names and dst:
+                            obbs.append((f, dst))
+                except Exception:
+                    pass
+            if not obbs:
+                obbs = [(n, n) for n in names if n.lower().endswith(".obb") and n.lower().startswith("android/obb/")]
+            files = []
+            for i, n in enumerate(apk_names):
+                out = os.path.join(tmp, f"{i:02d}_" + re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(n)))
+                with zf.open(n) as src, open(out, "wb") as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+                files.append(out)
+            log(T("📦 {n}：{c} 個 APK{o}", n=os.path.basename(path), c=len(files),
+                  o=T("，{k} 個 OBB 資料檔", k=len(obbs)) if obbs else ""))
+            if len(files) == 1:
+                r = app.run_capture(app.adb("install", "-r", *flags, files[0]), timeout=900)
+            else:
+                r = app.run_capture(app.adb("install-multiple", "-r", *flags, *files), timeout=1200)
+            out = app.proc_output(r)
+            ok = r.returncode == 0 and "Success" in out
+            if ok and obbs:
+                for f, dst in obbs:
+                    local = os.path.join(tmp, re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(f)))
+                    with zf.open(f) as src, open(local, "wb") as d:
+                        shutil.copyfileobj(src, d, 1 << 20)
+                    remote = "/sdcard/" + dst.lstrip("/")
+                    app.run_capture(app.adb("shell", "mkdir", "-p", posixpath.dirname(remote)), timeout=30)
+                    pr = app.run_capture(app.adb("push", local, remote), timeout=1800)
+                    log((T("📁 已放入 OBB：{p}", p=remote)) if pr.returncode == 0 else
+                        T("⚠️ OBB 推送失敗：{p}", p=remote) + "\n" + app.proc_output(pr))
+                    os.remove(local)
+            return ok, out
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def pick_release_apks(assets):
     """從 GitHub release 的檔案中挑出可安裝的 APK（排除 debug / stub），release 版優先"""
     apks = [a for a in assets if a.get("name", "").lower().endswith(".apk")]
@@ -7377,7 +7447,7 @@ class ApkQueueWindow(ctk.CTkToplevel):
 
         bar = ctk.CTkFrame(self, fg_color="transparent")
         bar.grid(row=0, column=0, padx=12, pady=(12, 4), sticky="ew")
-        ctk.CTkButton(bar, text=T("➕ 加入 APK（可多選）"), width=150, command=self.pick_files,
+        ctk.CTkButton(bar, text=T("➕ 加入 APK／XAPK"), width=150, command=self.pick_files,
                       fg_color="#10B981", hover_color="#059669").pack(side="left")
         ctk.CTkButton(bar, text=T("📁 加入資料夾"), width=110, command=self.pick_folder).pack(side="left", padx=6)
         ctk.CTkButton(bar, text=T("🧹 清空清單"), width=100, command=self.clear,
@@ -7390,7 +7460,7 @@ class ApkQueueWindow(ctk.CTkToplevel):
         self.list_frame.grid_columnconfigure(1, weight=1)
         self.empty_label = ctk.CTkLabel(
             self.list_frame, text_color=C_MUTED, justify="center",
-            text=T("清單是空的\n按「➕ 加入 APK」多選檔案，或把 APK / 資料夾拖進程式視窗"),
+            text=T("清單是空的\n按「➕ 加入 APK／XAPK」多選檔案，或把 APK／XAPK／APKS／資料夾拖進程式視窗"),
         )
         self.empty_label.grid(row=0, column=0, columnspan=4, pady=40)
 
@@ -7449,7 +7519,8 @@ class ApkQueueWindow(ctk.CTkToplevel):
     # ---- 清單
     def pick_files(self):
         paths = filedialog.askopenfilenames(
-            parent=self, initialdir=get_exe_dir(), title=T("選擇要安裝的 APK"), filetypes=[("APK", "*.apk")]
+            parent=self, initialdir=get_exe_dir(), title=T("選擇要安裝的 APK"),
+            filetypes=[("APK / XAPK / APKS", "*.apk *.xapk *.apks *.apkm"), ("APK", "*.apk"), ("XAPK / APKS / APKM", "*.xapk *.apks *.apkm")]
         )
         self.add_files(list(paths))
 
@@ -7459,7 +7530,7 @@ class ApkQueueWindow(ctk.CTkToplevel):
             return
         found = []
         for root, _dirs, files in os.walk(d):
-            found += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(".apk")]
+            found += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(APK_EXTS)]
         if not found:
             messagebox.showinfo(T("批次安裝 APK"), T("這個資料夾裡沒有 .apk 檔案"), parent=self)
         self.add_files(found)
@@ -7470,10 +7541,10 @@ class ApkQueueWindow(ctk.CTkToplevel):
             if os.path.isdir(p):
                 sub = []
                 for root, _d, files in os.walk(p):
-                    sub += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(".apk")]
+                    sub += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(APK_EXTS)]
                 self.add_files(sub)
                 continue
-            if not p.lower().endswith(".apk") or not os.path.isfile(p):
+            if not p.lower().endswith(APK_EXTS) or not os.path.isfile(p):
                 continue
             key = os.path.normcase(os.path.abspath(p))
             if key in have:
@@ -7640,13 +7711,17 @@ class ApkQueueWindow(ctk.CTkToplevel):
             app.tprogress(int(i * 100 / len(todo)), T("安裝 APK"), self.tracker)
             app.tlog(T("\n📥 安裝 {n} ...", n=name))
             try:
-                r = app.run_capture(app.adb("install", "-r", *flags, it["path"]), timeout=900)
-                out = app.proc_output(r)
+                if is_split_package(it["path"]):
+                    good, out = install_split_package(app, it["path"], flags)
+                else:
+                    r = app.run_capture(app.adb("install", "-r", *flags, it["path"]), timeout=900)
+                    out = app.proc_output(r)
+                    good = r.returncode == 0 and "Success" in out
                 app.tlog(out)
                 dt = time.time() - t0
                 self.done_bytes += it["size"]
                 self.tracker.update(self.done_bytes)
-                if r.returncode == 0 and "Success" in out:
+                if good:
                     ok += 1
                     self._set(it, "ok", f"{fmt_duration(dt)} · {fmt_speed(it['size'] / max(dt, 0.001))}")
                 else:
@@ -8282,6 +8357,15 @@ EN = {
     "從 GitHub 下載 Magisk 官方 zip，放進「Magisk / KSU」欄位，給 Recovery／Sideload 刷入用": "Download the official Magisk zip from GitHub into the Magisk / KSU field, for flashing via Recovery / Sideload",
     "下載 Root App（Magisk／KernelSU／KernelSU Next／APatch）的最新版 APK，推送到手機並直接安裝": "Download the latest Root app APK (Magisk / KernelSU / KernelSU Next / APatch), push it to the phone and install it",
     "KernelSU Next Manager": "KernelSU Next Manager",
+    "📦 {n}：{c} 個 APK{o}": "📦 {n}: {c} APK(s){o}",
+    "➕ 加入 APK／XAPK": "➕ Add APK / XAPK",
+    "清單是空的\n按「➕ 加入 APK／XAPK」多選檔案，或把 APK／XAPK／APKS／資料夾拖進程式視窗": "The list is empty\nClick \"➕ Add APK / XAPK\" to pick files, or drag APK / XAPK / APKS files or folders into the window",
+    "不是有效的安裝包（不是 zip 格式）": "Not a valid package (not a zip file)",
+    "安裝包裡沒有 APK": "No APK inside the package",
+    "這個 .apkm 有加密，請用 APKMirror Installer 安裝": "This .apkm is encrypted; install it with APKMirror Installer",
+    "，{k} 個 OBB 資料檔": ", {k} OBB data file(s)",
+    "📁 已放入 OBB：{p}": "📁 OBB placed: {p}",
+    "⚠️ OBB 推送失敗：{p}": "⚠️ Failed to push OBB: {p}",
     "KernelSU 的分支（支援更多核心）；只有 Manager App，在系統中用 ADB 安裝，Root 需要先刷入對應的核心或修補後的 boot": "A KernelSU fork supporting more kernels; Manager app only, installed via ADB while in the system — rooting needs a matching kernel or a patched boot first",
     "⬇️ 自動下載": "⬇️ Auto-download",
     "⬇️ Root": "⬇️ Root",

@@ -114,7 +114,7 @@ jobs:
             --name FlasherTool `
             --collect-data customtkinter `
             --collect-all tkinterdnd2 `
-            --hidden-import qrcode `
+            --hidden-import qrcode --hidden-import encodings.idna `
             @extra evo_flasher.py
           if (!(Test-Path "dist/FlasherTool.exe")) { throw "打包失敗：找不到 dist/FlasherTool.exe" }
 
