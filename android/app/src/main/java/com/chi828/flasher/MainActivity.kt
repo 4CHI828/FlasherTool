@@ -77,8 +77,10 @@ class MainActivity : AppCompatActivity() {
     private var usbBulk: UsbBulk? = null          // OTG 線連著時的 USB 傳輸
     private var fastboot: Fastboot? = null        // 對方在 Bootloader（Fastboot）模式時
     private lateinit var fbInfo: TextView
-    private lateinit var flashProgress: android.widget.ProgressBar
-    private lateinit var flashStatus: TextView
+    private lateinit var progPanel: LinearLayout
+    private lateinit var progTitle: TextView
+    private lateinit var progBar: android.widget.ProgressBar
+    private lateinit var progDetail: TextView
     private var pickAction: ((android.net.Uri) -> Unit)? = null
     private val picker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
         val act = pickAction
@@ -146,6 +148,21 @@ class MainActivity : AppCompatActivity() {
             }
             override fun onTabUnselected(tab: TabLayout.Tab) {}
             override fun onTabReselected(tab: TabLayout.Tab) {}
+        })
+
+        // 進度（所有分頁共用）
+        progPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply { setColor(cardBg); cornerRadius = dp(8).toFloat() }
+            visibility = View.GONE
+        }
+        progTitle = TextView(this).apply { textSize = 14f; setTypeface(typeface, Typeface.BOLD); setTextColor(fg) }
+        progBar = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 1000 }
+        progDetail = TextView(this).apply { textSize = 12.5f; setTextColor(muted); typeface = Typeface.MONOSPACE }
+        progPanel.addView(progTitle); progPanel.addView(progBar); progPanel.addView(progDetail)
+        root.addView(progPanel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(dp(8), dp(4), dp(8), 0)
         })
 
         // 日誌
@@ -238,8 +255,9 @@ class MainActivity : AppCompatActivity() {
         bg.execute {
             try {
                 val f = Updater.download(rel, File(cacheDir, "update")) { done, total ->
-                    main.post { statusText.text = "📥 下載新版 ${if (total > 0) done * 100 / total else 0}%" }
+                    setProgress("下載新版 ${rel.apkName}", done, total)
                 }
+                progFinish("✅ 新版下載完成")
                 log("🔒 SHA-256 校驗通過，開啟安裝畫面…")
                 main.post {
                     updateStatus()
@@ -251,7 +269,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 log("❌ 下載新版失敗：${e.message}")
-                main.post { updateStatus() }
+                progFinish("❌ 下載新版失敗", ok = false)
             }
         }
     }
@@ -677,23 +695,84 @@ class MainActivity : AppCompatActivity() {
             button("⬇️ 下載最新 Magisk", "#0F766E") { downloadMagisk(thenFlash = false) },
         ))
         col.addView(hint("Magisk 的 APK 可以直接當 zip 用 Sideload 刷入；KernelSU／APatch 請選它們提供的刷機 zip。"))
-
-        flashStatus = hint("")
-        col.addView(flashStatus)
-        flashProgress = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000
-            visibility = View.GONE
-        }
-        col.addView(flashProgress)
         return scroll(col)
     }
 
-    private fun setProgress(text: String, done: Long, total: Long) {
-        main.post {
-            flashStatus.text = text
-            flashProgress.visibility = View.VISIBLE
-            flashProgress.progress = if (total > 0) (done * 1000 / total).toInt() else 0
+    // ------------------------------------------------------------------ 進度與速度
+    private var progTask = ""
+    private var progStart = 0L
+    private var progLastDone = 0L
+    private var progLastUi = 0L
+    private var progToken = 0
+    private val progSamples = ArrayDeque<Pair<Long, Long>>()   // (時間, 已完成位元組)，算最近 3 秒的速度
+
+    private fun mb(b: Long) = if (b >= 1L shl 30) "%.2f GB".format(b / 1073741824.0) else "%.1f MB".format(b / 1048576.0)
+
+    private fun dur(ms: Long): String {
+        val s = ms / 1000
+        return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, s / 60 % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+    }
+
+    /** 更新進度：task 是工作名稱（換工作就重新計時）；total 0 代表不知道總量 */
+    private fun setProgress(task: String, done: Long, total: Long) {
+        val now = System.currentTimeMillis()
+        synchronized(progSamples) {
+            if (task != progTask || done < progLastDone) {
+                progTask = task; progStart = now; progSamples.clear(); progLastUi = 0
+            }
+            progLastDone = done
+            progSamples.addLast(now to done)
+            while (progSamples.size > 2 && now - progSamples.first().first > 3000) progSamples.removeFirst()
+            if (now - progLastUi < 250 && done != total) return
+            progLastUi = now
         }
+        val first = synchronized(progSamples) { progSamples.first() }
+        val dt = now - first.first
+        val speed = if (dt > 300) (done - first.second) * 1000.0 / dt else if (now > progStart) done * 1000.0 / (now - progStart) else 0.0
+        val elapsed = now - progStart
+        val parts = mutableListOf<String>()
+        if (total > 0) parts += "%.1f%%".format(done * 100.0 / total)
+        if (done > 0 || total > 0) parts += if (total > 0) "${mb(done)} / ${mb(total)}" else mb(done)
+        val line1 = parts.joinToString("　")
+        val line2 = mutableListOf<String>()
+        if (done > 0 && speed > 0) line2 += "⚡ ${mb(speed.toLong())}/s"
+        line2 += "⏱ 已用 ${dur(elapsed)}"
+        if (total > 0 && speed > 1 && done < total) line2 += "剩餘 ${dur(((total - done) / speed * 1000).toLong())}"
+        val token = ++progToken
+        main.post {
+            if (token != progToken) return@post
+            progPanel.visibility = View.VISIBLE
+            progTitle.setTextColor(fg)
+            progTitle.text = "⏳ $task"
+            progBar.isIndeterminate = total <= 0
+            if (total > 0) progBar.progress = (done * 1000 / total).toInt()
+            progDetail.text = listOf(line1, line2.joinToString("　")).filter { it.isNotEmpty() }.joinToString("\n")
+        }
+    }
+
+    /** 工作結束：顯示總用時與平均速度，成功的 15 秒後自動收起 */
+    private fun progFinish(text: String, ok: Boolean = true, bytes: Long = progLastDone) {
+        val elapsed = System.currentTimeMillis() - progStart
+        val detail = if (ok && bytes > 0 && progStart > 0)
+            "共 ${mb(bytes)}　⏱ 用時 ${dur(elapsed)}　平均 ${mb((bytes * 1000.0 / elapsed.coerceAtLeast(1)).toLong())}/s" else ""
+        val token = ++progToken
+        synchronized(progSamples) { progTask = ""; progLastDone = 0 }
+        main.post {
+            if (token != progToken) return@post
+            progPanel.visibility = View.VISIBLE
+            progBar.isIndeterminate = false
+            progBar.progress = if (ok) 1000 else progBar.progress
+            progTitle.text = text
+            progTitle.setTextColor(Color.parseColor(if (ok) "#16A34A" else "#DC2626"))
+            progDetail.text = detail
+            main.postDelayed({ if (token == progToken) progPanel.visibility = View.GONE }, if (ok) 15_000 else 30_000)
+        }
+    }
+
+    private fun progHide() {
+        val token = ++progToken
+        synchronized(progSamples) { progTask = "" }
+        main.post { if (token == progToken) progPanel.visibility = View.GONE }
     }
 
     private fun readFastbootInfo() {
@@ -889,17 +968,17 @@ class MainActivity : AppCompatActivity() {
                     val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
                     val size = pfd.statSize
                     val target = fb.flashImage(part, ch, size, { log("  $it") }) { done, total ->
-                        setProgress("刷入 $part（${i + 1}/${items.size}）：${done / 1048576} / ${total / 1048576} MB", done, total)
+                        setProgress("刷入 $part（${i + 1}/${items.size}）", done, total)
                     }
                     log("✅ 已刷入 $target ← $name")
                 }
             } catch (e: Exception) {
                 log("❌ 刷入 $part 失敗：${e.message}")
-                setProgress("❌ 刷入 $part 失敗", 0, 1)
+                progFinish("❌ 刷入 $part 失敗", ok = false)
                 return false
             }
         }
-        setProgress("✅ 全部刷入完成（${items.size} 個）", 1, 1)
+        progFinish("✅ 全部刷入完成（${items.size} 個）")
         log("🎉 ${items.size} 個鏡像全部刷入成功")
         return true
     }
@@ -933,7 +1012,7 @@ class MainActivity : AppCompatActivity() {
     private fun checkRom(uri: android.net.Uri, ok: () -> Unit) {
         val name = uriName(uri)
         log("🔎 檢查 ROM：$name")
-        setProgress("檢查 ROM 中…", 0, 0)
+        setProgress("檢查 ROM：$name", 0, 0)
         bg.execute {
             val info = try {
                 contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
@@ -943,7 +1022,7 @@ class MainActivity : AppCompatActivity() {
                 null.also { log("💡 無法檢查這個檔案（${e.message}），略過 ROM 檢查") }
             }
             main.post {
-                flashProgress.visibility = View.GONE; flashStatus.text = ""
+                progHide()
                 if (info == null) { ok(); return@post }
                 if (info.error != null) {
                     log("❌ ROM 檢查失敗：${info.error}")
@@ -981,14 +1060,14 @@ class MainActivity : AppCompatActivity() {
         log("❯ adb sideload $name（$label）")
         return try {
             adb.sideload(pfd, size) { done ->
-                setProgress("Sideload $label：${done * 100 / size}%（${done / 1048576} / ${size / 1048576} MB）", done, size)
+                setProgress("Sideload $label：$name", done, size)
             }
-            setProgress("✅ Sideload $label 完成", size, size)
+            progFinish("✅ Sideload $label 傳送完成", bytes = size)
             log("🎉 Sideload $label 傳送完成，請看對方手機 Recovery 的畫面確認安裝結果")
             true
         } catch (e: Exception) {
             log("❌ Sideload $label 失敗：${e.message}")
-            setProgress("❌ Sideload 失敗", 0, 1)
+            progFinish("❌ Sideload $label 失敗", ok = false)
             false
         }
     }
@@ -1014,8 +1093,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 rel ?: throw java.io.IOException("找不到 Magisk APK")
                 log("📥 下載 ${rel.apkName}（${rel.size / 1048576} MB）")
-                val file = Updater.download(rel, File(filesDir, "root")) { d, t -> setProgress("下載 Magisk：${d / 1048576} / ${t / 1048576} MB", d, t) }
-                setProgress("✅ 已下載 ${rel.apkName}", 1, 1)
+                val file = Updater.download(rel, File(filesDir, "root")) { d, t -> setProgress("下載 Magisk", d, t) }
+                progFinish("✅ 已下載 ${rel.apkName}")
                 log("✅ 已下載 ${rel.apkName}（SHA-256 校驗通過）")
                 prefs.edit().putString("magisk_file", file.absolutePath).apply()
                 file
@@ -1204,6 +1283,8 @@ class MainActivity : AppCompatActivity() {
             val suffix = adb.shell("getprop ro.boot.slot_suffix").trim()
             val folder = "FlasherTool/backup_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             var ok = 0
+            var backupBytes = 0L
+            val backupStart = System.currentTimeMillis()
             for (p in parts) {
                 val cands = listOf("$p$suffix", p).distinct().flatMap { listOf("/dev/block/by-name/$it", "/dev/block/bootdevice/by-name/$it") }
                 val path = cands.firstOrNull { adb.shell("su -c 'ls $it' 2>/dev/null").trim() == it }
@@ -1216,17 +1297,21 @@ class MainActivity : AppCompatActivity() {
                 }
                 val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw IllegalStateException("無法建立檔案")
                 log("📥 備份 $path …")
+                val total = adb.shell("su -c 'blockdev --getsize64 $path' 2>/dev/null").trim().toLongOrNull() ?: 0L
                 val n = contentResolver.openOutputStream(uri)!!.use { out ->
-                    adb.execTo("su -c 'cat $path'", out) { d -> setProgress("備份 $name：${d / 1048576} MB", d, 0) }
+                    adb.execTo("su -c 'cat $path'", out) { d -> setProgress("備份 $name", d, total) }
                 }
+                backupBytes += n
                 if (n <= 0) { contentResolver.delete(uri, null, null); log("❌ $name 讀不到資料"); continue }
                 log("✅ $name（${"%.1f".format(n / 1048576.0)} MB）")
                 ok++
             }
             log("🎉 備份完成 $ok 個，存在這支手機的「下載/$folder」")
-            main.post { flashStatus.text = "✅ 備份完成：下載/$folder" }
+            progStart = backupStart
+            progFinish("✅ 備份完成 $ok 個：下載/$folder", bytes = backupBytes)
         } catch (e: Exception) {
             log("❌ 備份失敗：${e.message}")
+            progFinish("❌ 備份失敗", ok = false)
         }
     }
 
@@ -1531,6 +1616,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun installApks(uris: List<android.net.Uri>) {
         var ok = 0
+        var installBytes = 0L
+        val installStart = System.currentTimeMillis()
         for ((i, u) in uris.withIndex()) {
             val name = uriName(u)
             if (!name.lowercase().endsWith(".apk")) {
@@ -1541,21 +1628,20 @@ class MainActivity : AppCompatActivity() {
             try {
                 val res = contentResolver.openFileDescriptor(u, "r")!!.use { pfd ->
                     val size = pfd.statSize
-                    var lastPct = -1L
                     java.io.FileInputStream(pfd.fileDescriptor).use { input ->
                         adb.execIn("cmd package install -r -S $size", input, size) { d ->
-                            val pct = d * 100 / size.coerceAtLeast(1)
-                            if (pct != lastPct) lastPct = pct else return@execIn
-                            main.post { appCount.text = "安裝 $name：${d * 100 / size.coerceAtLeast(1)}%（${fmtSize(d)}／${fmtSize(size)}）" }
+                            setProgress("安裝 $name（${i + 1}/${uris.size}）", d, size)
                         }
                     }
                 }.trim()
-                if (res.contains("Success")) { ok++; log("✅ 已安裝 $name") }
+                if (res.contains("Success")) { ok++; installBytes += uriSize(u); log("✅ 已安裝 $name") }
                 else log("❌ 安裝 $name 失敗：${res.ifEmpty { "沒有回應" }}")
             } catch (e: Exception) {
                 log("❌ 安裝 $name 失敗：${e.message}")
             }
         }
+        progStart = installStart
+        progFinish(if (ok == uris.size) "✅ APK 安裝完成 $ok／${uris.size}" else "⚠️ APK 安裝完成 $ok／${uris.size}", ok = ok > 0, bytes = installBytes)
         main.post { toast("安裝完成 $ok／${uris.size}"); loadApps() }
     }
 
