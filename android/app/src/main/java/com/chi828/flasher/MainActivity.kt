@@ -2603,7 +2603,22 @@ class MainActivity : AppCompatActivity() {
             val zip = try { ChannelZip(ch, ch.size()) } catch (e: ZipFormatException) { throw java.io.IOException("不是有效的安裝包（${e.message}）；.apkm 若有加密請用 APKMirror Installer") }
             val apks = zip.entries.values.filter { it.name.lowercase().endsWith(".apk") && it.size > 0 }
             if (apks.isEmpty()) throw java.io.IOException("裡面沒有 APK")
-            if (zip.entries.keys.any { it.lowercase().endsWith(".obb") }) log("💡 這個 XAPK 含 OBB 資料檔，只會安裝 APK；OBB 請另外複製到對方的 Android/obb")
+            // XAPK 的 OBB 資料檔：manifest.json 的 expansions 指定位置，沒有就用 zip 裡 Android/obb/ 的路徑
+            val obbs = mutableListOf<Pair<ChannelZip.Entry, String>>()
+            zip["manifest.json"]?.let { m ->
+                try {
+                    val ex = org.json.JSONObject(String(zip.readBytes(m), Charsets.UTF_8)).optJSONArray("expansions")
+                    for (i in 0 until (ex?.length() ?: 0)) {
+                        val o = ex!!.getJSONObject(i)
+                        val e = zip[o.optString("file")] ?: continue
+                        val dst = o.optString("install_path").trimStart('/')
+                        if (dst.isNotEmpty()) obbs += e to dst
+                    }
+                } catch (_: Exception) {}
+            }
+            if (obbs.isEmpty()) zip.entries.values.filter { it.name.lowercase().let { n -> n.startsWith("android/obb/") && n.endsWith(".obb") } }
+                .forEach { obbs += it to it.name }
+            if (obbs.isNotEmpty()) log("📦 含 ${obbs.size} 個 OBB 資料檔，安裝完會放到對方的 Android/obb")
             val total = apks.sumOf { it.size }
             val created = adb.shell("cmd package install-create -r -S $total")
             val id = Regex("\\[(\\d+)]").find(created)?.groupValues?.get(1) ?: return created
@@ -2619,7 +2634,22 @@ class MainActivity : AppCompatActivity() {
                     if (!r.contains("Success")) throw java.io.IOException("寫入 ${e.name} 失敗：${r.trim()}")
                     done += e.size
                 }
-                return adb.shell("cmd package install-commit $id").trim()
+                val res = adb.shell("cmd package install-commit $id").trim()
+                if (res.contains("Success")) for ((e, dst) in obbs) {
+                    val remote = "/sdcard/" + dst.replace("'", "")
+                    try {
+                        zip.openStream(e).use { input ->
+                            adb.execIn("sh -c 'mkdir -p \"${remote.substringBeforeLast('/')}\" && head -c ${e.size} > \"$remote\"'", input, e.size) { d ->
+                                setProgress("放入 OBB ${remote.substringAfterLast('/')}", d, e.size)
+                            }
+                        }
+                        val sz = adb.shell("stat -c %s \"$remote\"").trim().toLongOrNull()
+                        log(if (sz == e.size) "📁 已放入 OBB：$remote" else "⚠️ OBB 大小不符（$sz／${e.size}）：$remote")
+                    } catch (ex: Exception) {
+                        log("⚠️ OBB 推送失敗：$remote：${ex.message}")
+                    }
+                }
+                return res
             } catch (e: Exception) {
                 try { adb.shell("cmd package install-abandon $id") } catch (_: Exception) {}
                 throw e
