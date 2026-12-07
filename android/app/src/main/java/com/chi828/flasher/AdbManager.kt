@@ -99,6 +99,10 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
     /** 執行指令並取得原始位元組（例如 screencap -p 的 PNG） */
     fun exec(cmd: String): ByteArray = readAll("exec:$cmd")
 
+    /** 對方目前的模式：device（系統）、recovery、sideload、bootloader…；不知道就回傳空字串 */
+    val mode: String
+        get() = try { adbConnection?.banner?.substringBefore(':').orEmpty() } catch (_: Exception) { "" }
+
     /** 開 stream；對方剛連上時偶爾會拒絕第一個請求，稍等再試（最多 3 次） */
     private fun openRetry(dest: String): io.github.muntashirakon.adb.AdbStream {
         var last: Exception? = null

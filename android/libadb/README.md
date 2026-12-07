@@ -8,3 +8,4 @@
 - `AdbStream.read()`：對方先送完資料並關閉（CLSE）、但資料還沒讀完時，讀完最後一段後會永遠等待；改成看到「對方已關閉」就結束並回傳 -1。
 - `AdbConnection`: stream local ids start at a random value instead of 1, so stale packets left in the USB pipe
   from an earlier session (e.g. a `CLSE` for stream 1) are not taken as a rejection of a new stream.
+- `AdbConnection.getBanner()`: the device's CNXN banner, used to tell system / recovery / sideload mode apart.

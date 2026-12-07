@@ -14,6 +14,8 @@ object ErrorHints {
             "分割區表讀不到：請確認對方在 Bootloader（Fastboot）模式，換一條 OTG 線再試。",
         "AdbPairingRequired|pairing required|not paired" to
             "這支手機還沒配對：請在對方「開發人員選項 → 無線偵錯 → 使用配對碼配對裝置」，在「連線」頁輸入配對碼。",
+        "actively rejected" to
+            "對方拒絕了這個請求：最常見的原因是對方停在 Recovery 的「Apply update from ADB」（Sideload）畫面，這個模式只接受傳 ROM。要讀資訊或下指令，請讓對方回到系統或 Recovery 主畫面；要刷 ROM 就直接用「Sideload ROM」。",
         "Connection refused|ECONNREFUSED" to
             "對方拒絕連線：確認對方已開啟「無線偵錯」，而且 IP 與連接埠正確（無線偵錯的連接埠每次開啟都會變）。",
         "timed out|SocketTimeout|EHOSTUNREACH|No route to host|Network is unreachable" to

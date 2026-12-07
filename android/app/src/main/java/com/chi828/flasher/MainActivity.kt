@@ -523,7 +523,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requireConn(): Boolean {
+    private fun requireConn(allowSideload: Boolean = false): Boolean {
+        if (!allowSideload && connectedHost != null && fastboot == null && inSideloadMode()) {
+            toast("對方在 Sideload 模式，只能傳 ROM；請到「⚡ 刷機」頁按 Sideload")
+            log("💡 對方在 Recovery 的 Sideload 模式，這個模式只接受傳 ROM／zip，其他功能要等對方回到系統或 Recovery 主畫面")
+            return false
+        }
         if (fastboot != null) {
             toast("對方現在是 Fastboot 模式，請用「⚡ 刷機」分頁操作")
             return false
@@ -540,7 +545,10 @@ class MainActivity : AppCompatActivity() {
     private fun updateStatus() {
         val h = connectedHost
         if (h != null) {
-            statusText.text = if (usbBulk != null) "🟢 已連線 · 🔌 $h" else "🟢 已連線 · 📶 $h"
+            val m = if (fastboot != null) "" else when (adb.mode) {
+                "sideload" -> "（Sideload 模式）"; "recovery" -> "（Recovery）"; "rescue" -> "（Rescue 模式）"; else -> ""
+            }
+            statusText.text = (if (usbBulk != null) "🟢 已連線 · 🔌 $h" else "🟢 已連線 · 📶 $h") + m
             statusText.setTextColor(Color.parseColor("#10B981"))
         } else {
             statusText.text = "⚪ 尚未連線"
@@ -1219,7 +1227,16 @@ class MainActivity : AppCompatActivity() {
         io.execute { readInfoNow() }
     }
 
+    /** 對方在 Recovery 的「Apply update from ADB」（Sideload）模式時，只接受傳 ROM，其他指令都會被拒絕 */
+    private fun inSideloadMode(): Boolean = adb.mode == "sideload"
+
     private fun readInfoNow() {
+        if (inSideloadMode()) {
+            val t = "📦 對方在 Sideload 模式（Recovery 的「Apply update from ADB」）\n只能用「⚡ 刷機 → Sideload」傳 ROM／Root zip，讀資訊、指令、App 管理在這個模式都不能用。"
+            main.post { infoText.text = t }
+            log("📦 對方在 Sideload 模式：可以直接到「⚡ 刷機」頁按「Sideload ROM」；這個模式不能讀裝置資訊")
+            return
+        }
         try {
             val props = listOf("ro.product.model", "ro.product.device", "ro.build.version.release", "ro.build.id",
                 "ro.boot.slot_suffix", "ro.boot.verifiedbootstate", "ro.boot.flash.locked")
@@ -1243,7 +1260,7 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ 工具
     private fun reboot(target: String, label: String) {
-        if (!requireConn()) return
+        if (!requireConn(allowSideload = true)) return
         AlertDialog.Builder(this)
             .setTitle("重新啟動")
             .setMessage("確定要讓對方手機重新啟動到「$label」嗎？\n\n目標：$connectedHost")

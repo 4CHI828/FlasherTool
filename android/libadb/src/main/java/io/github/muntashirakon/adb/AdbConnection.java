@@ -58,6 +58,14 @@ public class AdbConnection implements Closeable {
      */
     private int mLastLocalId;
 
+    /** FlasherTool: the CNXN banner sent by the device, e.g. "device::ro.product.name=…", "sideload::". */
+    private volatile String mBanner = "";
+
+    @NonNull
+    public String getBanner() {
+        return mBanner;
+    }
+
     /**
      * The input stream that this class uses to read from the socket.
      */
@@ -366,6 +374,8 @@ public class AdbConnection implements Closeable {
                             synchronized (AdbConnection.this) {
                                 mProtocolVersion = msg.arg0;
                                 mMaxData = msg.arg1;
+                                // FlasherTool: keep the device banner ("device::…", "recovery::…", "sideload::…")
+                                mBanner = msg.payload != null ? new String(msg.payload, java.nio.charset.StandardCharsets.UTF_8) : "";
                                 mConnectionEstablished = true;
                                 AdbConnection.this.notifyAll();
                             }
