@@ -36,7 +36,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.25"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.26"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2123,10 +2123,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         Tooltip(self.btn_wifi, T("用 IP 無線連線手機（跳到「裝置工具 → 無線 ADB」）"))
         self.btn_dl_root = ctk.CTkButton(
             btns, text=T("⬇️ Root"), width=78, height=26,
-            fg_color="#16A085", hover_color="#12876F", command=self.download_root_tool,
+            fg_color="#16A085", hover_color="#12876F", command=self.download_root_apk,
         )
         self.btn_dl_root.pack(side="left", padx=(0, 6))
-        Tooltip(self.btn_dl_root, T("從 GitHub 下載 Magisk 官方 zip，放進「Magisk / KSU」欄位，給 Recovery／Sideload 刷入用"))
+        Tooltip(self.btn_dl_root, T("下載 Root App（Magisk／KernelSU／KernelSU Next／APatch）的最新版 APK，推送到手機並直接安裝"))
         self.btn_update_pt = ctk.CTkButton(
             btns, text="⬇️ ADB", width=70, height=26,
             fg_color="#8E44AD", hover_color="#732D91", command=self.download_latest_platform_tools,
@@ -2466,7 +2466,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         row += 1
         self.create_file_row(
             file_frame, T("Magisk / KSU (.zip/.apk):"), self.addon_path, [("Root / Addon", "*.zip *.apk")], row,
-            extra=(T("⬇️ 自動下載"), self.download_root_apk),
+            extra=(T("⬇️ 自動下載"), self.download_root_tool),
         )
         row += 1
         self.create_file_row(
@@ -4201,15 +4201,15 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         return addon, None
 
     def download_root_tool(self):
-        """狀態列的「⬇️ Root」按鈕：只列出可以刷機的 Magisk 官方 zip（Sideload／Recovery 刷入用），
-        下載後放進「Magisk / KSU」欄位。可直接安裝的 App 走 4b 欄位旁的「⬇️ 自動下載」。"""
+        """4b「Magisk / KSU」欄位旁的「⬇️ 自動下載」按鈕：只列出可以刷機的 Magisk 官方 zip（Sideload／Recovery 刷入用），
+        下載後放進「Magisk / KSU」欄位。可直接安裝的 App 走狀態列的「⬇️ Root」。"""
         src = self.choose_root_source(has_file=bool(self.addon_path.get().strip()))
         if src:
             self.auto_download_root(src)
 
     def download_root_apk(self):
-        """4b「Magisk / KSU」欄位旁的「⬇️ 自動下載」按鈕：只列出可直接安裝的 App（Magisk Manager / KernelSU / APatch），
-        不含刷機用的 Magisk zip；手機需已開機在系統（ADB）模式，下載後直接安裝上去，不動「Magisk / KSU」欄位。"""
+        """狀態列的「⬇️ Root」按鈕：只列出可直接安裝的 App（Magisk / KernelSU / KernelSU Next / APatch），
+        不含刷機用的 Magisk zip；手機需已開機在系統（ADB）模式，下載後推送到手機直接安裝，不動「Magisk / KSU」欄位。"""
         if not self.require_mode(("adb",), T("下載 Root 工具 APK 並安裝")):
             return
         sources = [s for s in ROOT_SOURCES if s["mode"] == "system"]
@@ -7145,6 +7145,12 @@ ROOT_SOURCES = [
         "mode": "system",
     },
     {
+        "repo": "KernelSU-Next/KernelSU-Next",
+        "name": "KernelSU Next Manager",
+        "desc": "KernelSU 的分支（支援更多核心）；只有 Manager App，在系統中用 ADB 安裝，Root 需要先刷入對應的核心或修補後的 boot",
+        "mode": "system",
+    },
+    {
         "repo": "bmax121/APatch",
         "name": "APatch Manager（bmax121）",
         "desc": "只有 Manager App，在系統中用 ADB 安裝；Root 本身需要先用它修補 boot 再刷入",
@@ -8274,6 +8280,9 @@ EN = {
     "　（手動指定檔案、ADB 路徑、Root 分割區；平常直接拖拉即可）": "  (pick files manually, ADB path, root partition; normally just drag & drop)",
     "📁 選擇檔案（已放入 {n} 個）": "📁 Choose files ({n} set)",
     "從 GitHub 下載 Magisk 官方 zip，放進「Magisk / KSU」欄位，給 Recovery／Sideload 刷入用": "Download the official Magisk zip from GitHub into the Magisk / KSU field, for flashing via Recovery / Sideload",
+    "下載 Root App（Magisk／KernelSU／KernelSU Next／APatch）的最新版 APK，推送到手機並直接安裝": "Download the latest Root app APK (Magisk / KernelSU / KernelSU Next / APatch), push it to the phone and install it",
+    "KernelSU Next Manager": "KernelSU Next Manager",
+    "KernelSU 的分支（支援更多核心）；只有 Manager App，在系統中用 ADB 安裝，Root 需要先刷入對應的核心或修補後的 boot": "A KernelSU fork supporting more kernels; Manager app only, installed via ADB while in the system — rooting needs a matching kernel or a patched boot first",
     "⬇️ 自動下載": "⬇️ Auto-download",
     "⬇️ Root": "⬇️ Root",
     "要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）": "Which one should be downloaded? (latest version from the official GitHub Releases; it replaces the file currently in the field)",
