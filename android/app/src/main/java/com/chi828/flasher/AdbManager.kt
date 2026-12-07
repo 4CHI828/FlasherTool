@@ -99,8 +99,22 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
     /** 執行指令並取得原始位元組（例如 screencap -p 的 PNG） */
     fun exec(cmd: String): ByteArray = readAll("exec:$cmd")
 
+    /** 開 stream；對方剛連上時偶爾會拒絕第一個請求，稍等再試（最多 3 次） */
+    private fun openRetry(dest: String): io.github.muntashirakon.adb.AdbStream {
+        var last: Exception? = null
+        repeat(3) {
+            try {
+                return openStream(dest)
+            } catch (e: java.net.ConnectException) {
+                last = e
+                Thread.sleep(500)
+            }
+        }
+        throw last!!
+    }
+
     private fun readAll(dest: String): ByteArray {
-        val stream = openStream(dest)
+        val stream = openRetry(dest)
         val out = ByteArrayOutputStream()
         stream.openInputStream().use { input ->
             val buf = ByteArray(64 * 1024)
@@ -122,7 +136,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
 
     /** 執行指令並把輸出直接寫進 out（大檔案用，例如備份分割區），回傳位元組數 */
     fun execTo(cmd: String, out: java.io.OutputStream, progress: (Long) -> Unit = {}): Long {
-        val stream = openStream("exec:$cmd")
+        val stream = openRetry("exec:$cmd")
         var total = 0L
         stream.openInputStream().use { input ->
             val buf = ByteArray(256 * 1024)
@@ -147,7 +161,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
      * 指令要自己知道讀多少（例如 cmd package install -S 大小、head -c 大小 > 檔案）。
      */
     fun execIn(cmd: String, input: java.io.InputStream, size: Long, progress: (Long) -> Unit = {}): String {
-        val stream = openStream("exec:$cmd")
+        val stream = openRetry("exec:$cmd")
         val maxData = try { adbConnection?.maxData ?: 4096 } catch (_: Exception) { 4096 }
         val output = stream.openOutputStream()
         val buf = ByteArray(maxData)
@@ -188,7 +202,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
      */
     fun sideload(pfd: android.os.ParcelFileDescriptor, size: Long, progress: (Long) -> Unit) {
         val block = 65536
-        val stream = openStream("sideload-host:$size:$block")
+        val stream = openRetry("sideload-host:$size:$block")
         val input = stream.openInputStream()
         val output = stream.openOutputStream()
         val channel = java.io.FileInputStream(pfd.fileDescriptor).channel

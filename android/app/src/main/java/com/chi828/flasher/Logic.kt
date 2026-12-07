@@ -2,7 +2,6 @@ package com.chi828.flasher
 
 import org.json.JSONObject
 import java.io.File
-import java.util.zip.ZipFile
 
 /** 錯誤訊息的中文說明（對應電腦版的 ERROR_HINTS，文字改成手機版的操作方式） */
 object ErrorHints {
@@ -35,7 +34,7 @@ object ErrorHints {
             "USB 傳輸失敗：換一條 OTG 線或轉接頭，避開 USB Hub；兩支手機都不要進入省電模式。",
         "set_active.*(not supported|unknown)|Slot.*not supported" to
             "對方不是 A/B 機型，沒有 A／B 槽位可以切換。",
-        "su: not found|su: inaccessible|Permission denied" to
+        "su: not found|su: inaccessible|su: .*denied" to
             "權限不足：這個動作需要 Root，請確認對方已 Root，並在 Magisk／KernelSU 允許「Shell」的 Root 請求。",
         "INSTALL_FAILED_VERSION_DOWNGRADE" to
             "對方已裝了更新的版本，不能降版安裝：先移除舊的 App 再安裝。",
@@ -197,68 +196,179 @@ data class RomInfo(
     }
 }
 
+/** zip 格式錯誤（檔案壞掉或下載不完整） */
+class ZipFormatException(msg: String) : Exception(msg)
+
+/**
+ * 只靠 FileChannel 讀 zip（支援 ZIP64、超過 4GB 的 ROM）。
+ * 不用 java.util.zip.ZipFile，因為從檔案挑選器拿到的檔案常常沒有路徑可以開（/proc/self/fd 會被拒絕）。
+ */
+class ChannelZip(private val ch: java.nio.channels.FileChannel, private val length: Long = ch.size()) {
+    class Entry(val name: String, val method: Int, val compSize: Long, val size: Long, val localOffset: Long)
+
+    val entries = LinkedHashMap<String, Entry>()
+    private var cdOffset = 0L
+
+    private fun read(pos: Long, len: Int): java.nio.ByteBuffer {
+        if (pos < 0 || pos + len > length) throw ZipFormatException("資料超出檔案範圍，檔案下載不完整")
+        val b = java.nio.ByteBuffer.allocate(len).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        var p = pos
+        while (b.hasRemaining()) { val n = ch.read(b, p); if (n < 0) throw ZipFormatException("檔案提早結束，下載不完整"); p += n }
+        b.flip()
+        return b
+    }
+
+    private fun u16(b: java.nio.ByteBuffer, i: Int) = b.getShort(i).toInt() and 0xffff
+    private fun u32(b: java.nio.ByteBuffer, i: Int) = b.getInt(i).toLong() and 0xffffffffL
+
+    init {
+        if (length < 22) throw ZipFormatException("檔案太小，不是 zip")
+        val tailLen = minOf(length, 65_557L).toInt()
+        val tailPos = length - tailLen
+        val tail = read(tailPos, tailLen)
+        var e = -1
+        for (i in tailLen - 22 downTo 0) if (tail.getInt(i) == 0x06054b50) { e = i; break }
+        if (e < 0) throw ZipFormatException("找不到 zip 結尾目錄，檔案下載不完整或不是 zip")
+        var count = u16(tail, e + 10).toLong()
+        var cdSize = u32(tail, e + 12)
+        cdOffset = u32(tail, e + 16)
+        val eocdPos = tailPos + e
+        if (count == 0xffffL || cdSize == 0xffffffffL || cdOffset == 0xffffffffL) {
+            if (eocdPos < 20) throw ZipFormatException("ZIP64 結尾目錄不完整")
+            val loc = read(eocdPos - 20, 20)
+            if (loc.getInt(0) != 0x07064b50) throw ZipFormatException("ZIP64 結尾目錄不完整")
+            val z = read(loc.getLong(8), 56)
+            if (z.getInt(0) != 0x06064b50) throw ZipFormatException("ZIP64 結尾目錄損壞")
+            count = z.getLong(32); cdSize = z.getLong(40); cdOffset = z.getLong(48)
+        }
+        if (cdOffset < 0 || cdSize < 0 || cdOffset + cdSize > eocdPos) throw ZipFormatException("中央目錄超出檔案範圍，檔案下載不完整")
+        if (cdSize > 64L shl 20) throw ZipFormatException("中央目錄太大，檔案可能損壞")
+        val cd = read(cdOffset, cdSize.toInt())
+        var p = 0
+        for (k in 0 until count) {
+            if (p + 46 > cd.limit() || cd.getInt(p) != 0x02014b50) throw ZipFormatException("中央目錄損壞")
+            val method = u16(cd, p + 10)
+            var comp = u32(cd, p + 20); var size = u32(cd, p + 24)
+            val nl = u16(cd, p + 28); val xl = u16(cd, p + 30); val cl = u16(cd, p + 32)
+            var off = u32(cd, p + 42)
+            if (p + 46 + nl + xl > cd.limit()) throw ZipFormatException("中央目錄損壞")
+            val nameBytes = ByteArray(nl); cd.position(p + 46); cd.get(nameBytes)
+            var x = p + 46 + nl
+            val xEnd = x + xl
+            while (x + 4 <= xEnd) {
+                val id = u16(cd, x); val len = u16(cd, x + 2)
+                if (id == 1) {
+                    var q = x + 4
+                    if (size == 0xffffffffL) { size = cd.getLong(q); q += 8 }
+                    if (comp == 0xffffffffL) { comp = cd.getLong(q); q += 8 }
+                    if (off == 0xffffffffL) { off = cd.getLong(q) }
+                }
+                x += 4 + len
+            }
+            val name = String(nameBytes, Charsets.UTF_8)
+            entries[name] = Entry(name, method, comp, size, off)
+            p += 46 + nl + xl + cl
+        }
+    }
+
+    operator fun get(name: String) = entries[name]
+
+    /** 資料起點；同時檢查資料有沒有超出檔案（下載不完整） */
+    fun dataStart(e: Entry): Long {
+        val h = read(e.localOffset, 30)
+        if (h.getInt(0) != 0x04034b50) throw ZipFormatException("${e.name} 的檔頭損壞")
+        val start = e.localOffset + 30 + u16(h, 26) + u16(h, 28)
+        if (start + e.compSize > cdOffset) throw ZipFormatException("${e.name} 超出檔案範圍，檔案下載不完整")
+        return start
+    }
+
+    fun readBytes(e: Entry, max: Int = 4 shl 20): ByteArray {
+        val start = dataStart(e)
+        return when (e.method) {
+            0 -> { val n = minOf(e.size, max.toLong()).toInt(); val b = read(start, n); ByteArray(n).also { b.get(it) } }
+            8 -> {
+                val comp = read(start, minOf(e.compSize, 64L shl 20).toInt())
+                val inf = java.util.zip.Inflater(true)
+                val src = ByteArray(comp.remaining()).also { comp.get(it) }
+                inf.setInput(src)
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                try {
+                    while (!inf.finished() && out.size() < max) {
+                        val n = inf.inflate(buf)
+                        if (n == 0 && (inf.needsInput() || inf.needsDictionary())) break
+                        out.write(buf, 0, n)
+                    }
+                } catch (ex: java.util.zip.DataFormatException) {
+                    throw ZipFormatException("${e.name} 解壓縮失敗，檔案損壞")
+                } finally { inf.end() }
+                out.toByteArray()
+            }
+            else -> throw ZipFormatException("${e.name} 使用不支援的壓縮方式（${e.method}）")
+        }
+    }
+
+    fun text(name: String): String? = this[name]?.let { String(readBytes(it), Charsets.UTF_8) }
+}
+
 object RomCheck {
     private val assertRe = Regex("getprop\\(\"ro\\.(?:product\\.device|build\\.product|product\\.vendor\\.device)\"\\)\\s*==\\s*\"([^\"]+)\"")
     private val abortRe = Regex("This package is for (?:device|\")[: ]*([A-Za-z0-9_,\\- ]+)")
 
-    fun read(file: File, length: Long = file.length()): RomInfo {
-        val zip = try {
-            ZipFile(file)
-        } catch (e: Exception) {
-            return RomInfo(error = "不是有效的 zip，或檔案下載不完整（${e.message ?: e.javaClass.simpleName}）")
-        }
-        zip.use { z ->
-            if (z.size() == 0) return RomInfo(error = "zip 裡面沒有任何檔案")
-            val warnings = mutableListOf<String>()
-            val devices = linkedSetOf<String>()
-            var android = ""; var patch = ""; var type = ""
+    fun read(file: File): RomInfo = java.io.RandomAccessFile(file, "r").use { read(it.channel, file.length()) }
 
-            z.getEntry("META-INF/com/android/metadata")?.let { e ->
-                val props = z.getInputStream(e).bufferedReader().readLines()
-                    .mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it).trim() to l.substring(it + 1).trim() } }.toMap()
-                props["pre-device"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.let { devices += it }
-                android = props["post-build"]?.substringAfter(':', "")?.substringBefore('/')?.takeIf { it.isNotBlank() } ?: ""
-                patch = props["post-security-patch-level"] ?: ""
-                type = when (props["ota-type"]) { "AB" -> "A/B 完整包"; "BLOCK" -> "非 A/B 完整包"; else -> "" }
-                if (props.containsKey("pre-build")) {
-                    type = "增量更新包"
-                    warnings += "這是增量（Incremental）更新包，只能套用在特定的舊版本上，刷錯版本會失敗。"
-                }
+    /** 讀取錯誤（例如沒有權限）會丟 IOException，由呼叫端決定略過；格式錯誤會回傳 error */
+    fun read(ch: java.nio.channels.FileChannel, length: Long): RomInfo = try {
+        readZip(ChannelZip(ch, length), length)
+    } catch (e: ZipFormatException) {
+        RomInfo(error = e.message)
+    }
+
+    private fun readZip(z: ChannelZip, length: Long): RomInfo {
+        if (z.entries.isEmpty()) return RomInfo(error = "zip 裡面沒有任何檔案")
+        val warnings = mutableListOf<String>()
+        val devices = linkedSetOf<String>()
+        var android = ""; var patch = ""; var type = ""
+
+        z.text("META-INF/com/android/metadata")?.let { t ->
+            val props = t.lines()
+                .mapNotNull { l -> l.indexOf('=').takeIf { it > 0 }?.let { l.substring(0, it).trim() to l.substring(it + 1).trim() } }.toMap()
+            props["pre-device"]?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.let { devices += it }
+            android = props["post-build"]?.substringAfter(':', "")?.substringBefore('/')?.takeIf { it.isNotBlank() } ?: ""
+            patch = props["post-security-patch-level"] ?: ""
+            type = when (props["ota-type"]) { "AB" -> "A/B 完整包"; "BLOCK" -> "非 A/B 完整包"; else -> "" }
+            if (props.containsKey("pre-build")) {
+                type = "增量更新包"
+                warnings += "這是增量（Incremental）更新包，只能套用在特定的舊版本上，刷錯版本會失敗。"
             }
-            z.getEntry("META-INF/com/google/android/updater-script")?.let { e ->
-                val s = z.getInputStream(e).bufferedReader().readText()
-                assertRe.findAll(s).forEach { devices += it.groupValues[1] }
-                abortRe.findAll(s).forEach { m -> m.groupValues[1].split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { devices += it } }
-                if (type.isEmpty()) type = "Recovery 刷機包"
-            }
-            val payload = z.getEntry("payload.bin")
-            if (payload != null) {
-                if (payload.method != java.util.zip.ZipEntry.STORED) warnings += "payload.bin 被壓縮過，Recovery 可能無法直接讀取。"
-                val propsSize = z.getEntry("payload_properties.txt")?.let { e ->
-                    z.getInputStream(e).bufferedReader().readLines().firstOrNull { it.startsWith("FILE_SIZE=") }
-                        ?.substringAfter('=')?.trim()?.toLongOrNull()
-                }
-                if (propsSize != null && payload.size >= 0 && propsSize != payload.size)
-                    return RomInfo(error = "payload.bin 大小（${payload.size}）和 payload_properties.txt 記載的（$propsSize）不同，檔案可能損壞")
-                if (payload.size > length) return RomInfo(error = "payload.bin 比整個檔案還大，下載不完整")
-                try {
-                    val head = ByteArray(4)
-                    z.getInputStream(payload).use { var o = 0; while (o < 4) { val n = it.read(head, o, 4 - o); if (n < 0) break; o += n } }
-                    if (String(head, Charsets.US_ASCII) != "CrAU") return RomInfo(error = "payload.bin 開頭不對，不是有效的 OTA 檔案")
-                } catch (e: Exception) {
-                    return RomInfo(error = "讀不到 payload.bin：${e.message}")
-                }
-            }
-            z.getEntry("android-info.txt")?.let { e ->
-                val s = z.getInputStream(e).bufferedReader().readText()
-                Regex("require (?:board|product)=([^\\s|]+(?:\\|[^\\s|]+)*)").findAll(s).forEach { m -> m.groupValues[1].split('|').forEach { devices += it } }
-                warnings += "這是 Fastboot 用的鏡像套件（含 android-info.txt），不能用 Sideload 刷：請解壓縮後用「一次刷多個鏡像」。"
-                if (type.isEmpty()) type = "Fastboot 鏡像套件"
-            }
-            if (payload == null && z.getEntry("META-INF/com/google/android/updater-script") == null &&
-                z.getEntry("META-INF/com/google/android/update-binary") == null && z.getEntry("android-info.txt") == null)
-                warnings += "找不到 payload.bin 或 updater-script，看起來不是 ROM 刷機包。"
-            return RomInfo(devices = devices.toList(), android = android, patch = patch, type = type, warnings = warnings)
         }
+        val script = z.text("META-INF/com/google/android/updater-script")
+        if (script != null) {
+            assertRe.findAll(script).forEach { devices += it.groupValues[1] }
+            abortRe.findAll(script).forEach { m -> m.groupValues[1].split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { devices += it } }
+            if (type.isEmpty()) type = "Recovery 刷機包"
+        }
+        val payload = z["payload.bin"]
+        if (payload != null) {
+            if (payload.method != 0) warnings += "payload.bin 被壓縮過，Recovery 可能無法直接讀取。"
+            val propsSize = z.text("payload_properties.txt")?.lines()?.firstOrNull { it.startsWith("FILE_SIZE=") }
+                ?.substringAfter('=')?.trim()?.toLongOrNull()
+            if (propsSize != null && propsSize != payload.size)
+                return RomInfo(error = "payload.bin 大小（${payload.size}）和 payload_properties.txt 記載的（$propsSize）不同，檔案可能損壞")
+            if (payload.size > length) return RomInfo(error = "payload.bin 比整個檔案還大，下載不完整")
+            z.dataStart(payload)   // 檢查資料是否完整在檔案裡
+            if (payload.method == 0) {
+                val head = z.readBytes(payload, 4)
+                if (String(head, Charsets.US_ASCII) != "CrAU") return RomInfo(error = "payload.bin 開頭不對，不是有效的 OTA 檔案")
+            }
+        }
+        z.text("android-info.txt")?.let { s ->
+            Regex("require (?:board|product)=([^\\s|]+(?:\\|[^\\s|]+)*)").findAll(s).forEach { m -> m.groupValues[1].split('|').forEach { devices += it } }
+            warnings += "這是 Fastboot 用的鏡像套件（含 android-info.txt），不能用 Sideload 刷：請解壓縮後用「一次刷多個鏡像」。"
+            if (type.isEmpty()) type = "Fastboot 鏡像套件"
+        }
+        if (payload == null && script == null && z["META-INF/com/google/android/update-binary"] == null && z["android-info.txt"] == null)
+            warnings += "找不到 payload.bin 或 updater-script，看起來不是 ROM 刷機包。"
+        return RomInfo(devices = devices.toList(), android = android, patch = patch, type = type, warnings = warnings)
     }
 }

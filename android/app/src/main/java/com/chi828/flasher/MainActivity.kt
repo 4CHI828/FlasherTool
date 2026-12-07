@@ -581,6 +581,7 @@ class MainActivity : AppCompatActivity() {
                 ok = true
             } else {
                 log("⏳ 第一次連線請看對方手機螢幕，勾選「一律允許」後按「允許」")
+                bulk.drain()
                 val c = adb.connect(bulk.input, bulk.adbOutput, bulk)
                 if (c || adb.isConnected) {
                     connectedHost = t.device.productName ?: "USB"
@@ -935,7 +936,9 @@ class MainActivity : AppCompatActivity() {
         setProgress("檢查 ROM 中…", 0, 0)
         bg.execute {
             val info = try {
-                contentResolver.openFileDescriptor(uri, "r")!!.use { pfd -> RomCheck.read(File("/proc/self/fd/${pfd.fd}"), pfd.statSize) }
+                contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                    java.io.FileInputStream(pfd.fileDescriptor).channel.let { ch -> RomCheck.read(ch, ch.size()) }
+                }
             } catch (e: Exception) {
                 null.also { log("💡 無法檢查這個檔案（${e.message}），略過 ROM 檢查") }
             }

@@ -109,6 +109,12 @@ class UsbBulk(
         }
     }
 
+    /** 丟掉 USB 管線裡上一次連線殘留的資料 */
+    fun drain() {
+        val buf = ByteArray(CHUNK)
+        repeat(64) { if (conn.bulkTransfer(epIn, buf, buf.size, 50) <= 0) return }
+    }
+
     /** 讀一次 bulk 傳輸（timeout 0 = 一直等到有資料或連線關閉） */
     fun receive(buf: ByteArray, timeout: Int = 0): Int {
         while (true) {

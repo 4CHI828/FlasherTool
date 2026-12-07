@@ -214,7 +214,9 @@ public class AdbConnection implements Closeable {
         this.mPlainInputStream = in;
         this.mPlainOutputStream = out;
         this.mOpenedStreams = new ConcurrentHashMap<>();
-        this.mLastLocalId = 0;
+        // FlasherTool: start stream ids at a random value so stale packets from an earlier USB session
+        // (e.g. a CLSE for stream 1) are not mistaken for a reply to our new stream.
+        this.mLastLocalId = 1000 + new java.util.Random().nextInt(0x100000);
         this.mConnectionThread = createConnectionThread();
     }
 
@@ -243,7 +245,9 @@ public class AdbConnection implements Closeable {
         mSocket.setTcpNoDelay(true);
 
         this.mOpenedStreams = new ConcurrentHashMap<>();
-        this.mLastLocalId = 0;
+        // FlasherTool: start stream ids at a random value so stale packets from an earlier USB session
+        // (e.g. a CLSE for stream 1) are not mistaken for a reply to our new stream.
+        this.mLastLocalId = 1000 + new java.util.Random().nextInt(0x100000);
         this.mConnectionThread = createConnectionThread();
     }
 
