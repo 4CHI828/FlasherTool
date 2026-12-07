@@ -90,6 +90,41 @@ object Discovery {
         return results.values.sortedBy { it.addr }
     }
 
+    /**
+     * QR Code 配對：對方掃描後會公告名稱為 serviceName 的 _adb-tls-pairing 服務，找到就回傳它的位址。
+     * cancelled() 回傳 true 時提早結束。
+     */
+    fun waitPairing(context: Context, serviceName: String, seconds: Int, cancelled: () -> Boolean): Found? {
+        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val lock = wifi.createMulticastLock("flasher-qr").apply { setReferenceCounted(false) }
+        val nsd = context.getSystemService(Context.NSD_SERVICE) as NsdManager
+        val queue = LinkedBlockingQueue<NsdServiceInfo>()
+        val l = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(t: String) {}
+            override fun onDiscoveryStopped(t: String) {}
+            override fun onStartDiscoveryFailed(t: String, e: Int) {}
+            override fun onStopDiscoveryFailed(t: String, e: Int) {}
+            override fun onServiceLost(info: NsdServiceInfo) {}
+            override fun onServiceFound(info: NsdServiceInfo) { if (info.serviceName == serviceName) queue.offer(info) }
+        }
+        try {
+            lock.acquire()
+            nsd.discoverServices("_adb-tls-pairing._tcp", NsdManager.PROTOCOL_DNS_SD, l)
+            val end = System.currentTimeMillis() + seconds * 1000L
+            while (System.currentTimeMillis() < end && !cancelled()) {
+                val info = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
+                val r = resolve(nsd, info) ?: continue
+                val host = (r.host as? Inet4Address)?.hostAddress ?: continue
+                return Found(host, r.port, "QR 配對（$serviceName）", true)
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { nsd.stopServiceDiscovery(l) } catch (_: Exception) {}
+            try { lock.release() } catch (_: Exception) {}
+        }
+        return null
+    }
+
     @Suppress("DEPRECATION")
     private fun resolve(nsd: NsdManager, info: NsdServiceInfo): NsdServiceInfo? {
         val box = LinkedBlockingQueue<Any>()

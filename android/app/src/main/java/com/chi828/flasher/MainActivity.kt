@@ -99,8 +99,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var appSortBtn: MaterialButton
     private var appModeBtns: List<Pair<String, MaterialButton>> = emptyList()
 
-    private val dark get() = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
-            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    private val dark get() = when (prefs.getString("theme", "system")) {
+        "light" -> false
+        "dark" -> true
+        else -> (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
     private val fg get() = if (dark) Color.parseColor("#E5E7EB") else Color.parseColor("#111827")
     private val muted get() = Color.parseColor("#8B95A5")
     private val cardBg get() = if (dark) Color.parseColor("#1F2937") else Color.parseColor("#F1F5F9")
@@ -133,10 +137,58 @@ class MainActivity : AppCompatActivity() {
         if (v is ViewGroup) for (i in 0 until v.childCount) applyFont(v.getChildAt(i))
     }
 
-    // ------------------------------------------------------------------ 版面
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        fontScale = prefs.getFloat("font_scale", 1.0f).takeIf { f -> fontSteps.any { it.first == f } } ?: 1.0f
+    // ------------------------------------------------------------------ 主題（跟隨系統／淺色／深色）
+    private var currentTab = 0
+    private var tabsView: TabLayout? = null
+
+    private fun themeLabel() = when (prefs.getString("theme", "system")) { "light" -> "☀️"; "dark" -> "🌙"; else -> "🌓" }
+
+    private fun applyThemeMode() {
+        delegate.localNightMode = when (prefs.getString("theme", "system")) {
+            "light" -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_NO
+            "dark" -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_YES
+            else -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+    }
+
+    private fun cycleTheme() {
+        val next = when (prefs.getString("theme", "system")) { "system" -> "light"; "light" -> "dark"; else -> "system" }
+        prefs.edit().putString("theme", next).apply()
+        toast("主題：" + when (next) { "light" -> "淺色"; "dark" -> "深色"; else -> "跟隨系統" })
+        applyThemeMode()
+        main.postDelayed({ if (dark != lastDark) rebuildUi() }, 150)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        val oldDark = lastDark
+        super.onConfigurationChanged(newConfig)
+        if (::logView.isInitialized && dark != oldDark) rebuildUi()
+    }
+
+    private var lastDark = false
+
+    /** 換主題時重建畫面，保留連線、日誌、目前分頁 */
+    private fun rebuildUi() {
+        if (!::logView.isInitialized) return
+        val log = logView.text
+        val info = infoText.text
+        val fb = fbInfo.text
+        val host = hostEdit.text.toString()
+        val tab = currentTab
+        buildUi()
+        logView.text = log
+        infoText.text = info
+        fbInfo.text = fb
+        hostEdit.setText(host)
+        tabsView?.getTabAt(tab)?.select()
+        updateStatus()
+        refreshHistory()
+        if (apps.isNotEmpty()) { renderCatChips(); renderApps() }
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun buildUi() {
+        lastDark = dark
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(if (dark) Color.parseColor("#111827") else Color.WHITE)
@@ -155,6 +207,8 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         fontBtn = button(fontLabel(), "#334155") { cycleFont() }
         head.addView(fontBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        head.addView(button(themeLabel(), "#334155") { cycleTheme() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
         head.addView(button("🔄 更新", "#475569") { checkUpdate(silent = false) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(head)
@@ -168,6 +222,7 @@ class MainActivity : AppCompatActivity() {
         val tabs = TabLayout(this)
         listOf("📶 連線", "⚡ 刷機", "🧰 工具", "📦 App", "⌨️ 指令").forEach { tabs.addTab(tabs.newTab().setText(it)) }
         root.addView(tabs)
+        tabsView = tabs
 
         pages = FrameLayout(this)
         root.addView(pages, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 6f))
@@ -175,6 +230,7 @@ class MainActivity : AppCompatActivity() {
         pageViews.forEachIndexed { i, v -> v.visibility = if (i == 0) View.VISIBLE else View.GONE; pages.addView(v) }
         tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
+                currentTab = tab.position
                 pageViews.forEachIndexed { i, v -> v.visibility = if (i == tab.position) View.VISIBLE else View.GONE }
                 if (tab.position == 3 && apps.isEmpty() && connectedHost != null && fastboot == null) loadApps()
             }
@@ -207,6 +263,7 @@ class MainActivity : AppCompatActivity() {
                 .setPrimaryClip(ClipData.newPlainText("log", logView.text))
             log("📋 已複製日誌")
         })
+        logHead.addView(smallButton("匯出") { exportLog() })
         logHead.addView(smallButton("清空") { logView.text = "" })
         logHead.setPadding(dp(12), dp(4), dp(8), 0)
         root.addView(logHead)
@@ -228,6 +285,14 @@ class MainActivity : AppCompatActivity() {
         rootView = root
         // 之後才建立的元件（App 清單、分類標籤…）在下一次排版時套用字體大小
         root.viewTreeObserver.addOnGlobalLayoutListener { applyFont(root) }
+    }
+
+    // ------------------------------------------------------------------ 版面
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        fontScale = prefs.getFloat("font_scale", 1.0f).takeIf { f -> fontSteps.any { it.first == f } } ?: 1.0f
+        applyThemeMode()
+        buildUi()
 
         updateStatus()
         log("💡 歡迎使用刷機小幫手手機版：用這支手機透過 Wi-Fi 操作另一支手機")
@@ -349,6 +414,7 @@ class MainActivity : AppCompatActivity() {
         col.addView(pairHostEdit)
         col.addView(pairCodeEdit)
         col.addView(button("🔐 配對", "#6366F1") { pair() })
+        col.addView(button("📷 用 QR Code 配對（不用輸入配對碼）", "#4F46E5") { qrPair() })
 
         col.addView(section("🔍 搜尋區網內的手機"))
         btnSearch = button("🔍 自動搜尋", "#0F766E") { search() }
@@ -384,6 +450,15 @@ class MainActivity : AppCompatActivity() {
         col.addView(section("💾 備份對方分割區（需要 Root）"))
         col.addView(button("💾 選擇分割區並備份", "#0D9488") { backupParts() })
         col.addView(hint("對方手機開機進系統、已 Root（Magisk／KSU 要允許 Shell 的 Root 請求），備份檔存到這支手機的「下載/FlasherTool」。刷機前先備份 boot／init_boot，刷壞了可以刷回去。"))
+
+        col.addView(section("📜 Logcat／🎬 錄影"))
+        col.addView(button("📜 Logcat 檢視（可依等級與關鍵字篩選）", "#4F46E5") { showLogcat() })
+        recBtn = button("🎬 開始錄影（最長 3 分鐘）", "#BE123C") { toggleRecord() }
+        col.addView(recBtn)
+        col.addView(hint("錄影存在對方手機，停止後自動拉回這支手機的「下載/FlasherTool」，可以分享。"))
+
+        col.addView(section("🕘 刷機紀錄"))
+        col.addView(button("🕘 查看刷機紀錄", "#475569") { showHistory() })
 
         col.addView(section("📡 免配對重連"))
         col.addView(button("開啟 5555 埠（adb tcpip 5555）", "#0891B2") { tcpip() })
@@ -517,6 +592,55 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 log("❌ 配對失敗：${e.message ?: e.javaClass.simpleName}\n  配對碼約 1 分鐘就失效、埠號每次不同，請在對方手機重新產生後再試")
+            }
+        }
+    }
+
+    /** 無線偵錯的 QR Code 配對：這支顯示 QR Code，對方「使用 QR 圖碼配對裝置」掃描後自動配對並連線 */
+    private fun qrPair() {
+        val chars = "abcdefghijkmnpqrstuvwxyz23456789"
+        val rnd = java.security.SecureRandom()
+        val name = "FlasherTool-" + (1..6).map { chars[rnd.nextInt(chars.length)] }.joinToString("")
+        val pass = (1..10).map { chars[rnd.nextInt(chars.length)] }.joinToString("")
+        val size = dp(260)
+        val bmp = try {
+            val m = com.google.zxing.qrcode.QRCodeWriter().encode("WIFI:T:ADB;S:$name;P:$pass;;", com.google.zxing.BarcodeFormat.QR_CODE, size, size,
+                mapOf(com.google.zxing.EncodeHintType.MARGIN to 1))
+            android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888).apply {
+                for (x in 0 until size) for (y in 0 until size) setPixel(x, y, if (m[x, y]) Color.BLACK else Color.WHITE)
+            }
+        } catch (e: Exception) { return toast("無法產生 QR Code：${e.message}") }
+        val box = column()
+        box.addView(ImageView(this).apply { setImageBitmap(bmp) }, LinearLayout.LayoutParams(size, size).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        val status = hint("在對方手機：開發人員選項 → 無線偵錯 → 「使用 QR 圖碼配對裝置」，掃描上面的 QR Code。\n兩支手機要在同一個 Wi-Fi。\n\n⏳ 等待對方掃描…")
+        box.addView(status)
+        var cancelled = false
+        val dlg = AlertDialog.Builder(this).setTitle("📷 QR Code 配對").setView(box)
+            .setNegativeButton("取消") { _, _ -> cancelled = true }
+            .setOnDismissListener { cancelled = true }.show()
+        log("📷 QR Code 配對：等待對方掃描（$name）")
+        bg.execute {
+            val f = Discovery.waitPairing(this, name, 120) { cancelled }
+            if (f == null) {
+                if (!cancelled) { log("❌ 2 分鐘內沒有等到對方掃描"); main.post { status.text = "❌ 逾時，請重新產生 QR Code" } }
+                return@execute
+            }
+            main.post { status.text = "🔐 已掃描，配對中（${f.addr}）…" }
+            io.execute {
+                try {
+                    adb.pair(f.host, f.port, pass)
+                    log("✅ QR Code 配對成功，搜尋連線埠號…")
+                    main.post { dlg.dismiss() }
+                    val c = Discovery.search(this, 5).firstOrNull { it.host == f.host && !it.needPair }
+                    if (c != null) main.post { connect(c.addr) }
+                    else {
+                        log("👉 請輸入對方「無線偵錯」主畫面上的「IP 位址和通訊埠」來連線")
+                        main.post { hostEdit.setText("${f.host}:"); hostEdit.requestFocus() }
+                    }
+                } catch (e: Exception) {
+                    log("❌ QR Code 配對失敗：${e.message ?: e.javaClass.simpleName}")
+                    main.post { status.text = "❌ 配對失敗：${e.message}" }
+                }
             }
         }
     }
@@ -709,6 +833,179 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 從背景執行緒跳出對話框並等使用者回答 */
+    // ------------------------------------------------------------------ 日誌匯出
+    private fun exportLog() {
+        val text = logView.text.toString()
+        if (text.isBlank()) return toast("日誌是空的")
+        try {
+            val name = "log_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FlasherTool")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw java.io.IOException("無法建立檔案")
+            contentResolver.openOutputStream(uri)!!.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            log("📄 日誌已存到「下載/FlasherTool/$name」")
+            AlertDialog.Builder(this).setTitle("📄 已匯出日誌").setMessage("下載/FlasherTool/$name")
+                .setPositiveButton("分享") { _, _ -> share(uri, "text/plain") }
+                .setNegativeButton("好", null).show()
+        } catch (e: Exception) {
+            toast("匯出失敗：${e.message}")
+        }
+    }
+
+    private fun share(uri: android.net.Uri, mime: String) {
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = mime
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }, "分享"))
+    }
+
+    // ------------------------------------------------------------------ Logcat
+    @Volatile private var logcatStream: io.github.muntashirakon.adb.AdbStream? = null
+
+    private fun showLogcat() {
+        if (!requireConn()) return
+        val levels = listOf("V" to "全部", "D" to "除錯", "I" to "資訊", "W" to "警告", "E" to "錯誤")
+        var level = prefs.getString("logcat_level", "W") ?: "W"
+        val lines = ArrayDeque<String>()
+        var paused = false
+        val box = column()
+        val levelBtn = smallButton("") {}
+        val filter = edit("關鍵字（可用 | 分隔多個，例如 magisk|avc）", InputType.TYPE_CLASS_TEXT)
+        val out = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f * fontScale; setTextColor(fg); setTextIsSelectable(true) }
+        val sv = ScrollView(this).apply { addView(out) }
+        fun lvlText() = "等級：" + levels.first { it.first == level }.second
+        fun refresh() {
+            val q = filter.text.toString().trim()
+            val re = q.takeIf { it.isNotEmpty() }?.let { try { Regex(it, RegexOption.IGNORE_CASE) } catch (_: Exception) { Regex(Regex.escape(it), RegexOption.IGNORE_CASE) } }
+            val shown = synchronized(lines) { lines.filter { re == null || re.containsMatchIn(it) }.takeLast(600) }
+            out.text = colorLogcat(shown)
+            sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+        }
+        levelBtn.text = lvlText()
+        val pauseBtn = smallButton("⏸ 暫停") {}
+        pauseBtn.setOnClickListener { paused = !paused; pauseBtn.text = if (paused) "▶ 繼續" else "⏸ 暫停"; if (!paused) refresh() }
+        filter.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) { refresh() }
+        })
+        box.addView(row(levelBtn, pauseBtn, smallButton("🧹 清空") { synchronized(lines) { lines.clear() }; refresh() },
+            smallButton("💾 存檔") { saveText("logcat", synchronized(lines) { lines.joinToString("\n") }) }))
+        box.addView(filter)
+        box.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55).toInt()))
+        var gen = 0
+        fun start() {
+            logcatStream?.let { try { it.close() } catch (_: Exception) {} }
+            val my = ++gen
+            synchronized(lines) { lines.clear() }
+            bg.execute {
+                try {
+                    val st = adb.openExec("logcat -v time -T 300 *:$level")
+                    logcatStream = st
+                    val reader = st.openInputStream().bufferedReader()
+                    var last = 0L
+                    while (my == gen) {
+                        val l = try { reader.readLine() } catch (_: Exception) { null } ?: break
+                        synchronized(lines) { lines.addLast(l); while (lines.size > 3000) lines.removeFirst() }
+                        val now = System.currentTimeMillis()
+                        if (!paused && now - last > 400) { last = now; main.post { refresh() } }
+                    }
+                    main.post { if (!paused) refresh() }
+                } catch (e: Exception) {
+                    log("❌ Logcat：${e.message}")
+                }
+            }
+        }
+        levelBtn.setOnClickListener {
+            val i = levels.indexOfFirst { it.first == level }
+            level = levels[(i + 1) % levels.size].first
+            prefs.edit().putString("logcat_level", level).apply()
+            levelBtn.text = lvlText()
+            start()
+        }
+        start()
+        AlertDialog.Builder(this).setTitle("📜 Logcat（$connectedHost）").setView(box)
+            .setPositiveButton("關閉", null)
+            .setOnDismissListener { gen++; logcatStream?.let { try { it.close() } catch (_: Exception) {} }; logcatStream = null }
+            .show()
+    }
+
+    private fun colorLogcat(lines: List<String>): CharSequence {
+        val sb = android.text.SpannableStringBuilder()
+        for (l in lines) {
+            val start = sb.length
+            sb.append(l).append('\n')
+            val lv = Regex("^\\S+ \\S+ ([VDIWEF])/").find(l)?.groupValues?.get(1)
+            val c = when (lv) { "E", "F" -> "#EF4444"; "W" -> "#F59E0B"; "I" -> if (dark) "#93C5FD" else "#1D4ED8"; "D" -> null; else -> "#8B95A5" }
+            if (c != null) sb.setSpan(android.text.style.ForegroundColorSpan(Color.parseColor(c)), start, sb.length, 0)
+        }
+        return sb
+    }
+
+    private fun saveText(prefix: String, text: String) {
+        try {
+            val name = prefix + "_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FlasherTool")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+            contentResolver.openOutputStream(uri)!!.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+            toast("已存到 下載/FlasherTool/$name")
+        } catch (e: Exception) { toast("存檔失敗：${e.message}") }
+    }
+
+    // ------------------------------------------------------------------ 螢幕錄影
+    private lateinit var recBtn: MaterialButton
+    @Volatile private var recording = false
+
+    private fun toggleRecord() {
+        if (recording) {
+            recBtn.isEnabled = false
+            bg.execute { try { adb.shell("pkill -INT screenrecord") } catch (_: Exception) {} }
+            return
+        }
+        if (!requireConn()) return
+        recording = true
+        recBtn.text = "⏹ 停止錄影並存檔"
+        val remote = "/sdcard/Download/flasher_rec.mp4"
+        log("🎬 開始錄影（對方手機）…")
+        bg.execute {
+            try {
+                setProgress("🎬 錄影中（按「停止錄影」結束）", 0, 0)
+                adb.shell("rm -f $remote; screenrecord --time-limit 180 $remote")
+                Thread.sleep(800)   // 等檔案寫完
+                val size = adb.shell("stat -c %s $remote").trim().toLongOrNull() ?: 0L
+                if (size <= 0) throw java.io.IOException("對方沒有產生錄影檔（部分機型不支援 screenrecord）")
+                val name = "record_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FlasherTool")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw java.io.IOException("無法建立檔案")
+                contentResolver.openOutputStream(uri)!!.use { o -> adb.execTo("cat $remote", o) { d -> setProgress("拉回錄影 $name", d, size) } }
+                adb.shell("rm -f $remote")
+                progFinish("✅ 錄影已存到 下載/FlasherTool/$name", bytes = size)
+                main.post {
+                    AlertDialog.Builder(this).setTitle("🎬 錄影完成").setMessage("下載/FlasherTool/$name（${mb(size)}）")
+                        .setPositiveButton("分享") { _, _ -> share(uri, "video/mp4") }
+                        .setNegativeButton("好", null).show()
+                }
+            } catch (e: Exception) {
+                progFinish("❌ 錄影失敗", ok = false)
+                log("❌ 錄影失敗：${e.message}")
+            }
+            recording = false
+            main.post { recBtn.isEnabled = true; recBtn.text = "🎬 開始錄影（最長 3 分鐘）" }
+        }
+    }
+
     // ------------------------------------------------------------------ 刷機紀錄
     private fun addHistory(action: String, detail: String, ok: Boolean) {
         synchronized(this) {

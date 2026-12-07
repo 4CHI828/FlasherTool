@@ -117,6 +117,9 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         throw last!!
     }
 
+    /** 開一個持續輸出的指令（例如 logcat），由呼叫端讀取並在結束時關閉 */
+    fun openExec(cmd: String): io.github.muntashirakon.adb.AdbStream = openRetry("exec:$cmd")
+
     private fun readAll(dest: String): ByteArray {
         val stream = openRetry(dest)
         val out = ByteArrayOutputStream()
