@@ -12,6 +12,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -415,6 +416,20 @@ class MainActivity : AppCompatActivity() {
         outer.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(appCatRow) })
         appCount = hint("切到這頁會自動載入；點一下 App 可以停用／啟用／移除／設定分類")
         outer.addView(appCount)
+        batchBar = column(padding = 0).apply { visibility = View.GONE }
+        batchLabel = hint("")
+        batchBar.addView(batchLabel)
+        batchBar.addView(row(
+            button("⛔ 停用", "#B45309") { batch("停用") },
+            button("✅ 啟用", "#16A34A") { batch("啟用") },
+            button("🗑 移除", "#DC2626") { batch("移除") },
+        ))
+        batchBar.addView(row(
+            button("💾 備份 APK", "#0D9488") { batch("備份") },
+            button("全選目前清單", "#475569") { selectAllShown() },
+            button("取消選取", "#6B7280") { selected.clear(); renderApps() },
+        ))
+        outer.addView(batchBar)
         appList = column(padding = 0)
         outer.addView(appList)
         return scroll(outer)
@@ -694,6 +709,79 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 從背景執行緒跳出對話框並等使用者回答 */
+    // ------------------------------------------------------------------ 刷機紀錄
+    private fun addHistory(action: String, detail: String, ok: Boolean) {
+        synchronized(this) {
+            val arr = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+            arr.put(org.json.JSONObject().put("t", System.currentTimeMillis()).put("a", action).put("d", detail)
+                .put("ok", ok).put("dev", connectedHost ?: prefs.getString("last_device", "") ?: ""))
+            val keep = org.json.JSONArray()
+            for (i in maxOf(0, arr.length() - 300) until arr.length()) keep.put(arr.get(i))
+            prefs.edit().putString("history", keep.toString()).apply()
+        }
+    }
+
+    private fun showHistory() {
+        val arr = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+        val df = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US)
+        val text = (arr.length() - 1 downTo 0).joinToString("\n\n") { i ->
+            val o = arr.getJSONObject(i)
+            (if (o.optBoolean("ok")) "✅ " else "❌ ") + df.format(Date(o.optLong("t"))) + "　" + o.optString("a") +
+                    o.optString("dev").takeIf { it.isNotEmpty() }?.let { "（$it）" }.orEmpty() + "\n" + o.optString("d")
+        }.ifEmpty { "還沒有紀錄。刷入鏡像、Sideload、備份、提取、修補、安裝 APK 都會記在這裡。" }
+        val tv = TextView(this).apply { this.text = text; setTextIsSelectable(true); textSize = 13f * fontScale; setPadding(dp(20), dp(12), dp(20), dp(12)) }
+        AlertDialog.Builder(this).setTitle("🕘 刷機紀錄（${arr.length()} 筆）").setView(ScrollView(this).apply { addView(tv) })
+            .setPositiveButton("關閉", null)
+            .setNeutralButton("清除") { _, _ ->
+                AlertDialog.Builder(this).setTitle("清除全部紀錄？").setPositiveButton("清除") { _, _ -> prefs.edit().remove("history").apply(); toast("已清除") }
+                    .setNegativeButton("取消", null).show()
+            }.show()
+    }
+
+    // ------------------------------------------------------------------ 電量檢查
+    private fun ownBattery(): Pair<Int, Boolean> {
+        val b = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = b?.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = b?.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val plugged = (b?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        return (if (level >= 0) level * 100 / scale.coerceAtLeast(1) else -1) to plugged
+    }
+
+    /** 對方電量（%）；Fastboot 讀 battery-level，沒有就用電壓估算；Sideload 模式讀不到回傳 null */
+    private fun targetBattery(): Int? = try {
+        val fb = fastboot
+        when {
+            fb != null -> fb.getvar("battery-level").filter { it.isDigit() }.toIntOrNull()
+                ?: fb.getvar("battery-voltage").filter { it.isDigit() }.toIntOrNull()?.let { mv ->
+                    val v = if (mv > 100000) mv / 1000 else mv   // 有些回傳 µV
+                    ((v - 3400) * 100 / 800).coerceIn(0, 100)
+                }
+            connectedHost != null && adb.isConnected && !inSideloadMode() ->
+                adb.shell("cat /sys/class/power_supply/battery/capacity 2>/dev/null || dumpsys battery | grep level")
+                    .let { Regex("(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
+            else -> null
+        }
+    } catch (_: Exception) { null }
+
+    /** 刷機前檢查兩支手機電量，低於 30% 就警告 */
+    private fun batteryCheck(then: () -> Unit) {
+        io.execute {
+            val warn = mutableListOf<String>()
+            val (own, plugged) = ownBattery()
+            if (own in 0..29 && !plugged) warn += "📱 這支手機電量只有 $own%"
+            val t = targetBattery()
+            if (t != null && t < 30) warn += "📱 對方手機電量只有 $t%"
+            if (t != null || own >= 0) log("🔋 電量：這支 ${if (own >= 0) "$own%" else "—"}${if (plugged) "（充電中）" else ""}、對方 ${t?.let { "$it%" } ?: "讀不到"}")
+            main.post {
+                if (warn.isEmpty()) then()
+                else AlertDialog.Builder(this).setTitle("⚠️ 電量不足")
+                    .setMessage(warn.joinToString("\n") + "\n\n刷到一半沒電可能讓對方無法開機，建議兩支都充到 30% 以上再刷。")
+                    .setPositiveButton("仍要繼續") { _, _ -> then() }
+                    .setNegativeButton("取消", null).show()
+            }
+        }
+    }
+
     private fun askBlocking(title: String, msg: String, ok: String = "繼續", cancel: String = "取消"): Boolean {
         val latch = java.util.concurrent.CountDownLatch(1)
         var answer = false
@@ -754,6 +842,11 @@ class MainActivity : AppCompatActivity() {
             button("⬇️ 下載最新 Magisk", "#0F766E") { downloadMagisk(thenFlash = false) },
         ))
         col.addView(hint("Magisk 的 APK 可以直接當 zip 用 Sideload 刷入；KernelSU／APatch 請選它們提供的刷機 zip。"))
+
+        col.addView(section("🩹 Root 修補（不用電腦）"))
+        col.addView(button("📤 從 ROM 提取 boot／init_boot（payload.bin）", "#9333EA") { extractFromRom() })
+        col.addView(button("🩹 用對方的 Magisk 修補並刷入", "#C2410C") { magiskPatch() })
+        col.addView(hint("流程：提取 ROM 裡的 boot（Android 13 以後出廠的機型用 init_boot）→ 推到對方手機用 Magisk 修補 → 自動拉回 → 重開到 Bootloader 刷入。對方要開機進系統，修補後刷入需要 OTG 線。"))
         return scroll(col)
     }
 
@@ -797,8 +890,11 @@ class MainActivity : AppCompatActivity() {
         if (done > 0 && speed > 0) line2 += "⚡ ${mb(speed.toLong())}/s"
         line2 += "⏱ 已用 ${dur(elapsed)}"
         if (total > 0 && speed > 1 && done < total) line2 += "剩餘 ${dur(((total - done) / speed * 1000).toLong())}"
+        val pct = if (total > 0) (done * 100 / total).toInt() else -1
+        FlashService.update(this, task, listOf(line1, line2.joinToString("　")).filter { it.isNotEmpty() }.joinToString("\n"), pct)
         val token = ++progToken
         main.post {
+            busyStart()
             if (token != progToken) return@post
             progPanel.visibility = View.VISIBLE
             progTitle.setTextColor(fg)
@@ -816,7 +912,12 @@ class MainActivity : AppCompatActivity() {
             "共 ${mb(bytes)}　⏱ 用時 ${dur(elapsed)}　平均 ${mb((bytes * 1000.0 / elapsed.coerceAtLeast(1)).toLong())}/s" else ""
         val token = ++progToken
         synchronized(progSamples) { progTask = ""; progLastDone = 0 }
+        if (elapsed > 3000 && progStart > 0) {
+            vibrate(ok)
+            if (!resumed) FlashService.done(this, text, detail.ifEmpty { "點一下回到刷機小幫手" })
+        }
         main.post {
+            busyEnd()
             if (token != progToken) return@post
             progPanel.visibility = View.VISIBLE
             progBar.isIndeterminate = false
@@ -828,10 +929,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ------------------------------------------------------------------ 執行中：螢幕常亮、前景服務、完成提醒
+    private var busy = false
+    private var resumed = false
+
+    override fun onResume() { super.onResume(); resumed = true }
+    override fun onPause() { super.onPause(); resumed = false }
+
+    private fun busyStart() {
+        if (busy) return
+        busy = true
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= 33 && !prefs.getBoolean("asked_notify", false) &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            prefs.edit().putBoolean("asked_notify", true).apply()
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+        }
+    }
+
+    private fun busyEnd() {
+        if (!busy) return
+        busy = false
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        FlashService.stop(this)
+    }
+
+    private fun vibrate(ok: Boolean) {
+        try {
+            val v = if (Build.VERSION.SDK_INT >= 31) getSystemService(android.os.VibratorManager::class.java).defaultVibrator
+            else @Suppress("DEPRECATION") getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
+            val pattern = if (ok) longArrayOf(0, 120, 100, 120) else longArrayOf(0, 500, 200, 500, 200, 500)
+            v.vibrate(android.os.VibrationEffect.createWaveform(pattern, -1))
+        } catch (_: Exception) {}
+    }
+
     private fun progHide() {
         val token = ++progToken
         synchronized(progSamples) { progTask = "" }
-        main.post { if (token == progToken) progPanel.visibility = View.GONE }
+        main.post { busyEnd(); if (token == progToken) progPanel.visibility = View.GONE }
     }
 
     private fun readFastbootInfo() {
@@ -974,7 +1109,7 @@ class MainActivity : AppCompatActivity() {
                     "會刷到檔名上的分割區（例如 boot_a 就刷 A 槽的 boot），不管目前是哪個槽位。\n" +
                     (if (sensitive.isNotEmpty()) "\n⚠️ ${sensitive.joinToString("、")} 存有基頻／IMEI／校正資料，只能刷回「同一支手機」自己的備份，刷別支手機的會讓網路或感測器失效。\n" else "") +
                     "\n目標：$connectedHost")
-            .setPositiveButton("還原") { _, _ -> io.execute { log("\n=== ♻️ 從備份還原 ==="); flashItems(items) } }
+            .setPositiveButton("還原") { _, _ -> batteryCheck { io.execute { log("\n=== ♻️ 從備份還原 ==="); flashItems(items) } } }
             .setNegativeButton("取消", null).show()
     }
 
@@ -1011,7 +1146,7 @@ class MainActivity : AppCompatActivity() {
         items.forEach { (_, u) -> if (!uriName(u).lowercase().endsWith(".img")) log("💡 ${uriName(u)} 不是 .img，請確認是要刷的鏡像") }
         AlertDialog.Builder(this).setTitle("確認刷入")
             .setMessage("即將刷入對方手機：\n\n$lines\n\n刷錯檔案可能無法開機，確定嗎？\n\n目標：$connectedHost")
-            .setPositiveButton("刷入") { _, _ -> io.execute { flashItems(items) } }
+            .setPositiveButton("刷入") { _, _ -> batteryCheck { io.execute { flashItems(items) } } }
             .setNegativeButton("取消", null).show()
     }
 
@@ -1034,10 +1169,12 @@ class MainActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 log("❌ 刷入 $part 失敗：${e.message}")
                 progFinish("❌ 刷入 $part 失敗", ok = false)
+                addHistory("刷入鏡像", "$part ← $name：${e.message}", false)
                 return false
             }
         }
         progFinish("✅ 全部刷入完成（${items.size} 個）")
+        addHistory("刷入鏡像", items.joinToString("、") { "${it.first} ← ${uriName(it.second)}" }, true)
         log("🎉 ${items.size} 個鏡像全部刷入成功")
         return true
     }
@@ -1057,7 +1194,7 @@ class MainActivity : AppCompatActivity() {
         if (size <= 0) toast("讀不到檔案大小")
         else AlertDialog.Builder(this).setTitle("確認 Sideload $label")
             .setMessage("即將把\n\n  $name（${size / 1048576} MB）\n\n透過 Sideload 刷入對方手機。過程中不要拔線、兩支手機都要有足夠電量，確定嗎？")
-            .setPositiveButton("開始") { _, _ -> io.execute { sideloadUri(uri, label) } }
+            .setPositiveButton("開始") { _, _ -> batteryCheck { io.execute { sideloadUri(uri, label) } } }
             .setNegativeButton("取消", null).show()
     }
 
@@ -1112,24 +1249,248 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sideloadUri(uri: android.net.Uri, label: String): Boolean =
-        contentResolver.openFileDescriptor(uri, "r")?.use { sideloadPfd(it, uriName(uri), label) } ?: false
+        sideloadRetry(uriName(uri), label) { contentResolver.openFileDescriptor(uri, "r")!! }
+
+    private fun sideloadFile(f: File, label: String): Boolean =
+        sideloadRetry(f.name, label) { android.os.ParcelFileDescriptor.open(f, android.os.ParcelFileDescriptor.MODE_READ_ONLY) }
+
+    /** Sideload；傳送中斷（例如 OTG 線鬆動）時，請對方重新進入 Sideload 後自動重傳，最多再試 2 次 */
+    private fun sideloadRetry(name: String, label: String, open: () -> android.os.ParcelFileDescriptor): Boolean {
+        for (attempt in 0..2) {
+            if (attempt > 0) {
+                val usb = usbBulk != null || lastWasUsb
+                try { adb.disconnect() } catch (_: Exception) {}
+                closeUsb(); connectedHost = null; main.post { updateStatus() }
+                if (!askBlocking("🔁 重新傳送（第 $attempt 次）",
+                        "Sideload 中斷了。\n\n請檢查 OTG 線，在對方 Recovery 再選一次「Apply from ADB」，出現等待畫面後按「繼續」，會從頭重新傳送 $name。")) break
+                if (usb) { if (!waitUsb(fastbootMode = false)) break }
+                else if (!adb.isConnected) { log("❌ Wi-Fi 連線已中斷，請重新連線後再刷"); break }
+            }
+            val ok = open().use { sideloadPfd(it, name, label) }
+            if (ok) return true
+        }
+        return false
+    }
 
     private fun sideloadPfd(pfd: android.os.ParcelFileDescriptor, name: String, label: String): Boolean {
         val size = pfd.statSize
         log("❯ adb sideload $name（$label）")
+        lastWasUsb = usbBulk != null
         return try {
             adb.sideload(pfd, size) { done ->
                 setProgress("Sideload $label：$name", done, size)
             }
             progFinish("✅ Sideload $label 傳送完成", bytes = size)
             log("🎉 Sideload $label 傳送完成，請看對方手機 Recovery 的畫面確認安裝結果")
+            addHistory("Sideload $label", name, true)
             true
         } catch (e: Exception) {
             log("❌ Sideload $label 失敗：${e.message}")
             progFinish("❌ Sideload $label 失敗", ok = false)
+            addHistory("Sideload $label", "$name：${e.message}", false)
             false
         }
     }
+
+    private var lastWasUsb = false
+
+    // ------------------------------------------------------------------ 從 payload.bin 提取
+    private fun newDownload(folder: String, name: String): android.net.Uri {
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + folder)
+        }
+        return contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw java.io.IOException("無法在「下載」建立檔案")
+    }
+
+    private fun extractFromRom() {
+        pickAction = { uri ->
+            val rom = uriName(uri)
+            setProgress("讀取 payload：$rom", 0, 0)
+            bg.execute {
+                try {
+                    val parts = contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                        val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
+                        Payload.open(ch, ch.size()).partitions.map { Triple(it.name, it.size, it.isFull) }
+                    }
+                    progHide()
+                    if (parts.isEmpty()) { log("❌ payload.bin 裡沒有分割區"); return@execute }
+                    log("📦 $rom：${parts.size} 個分割區")
+                    main.post {
+                        val names = parts.map { (n, sz, full) -> "$n（${mb(sz)}）" + if (full) "" else "　⚠️ 增量，無法提取" }.toTypedArray()
+                        val pre = setOf("boot", "init_boot")
+                        val checked = BooleanArray(parts.size) { parts[it].first in pre && parts[it].third }
+                        AlertDialog.Builder(this).setTitle("要提取哪些分割區？")
+                            .setMultiChoiceItems(names, checked) { _, w, c -> checked[w] = c }
+                            .setPositiveButton("提取") { _, _ ->
+                                val sel = parts.filterIndexed { i, _ -> checked[i] }.map { it.first }
+                                if (sel.isNotEmpty()) bg.execute { doExtract(uri, rom, sel) }
+                            }.setNegativeButton("取消", null).show()
+                    }
+                } catch (e: Exception) {
+                    progFinish("❌ 讀取 payload 失敗", ok = false)
+                    log("❌ 無法提取：${e.message}")
+                }
+            }
+        }
+        picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+    }
+
+    private fun doExtract(uri: android.net.Uri, rom: String, sel: List<String>) {
+        val folder = "FlasherTool/extract_" + rom.substringBeforeLast('.').take(40).replace(Regex("[^A-Za-z0-9._-]"), "_")
+        log("\n=== 📤 從 ROM 提取 ===")
+        var ok = 0
+        var bytes = 0L
+        val start = System.currentTimeMillis()
+        try {
+            contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
+                val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
+                val payload = Payload.open(ch, ch.size())
+                for (name in sel) {
+                    val part = payload.partitions.first { it.name == name }
+                    val out = newDownload(folder, "$name.img")
+                    try {
+                        contentResolver.openFileDescriptor(out, "rw")!!.use { o ->
+                            java.io.FileOutputStream(o.fileDescriptor).channel.use { oc ->
+                                payload.extract(part, oc) { d, t -> setProgress("提取 $name.img", d, t) }
+                            }
+                        }
+                        prefs.edit().putString("extract_$name", out.toString()).apply()
+                        log("✅ $name.img（${mb(part.size)}）")
+                        ok++; bytes += part.size
+                    } catch (e: Exception) {
+                        contentResolver.delete(out, null, null)
+                        log("❌ 提取 $name 失敗：${e.message}")
+                    }
+                }
+            }
+            progStart = start
+            progFinish(if (ok == sel.size) "✅ 提取完成 $ok 個：下載/$folder" else "⚠️ 提取完成 $ok／${sel.size}", ok = ok > 0, bytes = bytes)
+            log("🎉 存在這支手機的「下載/$folder」" + if (sel.any { it == "boot" || it == "init_boot" }) "；可以接著按「🩹 用對方的 Magisk 修補並刷入」" else "")
+            addHistory("提取鏡像", "$rom → ${sel.joinToString("、")}", ok > 0)
+        } catch (e: Exception) {
+            progFinish("❌ 提取失敗", ok = false)
+            log("❌ 提取失敗：${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------------------ Magisk 修補
+    private fun magiskPatch() {
+        if (!requireConn()) return
+        if (adb.mode != "device" && adb.mode.isNotEmpty()) return toast("對方要開機進系統（Magisk App 在系統裡）")
+        val choices = mutableListOf<Pair<String, android.net.Uri?>>()
+        for (p in listOf("init_boot", "boot")) prefs.getString("extract_$p", null)?.let { u ->
+            val uri = android.net.Uri.parse(u)
+            if (uriSize(uri) > 0) choices += "剛提取的 $p.img" to uri
+        }
+        choices += "選擇 .img 檔…" to null
+        AlertDialog.Builder(this).setTitle("要修補哪個鏡像？").setItems(choices.map { it.first }.toTypedArray()) { _, w ->
+            val u = choices[w].second
+            if (u != null) startPatch(u, if (choices[w].first.contains("init_boot")) "init_boot" else "boot")
+            else {
+                pickAction = { uri -> startPatch(uri, if (uriName(uri).lowercase().contains("init_boot")) "init_boot" else "boot") }
+                picker.launch(arrayOf("*/*"))
+            }
+        }.show()
+    }
+
+    private fun startPatch(img: android.net.Uri, part: String) {
+        AlertDialog.Builder(this).setTitle("🩹 Magisk 修補")
+            .setMessage("鏡像：${uriName(img)}\n要刷入的分割區：$part\n\n1. 推到對方手機的「下載」資料夾\n2. 打開對方的 Magisk，請你在對方手機按「安裝 → 選擇並修補一個檔案」，選 flasher_$part.img\n" +
+                    "3. 修補完成後自動拉回這支手機\n4. 問你要不要重開到 Bootloader 刷入（需要 OTG 線）\n\n目標：$connectedHost")
+            .setPositiveButton("開始") { _, _ -> io.execute { runPatch(img, part) } }
+            .setNegativeButton("取消", null).show()
+    }
+
+    @Volatile private var patchCancel = false
+
+    private fun runPatch(img: android.net.Uri, part: String) {
+        log("\n=== 🩹 Magisk 修補 $part ===")
+        try {
+            // 1. 對方要有 Magisk App（可能被隱藏成別的套件名稱，所以找有 Magisk 介面的套件）
+            var pkg = adb.shell("pm list packages com.topjohnwu.magisk").lines().firstOrNull { it.contains("magisk") }?.removePrefix("package:")?.trim()
+            if (pkg.isNullOrEmpty()) {
+                if (!askBlocking("對方沒有 Magisk App", "要先把最新版 Magisk 安裝到對方手機嗎？\n（若 Magisk 被「隱藏」成別的名字，請按取消，直接在對方手機打開它）", "安裝", "我自己開")) {
+                    pkg = null
+                } else {
+                    val apk = prefs.getString("magisk_file", null)?.let { File(it) }?.takeIf { it.exists() } ?: run {
+                        val latch = java.util.concurrent.CountDownLatch(1)
+                        var f: File? = null
+                        downloadMagisk(thenFlash = true) { r -> f = r; latch.countDown() }
+                        latch.await(); f
+                    } ?: run { log("❌ 沒有 Magisk APK"); return }
+                    log("📥 安裝 ${apk.name} 到對方手機…")
+                    val res = apk.inputStream().use { adb.execIn("cmd package install -r -S ${apk.length()}", it, apk.length()) { d -> setProgress("安裝 ${apk.name}", d, apk.length()) } }
+                    progHide()
+                    if (!res.contains("Success")) { log("❌ 安裝 Magisk 失敗：${res.trim()}"); return }
+                    pkg = "com.topjohnwu.magisk"
+                    log("✅ 已安裝 Magisk")
+                }
+            }
+            // 2. 推送鏡像
+            val remote = "/sdcard/Download/flasher_$part.img"
+            val size = uriSize(img)
+            adb.shell("rm -f /sdcard/Download/magisk_patched*.img; mkdir -p /sdcard/Download")
+            contentResolver.openInputStream(img)!!.use { input ->
+                adb.execIn("sh -c 'head -c $size > $remote'", input, size) { d -> setProgress("推送 flasher_$part.img", d, size) }
+            }
+            val remoteSize = adb.shell("stat -c %s $remote").trim().toLongOrNull()
+            if (remoteSize != size) { progFinish("❌ 推送失敗", ok = false); log("❌ 推送後大小不符（$remoteSize／$size）"); return }
+            progFinish("✅ 已推送到對方「下載/flasher_$part.img」", bytes = size)
+            // 3. 打開 Magisk，等對方修補
+            if (pkg != null) adb.shell("monkey -p $pkg -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1")
+            log("👉 請在對方手機的 Magisk 按「安裝」→「選擇並修補一個檔案」→ 選「下載/flasher_$part.img」→「開始」")
+            patchCancel = false
+            main.post {
+                patchDialog = AlertDialog.Builder(this).setTitle("⏳ 等待對方在 Magisk 修補…")
+                    .setMessage("請在對方手機的 Magisk：\n安裝 → 選擇並修補一個檔案 → 下載/flasher_$part.img → 開始\n\n修補完成後會自動拉回（最多等 10 分鐘）。")
+                    .setCancelable(false).setNegativeButton("取消") { _, _ -> patchCancel = true }.show()
+            }
+            var patched: String? = null
+            var lastSize = -1L
+            val end = System.currentTimeMillis() + 10 * 60_000
+            setProgress("等待 Magisk 修補 $part", 0, 0)
+            while (System.currentTimeMillis() < end && !patchCancel) {
+                Thread.sleep(2000)
+                val f = adb.shell("ls -t /sdcard/Download/magisk_patched*.img 2>/dev/null | head -1").trim()
+                if (f.isEmpty() || !f.startsWith("/")) continue
+                val sz = adb.shell("stat -c %s '$f'").trim().toLongOrNull() ?: continue
+                if (sz > 0 && sz == lastSize) { patched = f; break }   // 大小連續兩次相同＝寫完了
+                lastSize = sz
+            }
+            main.post { patchDialog?.dismiss() }
+            if (patched == null) { progFinish(if (patchCancel) "⏹ 已取消" else "❌ 等待修補逾時", ok = false); log(if (patchCancel) "⏹ 已取消修補" else "❌ 10 分鐘內沒有等到修補好的檔案"); return }
+            // 4. 拉回
+            val pname = patched.substringAfterLast('/')
+            val out = newDownload("FlasherTool/patched", pname)
+            val n = contentResolver.openOutputStream(out)!!.use { o -> adb.execTo("cat '$patched'", o) { d -> setProgress("拉回 $pname", d, lastSize) } }
+            if (n != lastSize) { contentResolver.delete(out, null, null); progFinish("❌ 拉回失敗", ok = false); log("❌ 拉回的大小不符（$n／$lastSize）"); return }
+            progFinish("✅ 已拉回 $pname", bytes = n)
+            log("✅ 修補好的鏡像存在「下載/FlasherTool/patched/$pname」")
+            addHistory("Magisk 修補", "$part → $pname", true)
+            // 5. 刷入
+            if (!askBlocking("刷入修補好的 $part", "要讓對方重開到 Bootloader，並把 $pname 刷入 $part 嗎？\n\n需要用 OTG 線連接兩支手機。", "重開並刷入", "稍後")) {
+                log("💡 之後可以在「⚡ 刷機 → 刷入鏡像」選 $pname 刷入 $part"); return
+            }
+            adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (_: Exception) {}; closeUsb(); connectedHost = null
+            main.post { updateStatus() }
+            if (!waitUsb(fastbootMode = true)) return
+            if (!flashItems(listOf(part to out))) return
+            if (askBlocking("✅ 已刷入", "要讓對方重新開機進系統嗎？開機後打開 Magisk 確認已 Root。", "重新開機", "稍後")) {
+                try { fastboot?.command("reboot") } catch (_: Exception) {}
+                closeUsb(); connectedHost = null; main.post { updateStatus() }
+                log("🎉 已重新開機，開機後打開 Magisk 確認")
+            }
+        } catch (e: Exception) {
+            main.post { patchDialog?.dismiss() }
+            progFinish("❌ 修補流程失敗", ok = false)
+            log("❌ 修補流程失敗：${e.message}")
+            addHistory("Magisk 修補", e.message ?: "", false)
+        }
+    }
+
+    private var patchDialog: AlertDialog? = null
 
     /** 從 GitHub 下載最新的 Magisk（APK 可直接當 zip Sideload），存在 App 的資料夾 */
     private fun downloadMagisk(thenFlash: Boolean, done: ((File?) -> Unit)? = null) {
@@ -1223,6 +1584,7 @@ class MainActivity : AppCompatActivity() {
         val rom = ocRom ?: return
         val steps = mutableListOf<String>()
         if (ocImages.isNotEmpty()) steps += "刷入前置鏡像：" + ocImages.joinToString("、") { it.first }
+        if (ocImages.isNotEmpty()) steps.add(0, "刷機前自動備份 boot／init_boot／vbmeta 與要刷的分割區（對方在系統模式且已 Root 時）")
         steps += "重開到 Recovery → Sideload ROM：${uriName(rom)}"
         val rootName = rootUri?.let { uriName(it) } ?: rootFile?.name
         if (rootName != null) steps += "Sideload Root：$rootName"
@@ -1230,12 +1592,21 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle("確認一鍵流程")
             .setMessage(steps.mapIndexed { i, s -> "${i + 1}. $s" }.joinToString("\n") +
                     "\n\n過程中不要拔線，兩支手機都要有足夠電量。需要你在對方手機上操作時會跳出提示。\n\n目標：${connectedHost ?: "（稍後用 USB 連接）"}")
-            .setPositiveButton("開始") { _, _ -> io.execute { runOneClick(ocImages, rom, rootUri, rootFile) } }
+            .setPositiveButton("開始") { _, _ -> batteryCheck { io.execute { runOneClick(ocImages, rom, rootUri, rootFile) } } }
             .setNegativeButton("取消", null).show()
     }
 
     private fun runOneClick(images: List<Pair<String, android.net.Uri>>, rom: android.net.Uri, rootUri: android.net.Uri?, rootFile: File?) {
         log("\n=== 🚀 一鍵完整刷機流程 ===")
+        if (images.isNotEmpty() && fastboot == null && adb.isConnected && connectedHost != null && adb.mode == "device") {
+            val parts = (listOf("boot", "init_boot", "vbmeta") + images.map { it.first.removeSuffix("_a").removeSuffix("_b") }).distinct()
+            val n = doBackup(parts, "💾 刷機前自動備份")
+            if (n <= 0 && !askBlocking("沒有備份", "刷機前的自動備份沒有成功（對方需要已 Root）。\n\n沒有備份的話，刷壞時無法用「從備份還原」救回。仍要繼續刷機嗎？", "繼續刷機")) {
+                log("⏹ 一鍵流程已取消"); return
+            }
+        } else if (images.isNotEmpty()) {
+            log("💡 對方不在系統模式，略過刷機前自動備份（需要開機進系統、已 Root）")
+        }
         if (images.isNotEmpty()) {
             if (fastboot == null) {
                 if (adb.isConnected && connectedHost != null) {
@@ -1262,10 +1633,11 @@ class MainActivity : AppCompatActivity() {
             }
             if (!waitUsb(fastbootMode = false)) return
             val ok = if (rootUri != null) sideloadUri(rootUri, "Root")
-            else android.os.ParcelFileDescriptor.open(rootFile, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { sideloadPfd(it, rootFile!!.name, "Root") }
+            else sideloadFile(rootFile!!, "Root")
             if (!ok) { log("⏹ Root 刷入失敗，ROM 已刷好，可以先開機再另外刷 Root"); return }
         }
         log("🎉 一鍵流程完成！請在對方 Recovery 選「Reboot system now」開機（第一次開機會比較久）")
+        addHistory("🚀 一鍵刷機", uriName(rom), true)
         main.post {
             AlertDialog.Builder(this).setTitle("🎉 完成").setMessage("請在對方手機的 Recovery 選「Reboot system now」開機，第一次開機會比較久。")
                 .setPositiveButton("好", null).show()
@@ -1341,12 +1713,13 @@ class MainActivity : AppCompatActivity() {
             }.setNegativeButton("取消", null).show()
     }
 
-    private fun doBackup(parts: List<String>) {
-        log("\n=== 💾 備份分割區 ===")
+    /** 備份分割區，回傳成功的個數（-1 代表沒有 Root 或失敗） */
+    private fun doBackup(parts: List<String>, title: String = "💾 備份分割區"): Int {
+        log("\n=== $title ===")
         try {
             if (!adb.shell("su -c id 2>&1").contains("uid=0")) {
                 log("❌ 沒有 Root 權限：請確認對方已 Root，並在 Magisk／KSU 允許「Shell」的 Root 請求（對方螢幕可能有跳出詢問）")
-                return
+                return -1
             }
             val suffix = adb.shell("getprop ro.boot.slot_suffix").trim()
             val folder = "FlasherTool/backup_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -1377,9 +1750,13 @@ class MainActivity : AppCompatActivity() {
             log("🎉 備份完成 $ok 個，存在這支手機的「下載/$folder」")
             progStart = backupStart
             progFinish("✅ 備份完成 $ok 個：下載/$folder", bytes = backupBytes)
+            addHistory("備份分割區", "$ok 個 → 下載/$folder", ok > 0)
+            return ok
         } catch (e: Exception) {
             log("❌ 備份失敗：${e.message}")
             progFinish("❌ 備份失敗", ok = false)
+            addHistory("備份分割區", e.message ?: "", false)
+            return -1
         }
     }
 
@@ -1568,9 +1945,11 @@ class MainActivity : AppCompatActivity() {
             "cat" -> shown.sortedWith(compareBy<AppInfo> { catOf(it).ifEmpty { "￿" } }.then(byName))
             else -> shown.sortedWith(byName)
         }
+        lastShown = shown
         val total = modeApps().size
         appCount.text = "共 $total 個，顯示 ${shown.size} 個（點一下可停用／啟用／移除／設定分類）"
         appList.removeAllViews()
+        updateBatchBar()
         val df = SimpleDateFormat("yyyy/MM/dd", Locale.US)
         shown.take(400).forEach { a ->
             val cat = catOf(a)
@@ -1605,7 +1984,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (a.system) meta += "系統"
                 addView(TextView(this@MainActivity).apply { text = meta.joinToString(" · "); textSize = 12f; setTextColor(muted) })
-                setOnClickListener { appActions(a) }
+                if (a.pkg in selected) background = GradientDrawable().apply { cornerRadius = dp(8).toFloat(); setColor(Color.parseColor(if (dark) "#1E3A5F" else "#DBEAFE")) }
+                setOnClickListener { if (selected.isNotEmpty()) toggleSelect(a) else appActions(a) }
+                setOnLongClickListener { toggleSelect(a); true }
             })
         }
         if (shown.size > 400) appList.addView(hint("只顯示前 400 個，請用搜尋或分類縮小範圍"))
@@ -1615,7 +1996,7 @@ class MainActivity : AppCompatActivity() {
         val off = !a.enabled
         val pkg = a.pkg
         val items = arrayOf(if (off) "✅ 啟用" else "⛔ 停用（可隨時再啟用）", "🗑 移除（僅目前使用者，可用指令恢復）",
-            "🏷 設定分類（目前：${catOf(a).ifEmpty { "未分類" }}）", "📋 複製套件名稱")
+            "🏷 設定分類（目前：${catOf(a).ifEmpty { "未分類" }}）", "📋 複製套件名稱", "💾 備份 APK", "☑️ 多選（批次操作）")
         AlertDialog.Builder(this).setTitle(if (a.label != pkg) "${a.label}\n$pkg" else pkg).setItems(items) { _, which ->
             when (which) {
                 0 -> runAppCmd(if (off) "pm enable $pkg" else "pm disable-user --user 0 $pkg")
@@ -1628,6 +2009,8 @@ class MainActivity : AppCompatActivity() {
                     (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("pkg", pkg))
                     toast("已複製")
                 }
+                4 -> backupApks(listOf(a))
+                5 -> toggleSelect(a)
             }
         }.show()
     }
@@ -1679,7 +2062,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun pickApk() {
         if (!requireConn()) return
-        apkPicker.launch(arrayOf("application/vnd.android.package-archive", "application/octet-stream"))
+        apkPicker.launch(arrayOf("application/vnd.android.package-archive", "application/octet-stream", "application/zip", "*/*"))
     }
 
     private fun installApks(uris: List<android.net.Uri>) {
@@ -1688,8 +2071,19 @@ class MainActivity : AppCompatActivity() {
         val installStart = System.currentTimeMillis()
         for ((i, u) in uris.withIndex()) {
             val name = uriName(u)
+            if (name.lowercase().matches(Regex(".*\\.(apks|xapk|apkm|zip)$"))) {
+                log("❯ 安裝分割安裝包 $name（${i + 1}/${uris.size}）")
+                try {
+                    val res = installSplit(u, name, "${i + 1}/${uris.size}")
+                    if (res.contains("Success")) { ok++; installBytes += uriSize(u); log("✅ 已安裝 $name") }
+                    else log("❌ 安裝 $name 失敗：${res.ifEmpty { "沒有回應" }}")
+                } catch (e: Exception) {
+                    log("❌ 安裝 $name 失敗：${e.message}")
+                }
+                continue
+            }
             if (!name.lowercase().endsWith(".apk")) {
-                log("⏭️ $name 不是 .apk，略過" + if (name.lowercase().matches(Regex(".*\\.(apks|xapk|apkm)$"))) "（分割安裝包請先解壓縮）" else "")
+                log("⏭️ $name 不是 APK，略過")
                 continue
             }
             log("❯ 安裝 $name（${i + 1}/${uris.size}）")
@@ -1711,6 +2105,130 @@ class MainActivity : AppCompatActivity() {
         progStart = installStart
         progFinish(if (ok == uris.size) "✅ APK 安裝完成 $ok／${uris.size}" else "⚠️ APK 安裝完成 $ok／${uris.size}", ok = ok > 0, bytes = installBytes)
         main.post { toast("安裝完成 $ok／${uris.size}"); loadApps() }
+    }
+
+    /** .apks／.xapk／.apkm：用安裝工作階段一次裝入 base 和所有 split APK */
+    private fun installSplit(u: android.net.Uri, name: String, idx: String): String {
+        contentResolver.openFileDescriptor(u, "r")!!.use { pfd ->
+            val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
+            val zip = try { ChannelZip(ch, ch.size()) } catch (e: ZipFormatException) { throw java.io.IOException("不是有效的安裝包（${e.message}）；.apkm 若有加密請用 APKMirror Installer") }
+            val apks = zip.entries.values.filter { it.name.lowercase().endsWith(".apk") && it.size > 0 }
+            if (apks.isEmpty()) throw java.io.IOException("裡面沒有 APK")
+            if (zip.entries.keys.any { it.lowercase().endsWith(".obb") }) log("💡 這個 XAPK 含 OBB 資料檔，只會安裝 APK；OBB 請另外複製到對方的 Android/obb")
+            val total = apks.sumOf { it.size }
+            val created = adb.shell("cmd package install-create -r -S $total")
+            val id = Regex("\\[(\\d+)]").find(created)?.groupValues?.get(1) ?: return created
+            var done = 0L
+            try {
+                for ((k, e) in apks.withIndex()) {
+                    val split = "${k}_" + e.name.substringAfterLast('/').replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    val r = zip.openStream(e).use { input ->
+                        adb.execIn("cmd package install-write -S ${e.size} $id $split -", input, e.size) { d ->
+                            setProgress("安裝 $name（$idx）", done + d, total)
+                        }
+                    }
+                    if (!r.contains("Success")) throw java.io.IOException("寫入 ${e.name} 失敗：${r.trim()}")
+                    done += e.size
+                }
+                return adb.shell("cmd package install-commit $id").trim()
+            } catch (e: Exception) {
+                try { adb.shell("cmd package install-abandon $id") } catch (_: Exception) {}
+                throw e
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ 備份 APK
+    private fun safeName(s: String) = s.replace(Regex("[\\\\/:*?\"<>|\\s]+"), "_").take(60)
+
+    /** 把對方的 App 備份成 APK（有分割 APK 的打包成 .apks，可以用「安裝 APK」裝回去） */
+    private fun backupApk(a: AppInfo): Boolean {
+        val paths = adb.shell("pm path ${a.pkg}").lines().mapNotNull { it.trim().removePrefix("package:").takeIf { p -> p.startsWith("/") } }
+        if (paths.isEmpty()) { log("❌ ${a.label}：找不到 APK 路徑"); return false }
+        val base = safeName(a.label) + (if (a.version.isNotEmpty()) "_v" + safeName(a.version) else "")
+        val sizes = paths.map { adb.shell("stat -c %s '$it'").trim().toLongOrNull() ?: 0L }
+        val total = sizes.sum()
+        var done = 0L
+        if (paths.size == 1) {
+            val out = newDownload("FlasherTool/apk", "$base.apk")
+            val n = contentResolver.openOutputStream(out)!!.use { o -> adb.execTo("cat '${paths[0]}'", o) { d -> setProgress("備份 ${a.label}", d, total) } }
+            if (n <= 0) { contentResolver.delete(out, null, null); log("❌ ${a.label}：讀不到 APK"); return false }
+            log("✅ ${a.label} → 下載/FlasherTool/apk/$base.apk（${mb(n)}）")
+        } else {
+            val out = newDownload("FlasherTool/apk", "$base.apks")
+            contentResolver.openOutputStream(out)!!.use { o ->
+                java.util.zip.ZipOutputStream(o).use { z ->
+                    z.setLevel(0)
+                    for ((i, p) in paths.withIndex()) {
+                        z.putNextEntry(java.util.zip.ZipEntry(p.substringAfterLast('/')))
+                        adb.execTo("cat '$p'", z) { d -> setProgress("備份 ${a.label}", done + d, total) }
+                        z.closeEntry()
+                        done += sizes[i]
+                    }
+                }
+            }
+            log("✅ ${a.label} → 下載/FlasherTool/apk/$base.apks（${paths.size} 個分割 APK）")
+        }
+        return true
+    }
+
+    private fun backupApks(list: List<AppInfo>) {
+        if (!requireConn()) return
+        io.execute {
+            val start = System.currentTimeMillis()
+            var ok = 0
+            for (a in list) try { if (backupApk(a)) ok++ } catch (e: Exception) { log("❌ ${a.label}：${e.message}") }
+            progStart = start
+            progFinish("✅ APK 備份完成 $ok／${list.size}：下載/FlasherTool/apk", ok = ok > 0)
+            addHistory("備份 APK", list.joinToString("、") { it.label }, ok > 0)
+        }
+    }
+
+    // ------------------------------------------------------------------ 批次操作
+    private val selected = linkedSetOf<String>()
+    private var lastShown: List<AppInfo> = emptyList()
+
+    private fun selectAllShown() { lastShown.take(400).forEach { selected += it.pkg }; renderApps() }
+    private lateinit var batchBar: LinearLayout
+    private lateinit var batchLabel: TextView
+
+    private fun toggleSelect(a: AppInfo) {
+        if (!selected.add(a.pkg)) selected.remove(a.pkg)
+        renderApps()
+    }
+
+    private fun updateBatchBar() {
+        batchBar.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
+        batchLabel.text = "已選 ${selected.size} 個（點 App 可加選／取消）"
+    }
+
+    private fun batch(action: String) {
+        val list = apps.filter { it.pkg in selected }
+        if (list.isEmpty()) return
+        val names = list.take(8).joinToString("、") { it.label } + if (list.size > 8) " 等 ${list.size} 個" else ""
+        fun run(cmd: (String) -> String) {
+            if (!requireConn()) return
+            io.execute {
+                var ok = 0
+                for ((i, a) in list.withIndex()) {
+                    setProgress("$action（${i + 1}/${list.size}）", i.toLong(), list.size.toLong())
+                    val r = try { adb.shell(cmd(a.pkg)).trim() } catch (e: Exception) { e.message ?: "" }
+                    if (r.contains("Success") || r.contains("new state") || r.isEmpty()) ok++ else log("❌ ${a.label}：$r")
+                }
+                progFinish("✅ $action 完成 $ok／${list.size}", ok = ok > 0)
+                log("✅ $action：$ok／${list.size}（$names）")
+                addHistory("批次$action", names, ok > 0)
+                selected.clear()
+                main.post { loadApps() }
+            }
+        }
+        when (action) {
+            "停用" -> run { "pm disable-user --user 0 $it" }
+            "啟用" -> run { "pm enable $it" }
+            "移除" -> AlertDialog.Builder(this).setTitle("移除 ${list.size} 個 App？").setMessage("$names\n\n只移除目前使用者，系統 App 之後可用 cmd package install-existing 恢復。")
+                .setPositiveButton("移除") { _, _ -> run { "pm uninstall --user 0 $it" } }.setNegativeButton("取消", null).show()
+            "備份" -> { backupApks(list); selected.clear(); renderApps() }
+        }
     }
 
     private fun runAppCmd(cmd: String) {
