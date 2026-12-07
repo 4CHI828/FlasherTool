@@ -1157,9 +1157,9 @@ class MainActivity : AppCompatActivity() {
         col.addView(hint("可下載 Magisk、KernelSU、KernelSU Next、APatch 的最新版 APK，再用 ADB 直接安裝到對方手機，或傳到對方的「下載」資料夾。Magisk 的 APK 也可以直接當 zip 用 Sideload 刷入。"))
 
         col.addView(section("🩹 Root 修補（不用電腦）"))
-        col.addView(button("📤 從 ROM 提取 boot／init_boot（payload.bin）", "#9333EA") { extractFromRom() })
+        col.addView(button("📤 從 ROM 提取 boot／init_boot", "#9333EA") { extractFromRom() })
         col.addView(button("🩹 用對方的 Magisk 修補並刷入", "#C2410C") { magiskPatch() })
-        col.addView(hint("流程：提取 ROM 裡的 boot（Android 13 以後出廠的機型用 init_boot）→ 推到對方手機用 Magisk 修補 → 自動拉回 → 重開到 Bootloader 刷入。對方要開機進系統，修補後刷入需要 OTG 線。"))
+        col.addView(hint("流程：提取 ROM 裡的 boot（A/B 機型從 payload.bin，非 A/B 機型直接取 zip 裡的 boot.img；Android 13 以後出廠的機型用 init_boot）→ 推到對方手機用 Magisk 修補 → 自動拉回 → 重開到 Bootloader 刷入。對方要開機進系統，修補後刷入需要 OTG 線。"))
         return scroll(col)
     }
 
@@ -1617,40 +1617,64 @@ class MainActivity : AppCompatActivity() {
         return contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw java.io.IOException("無法在「下載」建立檔案")
     }
 
+    /** 可提取的項目：A/B 機型從 payload.bin，非 A/B 機型（例如 K20 Pro）直接從 zip 裡的 .img */
+    private class ExtractItem(val name: String, val size: Long, val ok: Boolean, val zipEntry: String? = null)
+
+    private fun openChannel(uri: android.net.Uri, pfd: android.os.ParcelFileDescriptor): java.nio.channels.FileChannel {
+        val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
+        val size = try { ch.size() } catch (_: Exception) { 0L }
+        if (size <= 0) throw java.io.IOException("這個檔案無法直接讀取（可能還在雲端或下載中）：請先完整下載到手機，再從「下載」資料夾選取")
+        return ch
+    }
+
+    private fun listExtractable(ch: java.nio.channels.FileChannel): Pair<List<ExtractItem>, String> {
+        val len = ch.size()
+        val payloadErr = try {
+            val p = Payload.open(ch, len)
+            return p.partitions.map { ExtractItem(it.name, it.size, it.isFull) } to "payload.bin（A/B 機型）"
+        } catch (e: java.io.IOException) { e }
+        val zip = try { ChannelZip(ch, len) } catch (e: ZipFormatException) {
+            throw java.io.IOException("不是 ROM zip 也不是 payload.bin（${e.message}）")
+        }
+        val imgs = zip.entries.values.filter { it.name.lowercase().endsWith(".img") && it.size > 0 && !it.name.endsWith("/") }
+        if (imgs.isEmpty()) throw payloadErr
+        return imgs.map { e ->
+            val base = e.name.substringAfterLast('/').removeSuffix(".img").removeSuffix(".IMG")
+            ExtractItem(base, e.size, true, e.name)
+        }.sortedBy { it.name } to "zip 裡的鏡像檔（非 A/B 機型）"
+    }
+
     private fun extractFromRom() {
         pickAction = { uri ->
             val rom = uriName(uri)
-            setProgress("讀取 payload：$rom", 0, 0)
+            setProgress("讀取 ROM：$rom", 0, 0)
             bg.execute {
                 try {
-                    val parts = contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
-                        val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
-                        Payload.open(ch, ch.size()).partitions.map { Triple(it.name, it.size, it.isFull) }
-                    }
+                    val (items, kind) = contentResolver.openFileDescriptor(uri, "r")!!.use { pfd -> listExtractable(openChannel(uri, pfd)) }
                     progHide()
-                    if (parts.isEmpty()) { log("❌ payload.bin 裡沒有分割區"); return@execute }
-                    log("📦 $rom：${parts.size} 個分割區")
+                    if (items.isEmpty()) { log("❌ $rom 裡沒有可提取的分割區"); return@execute }
+                    log("📦 $rom：${items.size} 個鏡像，來源：$kind")
                     main.post {
-                        val names = parts.map { (n, sz, full) -> "$n（${mb(sz)}）" + if (full) "" else "　⚠️ 增量，無法提取" }.toTypedArray()
+                        val names = items.map { "${it.name}（${mb(it.size)}）" + if (it.ok) "" else "　⚠️ 增量，無法提取" }.toTypedArray()
                         val pre = setOf("boot", "init_boot")
-                        val checked = BooleanArray(parts.size) { parts[it].first in pre && parts[it].third }
+                        val checked = BooleanArray(items.size) { items[it].name in pre && items[it].ok }
                         AlertDialog.Builder(this).setTitle("要提取哪些分割區？")
                             .setMultiChoiceItems(names, checked) { _, w, c -> checked[w] = c }
                             .setPositiveButton("提取") { _, _ ->
-                                val sel = parts.filterIndexed { i, _ -> checked[i] }.map { it.first }
+                                val sel = items.filterIndexed { i, _ -> checked[i] }
                                 if (sel.isNotEmpty()) bg.execute { doExtract(uri, rom, sel) }
                             }.setNegativeButton("取消", null).show()
                     }
                 } catch (e: Exception) {
-                    progFinish("❌ 讀取 payload 失敗", ok = false)
-                    log("❌ 無法提取：${e.message}")
+                    progFinish("❌ 讀取 ROM 失敗", ok = false)
+                    log("❌ 無法提取 $rom（${mb(uriSize(uri))}）：${e.message}")
                 }
             }
         }
         picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
     }
 
-    private fun doExtract(uri: android.net.Uri, rom: String, sel: List<String>) {
+    private fun doExtract(uri: android.net.Uri, rom: String, sel: List<ExtractItem>) {
         val folder = "FlasherTool/extract_" + rom.substringBeforeLast('.').take(40).replace(Regex("[^A-Za-z0-9._-]"), "_")
         log("\n=== 📤 從 ROM 提取 ===")
         var ok = 0
@@ -1658,20 +1682,33 @@ class MainActivity : AppCompatActivity() {
         val start = System.currentTimeMillis()
         try {
             contentResolver.openFileDescriptor(uri, "r")!!.use { pfd ->
-                val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
-                val payload = Payload.open(ch, ch.size())
-                for (name in sel) {
-                    val part = payload.partitions.first { it.name == name }
+                val ch = openChannel(uri, pfd)
+                val payload = if (sel.any { it.zipEntry == null }) Payload.open(ch, ch.size()) else null
+                val zip = if (sel.any { it.zipEntry != null }) ChannelZip(ch, ch.size()) else null
+                for (item in sel) {
+                    val name = item.name
                     val out = newDownload(folder, "$name.img")
                     try {
-                        contentResolver.openFileDescriptor(out, "rw")!!.use { o ->
-                            java.io.FileOutputStream(o.fileDescriptor).channel.use { oc ->
-                                payload.extract(part, oc) { d, t -> setProgress("提取 $name.img", d, t) }
+                        if (item.zipEntry != null) {
+                            val e = zip!![item.zipEntry]!!
+                            contentResolver.openOutputStream(out)!!.use { o ->
+                                zip.openStream(e).use { input ->
+                                    val buf = ByteArray(1 shl 20); var d = 0L
+                                    while (true) { val n = input.read(buf); if (n < 0) break; o.write(buf, 0, n); d += n; setProgress("提取 $name.img", d, e.size) }
+                                    if (d != e.size) throw java.io.IOException("大小不符（$d／${e.size}）")
+                                }
+                            }
+                        } else {
+                            val part = payload!!.partitions.first { it.name == name }
+                            contentResolver.openFileDescriptor(out, "rw")!!.use { o ->
+                                java.io.FileOutputStream(o.fileDescriptor).channel.use { oc ->
+                                    payload.extract(part, oc) { d, t -> setProgress("提取 $name.img", d, t) }
+                                }
                             }
                         }
                         prefs.edit().putString("extract_$name", out.toString()).apply()
-                        log("✅ $name.img（${mb(part.size)}）")
-                        ok++; bytes += part.size
+                        log("✅ $name.img（${mb(item.size)}）")
+                        ok++; bytes += item.size
                     } catch (e: Exception) {
                         contentResolver.delete(out, null, null)
                         log("❌ 提取 $name 失敗：${e.message}")
@@ -1680,8 +1717,8 @@ class MainActivity : AppCompatActivity() {
             }
             progStart = start
             progFinish(if (ok == sel.size) "✅ 提取完成 $ok 個：下載/$folder" else "⚠️ 提取完成 $ok／${sel.size}", ok = ok > 0, bytes = bytes)
-            log("🎉 存在這支手機的「下載/$folder」" + if (sel.any { it == "boot" || it == "init_boot" }) "；可以接著按「🩹 用對方的 Magisk 修補並刷入」" else "")
-            addHistory("提取鏡像", "$rom → ${sel.joinToString("、")}", ok > 0)
+            log("🎉 存在這支手機的「下載/$folder」" + if (sel.any { it.name == "boot" || it.name == "init_boot" }) "；可以接著按「🩹 用對方的 Magisk 修補並刷入」" else "")
+            addHistory("提取鏡像", "$rom → ${sel.joinToString("、") { it.name }}", ok > 0)
         } catch (e: Exception) {
             progFinish("❌ 提取失敗", ok = false)
             log("❌ 提取失敗：${e.message}")
