@@ -15,7 +15,7 @@
 
 ## 📱 手機版（APK）
 
-**[⬇️ 下載手機版 APK（v0.6.0）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.6.0/FlasherTool-Mobile-v0.6.0.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
+**[⬇️ 下載手機版 APK（v0.6.1）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.6.1/FlasherTool-Mobile-v0.6.1.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
 
 用一支手機操作另一支手機：**Wi-Fi** 連線可以查看裝置、截圖、管理 App；接上 **OTG 線**還能在 Bootloader／Recovery 模式刷鏡像、切槽位、Sideload ROM，手邊沒有電腦也能救機。
 
@@ -24,7 +24,7 @@
 | <img src="docs/mobile/02-connected.png" width="170"> | <img src="docs/mobile/06-flash.png" width="170"> | <img src="docs/mobile/03-tools.png" width="170"> | <img src="docs/mobile/04-apps.png" width="170"> | <img src="docs/mobile/05-command.png" width="170"> |
 
 - **📶 連線**：🔌 OTG 線直接連接（對方在系統、Recovery、Bootloader 任何模式都可以，插線時會自動開啟）；Wi-Fi 輸入 IP 連線、Android 11+ 配對碼配對、自動搜尋區網內的手機；顯示型號、Android 版本、槽位、Bootloader 狀態、電量
-- **⚡ 刷機（OTG）**：🚀 一鍵完整流程（前置鏡像 → Recovery → Sideload ROM → Root）；刷入任一分割區（含 system／vendor／super 等大檔，自動分段、動態分割區自動調整大小）、一次刷多個鏡像（依檔名對應）；Sideload ROM／Magisk／KSU zip、一鍵下載最新 Magisk；♻️ 從備份還原（依檔名刷回原分割區，刷壞時可救回）；🔎 ROM 檢查（機型不符警告、損壞或下載不完整直接擋下）；切換 A／B 槽、重開到各模式、解鎖 Bootloader
+- **⚡ 刷機（OTG）**：🚀 一鍵完整流程（前置鏡像 → Recovery → Sideload ROM → Root）；刷入任一分割區（含 system／vendor／super 等大檔，自動分段、動態分割區自動調整大小）、一次刷多個鏡像（依檔名對應）；Sideload ROM／Magisk／KSU zip、下載最新 Root App（Magisk／KernelSU／KernelSU Next／APatch）並用 ADB 安裝或傳到對方手機；♻️ 從備份還原（依檔名刷回原分割區，刷壞時可救回）；🔎 ROM 檢查（機型不符警告、損壞或下載不完整直接擋下）；切換 A／B 槽、重開到各模式、解鎖 Bootloader
 - **🧰 工具**：重新啟動到系統／Bootloader／Recovery／Fastbootd／Sideload、擷取對方畫面（存相簿或分享）、備份對方分割區（需 Root，存到「下載/FlasherTool」）、開啟 5555 埠讓之後免配對重連
 - **📦 App 管理**：顯示 App 名稱、版本、大小；分類（自動判斷＋手動設定，與電腦版共用）、依名稱／大小／安裝或更新日期排序、搜尋；📥 安裝 APK（可多選，支援 .apks／.xapk）、💾 備份 APK、長按多選批次停用／移除；點一下即可停用、啟用、移除（僅目前使用者，可用指令恢復）
 - **⌨️ 指令**：在對方手機執行 shell 指令，內建常用指令；下方彩色執行日誌可複製
