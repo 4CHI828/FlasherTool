@@ -15,7 +15,7 @@
 
 ## 📱 手機版（APK）
 
-**[⬇️ 下載手機版 APK（v0.6.1）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.6.1/FlasherTool-Mobile-v0.6.1.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
+**[⬇️ 下載手機版 APK（v0.6.2）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.6.2/FlasherTool-Mobile-v0.6.2.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
 
 用一支手機操作另一支手機：**Wi-Fi** 連線可以查看裝置、截圖、管理 App；接上 **OTG 線**還能在 Bootloader／Recovery 模式刷鏡像、切槽位、Sideload ROM，手邊沒有電腦也能救機。
 
