@@ -6,7 +6,7 @@ name: Build Android APK
 on:
   push:
     branches: [android-dev, main]
-    paths: ["android/**", ".github/workflows/android.yml"]
+    paths: ["android/**", "helper/src/**", ".github/workflows/android.yml"]
   workflow_dispatch:
     inputs:
       release:
@@ -61,6 +61,21 @@ jobs:
           else
             echo "::warning::沒有設定 ANDROID_KEYSTORE_B64，改用 debug 簽章（之後換正式簽章需要先移除舊版再安裝）"
           fi
+
+      # 手機端小程式（App 名稱、圖示）跟電腦版共用 helper/src，這裡重新編譯放進 APK 的 assets
+      - name: 編譯 flasher_helper.jar
+        shell: bash
+        run: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          PLAT=$(ls -d "$SDK"/platforms/android-* | grep -E "android-[0-9]+$" | sort -V | tail -1)
+          BT=$(ls -d "$SDK"/build-tools/* | grep -E "/[0-9.]+$" | sort -V | tail -1)
+          rm -rf build_helper && mkdir -p build_helper/classes build_helper/dex
+          javac -encoding UTF-8 --release 8 -cp "$PLAT/android.jar" -d build_helper/classes $(find helper/src -name '*.java')
+          "$BT/d8" --release --min-api 21 --lib "$PLAT/android.jar" --output build_helper/dex $(find build_helper/classes -name '*.class')
+          (cd build_helper/dex && touch -t 198001010000 classes.dex && rm -f ../helper.jar && zip -X -q ../helper.jar classes.dex)
+          cp build_helper/helper.jar android/app/src/main/assets/flasher_helper.jar
+          ls -l android/app/src/main/assets/flasher_helper.jar
 
       - name: 單元測試（大檔分段等）
         working-directory: android

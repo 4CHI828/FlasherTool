@@ -315,8 +315,8 @@ class MainActivity : AppCompatActivity() {
         prefs.getString("last_host", null)?.let { hostEdit.setText(it) }
         refreshHistory()
         // 可由捷徑或 adb 直接指定要連的位址：am start -n com.chi828.flasher/.MainActivity --es connect 192.168.1.23:5555
-        intent?.getStringExtra("connect")?.takeIf { it.isNotBlank() }?.let { connect(it) }
         handleUsbIntent(intent)
+        handleShortcut(intent)
         // 開啟時在背景檢查一次新版（一天最多一次），有新版才跳出提示
         val lastCheck = prefs.getLong("update_checked", 0)
         if (intent?.getBooleanExtra("check_update", false) == true) main.postDelayed({ checkUpdate(silent = false) }, 1500)
@@ -389,8 +389,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun handleShortcut(i: Intent?) {
+        when (i?.getStringExtra("do")) {
+            "usb" -> main.postDelayed({ connectUsb() }, 500)
+            "search" -> main.postDelayed({ search() }, 500)
+        }
+        i?.getStringExtra("connect")?.takeIf { it.isNotBlank() }?.let { connect(it) }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleShortcut(intent)
         handleUsbIntent(intent)
     }
 
@@ -466,6 +475,9 @@ class MainActivity : AppCompatActivity() {
         col.addView(button("💾 選擇分割區並備份", "#0D9488") { backupParts() })
         col.addView(hint("對方手機開機進系統、已 Root（Magisk／KSU 要允許 Shell 的 Root 請求），備份檔存到這支手機的「下載/FlasherTool」。刷機前先備份 boot／init_boot，刷壞了可以刷回去。"))
 
+        col.addView(button("🔍 驗證分割區（比對剛刷的鏡像）", "#0369A1") { verifyPartition() })
+        col.addView(hint("刷完開機進系統後，選剛刷的 .img 跟對方手機上的分割區逐位元比對（需要 Root，不支援 sparse 鏡像）。"))
+
         col.addView(section("📜 Logcat／🎬 錄影"))
         col.addView(button("📜 Logcat 檢視（可依等級與關鍵字篩選）", "#4F46E5") { showLogcat() })
         recBtn = button("🎬 開始錄影（最長 3 分鐘）", "#BE123C") { toggleRecord() }
@@ -516,6 +528,7 @@ class MainActivity : AppCompatActivity() {
         ))
         batchBar.addView(row(
             button("💾 備份", "#0D9488") { batch("備份") },
+            button("🗄 備份資料", "#0F766E") { batch("備份資料") },
             button("全選", "#475569") { selectAllShown() },
             button("取消選取", "#6B7280") { selected.clear(); renderApps() },
         ))
@@ -704,11 +717,36 @@ class MainActivity : AppCompatActivity() {
         main.post { refreshHistory() }
     }
 
+    private fun hostNames(): org.json.JSONObject =
+        try { org.json.JSONObject(prefs.getString("host_names", "{}")) } catch (_: Exception) { org.json.JSONObject() }
+
+    private fun rememberHostName(addr: String, model: String) {
+        if (model.isBlank() || model == "—") return
+        val o = hostNames().put(addr, model)
+        prefs.edit().putString("host_names", o.toString()).apply()
+        main.post { refreshHistory() }
+    }
+
     private fun refreshHistory() {
         historyRow.removeAllViews()
-        (prefs.getString("hosts", "") ?: "").split("\n").filter { it.isNotBlank() }.forEach { h ->
-            historyRow.addView(smallButton(h) { connect(h) })
+        val names = hostNames()
+        val hosts = (prefs.getString("hosts", "") ?: "").split("\n").filter { it.isNotBlank() }
+        hosts.forEach { h ->
+            val m = names.optString(h, "")
+            historyRow.addView(smallButton(if (m.isEmpty()) h else "$m\n$h") { connect(h) })
         }
+        try {
+            val list = hosts.take(3).map { h ->
+                val m = names.optString(h, "")
+                androidx.core.content.pm.ShortcutInfoCompat.Builder(this, "host_$h")
+                    .setShortLabel(if (m.isEmpty()) h else m)
+                    .setLongLabel("連線 ${if (m.isEmpty()) "" else "$m　"}$h")
+                    .setIcon(androidx.core.graphics.drawable.IconCompat.createWithResource(this, R.mipmap.ic_launcher))
+                    .setIntent(Intent(this, MainActivity::class.java).setAction(Intent.ACTION_VIEW).putExtra("connect", h))
+                    .build()
+            }
+            androidx.core.content.pm.ShortcutManagerCompat.setDynamicShortcuts(this, list)
+        } catch (_: Exception) {}
     }
 
     private fun requireConn(allowSideload: Boolean = false): Boolean {
@@ -1489,6 +1527,7 @@ class MainActivity : AppCompatActivity() {
         progFinish("✅ 全部刷入完成（${items.size} 個）")
         addHistory("刷入鏡像", items.joinToString("、") { "${it.first} ← ${uriName(it.second)}" }, true)
         log("🎉 ${items.size} 個鏡像全部刷入成功")
+        log("💡 想確認有沒有寫對：開機進系統後（需 Root），用「🧰 工具 → 🔍 驗證分割區」比對")
         return true
     }
 
@@ -1618,7 +1657,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 可提取的項目：A/B 機型從 payload.bin，非 A/B 機型（例如 K20 Pro）直接從 zip 裡的 .img */
-    private class ExtractItem(val name: String, val size: Long, val ok: Boolean, val zipEntry: String? = null)
+    private class ExtractItem(val name: String, val size: Long, val ok: Boolean, val zipEntry: String? = null,
+                              val incremental: Boolean = false, val note: String = "")
 
     private fun openChannel(uri: android.net.Uri, pfd: android.os.ParcelFileDescriptor): java.nio.channels.FileChannel {
         val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
@@ -1631,7 +1671,10 @@ class MainActivity : AppCompatActivity() {
         val len = ch.size()
         val payloadErr = try {
             val p = Payload.open(ch, len)
-            return p.partitions.map { ExtractItem(it.name, it.size, it.isFull) } to "payload.bin（A/B 機型）"
+            return p.partitions.map {
+                ExtractItem(it.name, it.size, it.canExtract, incremental = it.isIncremental,
+                    note = when { !it.canExtract -> "　⚠️ 不支援：${it.unsupported.joinToString("、")}"; it.isIncremental -> "　增量（需要舊版鏡像）"; else -> "" })
+            } to (if (p.partitions.any { it.isIncremental }) "payload.bin（增量更新包）" else "payload.bin（A/B 機型）")
         } catch (e: java.io.IOException) { e }
         val zip = try { ChannelZip(ch, len) } catch (e: ZipFormatException) {
             throw java.io.IOException("不是 ROM zip 也不是 payload.bin（${e.message}）")
@@ -1655,14 +1698,14 @@ class MainActivity : AppCompatActivity() {
                     if (items.isEmpty()) { log("❌ $rom 裡沒有可提取的分割區"); return@execute }
                     log("📦 $rom：${items.size} 個鏡像，來源：$kind")
                     main.post {
-                        val names = items.map { "${it.name}（${mb(it.size)}）" + if (it.ok) "" else "　⚠️ 增量，無法提取" }.toTypedArray()
+                        val names = items.map { "${it.name}（${mb(it.size)}）" + it.note }.toTypedArray()
                         val pre = setOf("boot", "init_boot")
                         val checked = BooleanArray(items.size) { items[it].name in pre && items[it].ok }
                         AlertDialog.Builder(this).setTitle("要提取哪些分割區？")
                             .setMultiChoiceItems(names, checked) { _, w, c -> checked[w] = c }
                             .setPositiveButton("提取") { _, _ ->
-                                val sel = items.filterIndexed { i, _ -> checked[i] }
-                                if (sel.isNotEmpty()) bg.execute { doExtract(uri, rom, sel) }
+                                val sel = items.filterIndexed { i, _ -> checked[i] && items[i].ok }
+                                if (sel.isNotEmpty()) askOldImages(sel.filter { it.incremental }, mutableMapOf()) { olds -> bg.execute { doExtract(uri, rom, sel, olds) } }
                             }.setNegativeButton("取消", null).show()
                     }
                 } catch (e: Exception) {
@@ -1674,7 +1717,18 @@ class MainActivity : AppCompatActivity() {
         picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
     }
 
-    private fun doExtract(uri: android.net.Uri, rom: String, sel: List<ExtractItem>) {
+    /** 增量包：依序請使用者選每個分割區「更新前」的舊版鏡像 */
+    private fun askOldImages(todo: List<ExtractItem>, got: MutableMap<String, android.net.Uri>, done: (Map<String, android.net.Uri>) -> Unit) {
+        val next = todo.firstOrNull { it.name !in got } ?: return done(got)
+        AlertDialog.Builder(this).setTitle("${next.name} 是增量更新")
+            .setMessage("增量更新包只記錄「差異」，需要更新前手機上的 ${next.name}.img 才能還原出新版。\n\n請選擇舊版的 ${next.name}.img（例如「🧰 工具 → 備份」存的，或舊版完整包提取的）。")
+            .setPositiveButton("選擇舊版鏡像") { _, _ ->
+                pickAction = { u -> got[next.name] = u; askOldImages(todo, got, done) }
+                picker.launch(arrayOf("*/*"))
+            }.setNegativeButton("取消", null).show()
+    }
+
+    private fun doExtract(uri: android.net.Uri, rom: String, sel: List<ExtractItem>, olds: Map<String, android.net.Uri> = emptyMap()) {
         val folder = "FlasherTool/extract_" + rom.substringBeforeLast('.').take(40).replace(Regex("[^A-Za-z0-9._-]"), "_")
         log("\n=== 📤 從 ROM 提取 ===")
         var ok = 0
@@ -1700,11 +1754,21 @@ class MainActivity : AppCompatActivity() {
                             }
                         } else {
                             val part = payload!!.partitions.first { it.name == name }
-                            contentResolver.openFileDescriptor(out, "rw")!!.use { o ->
-                                java.io.FileOutputStream(o.fileDescriptor).channel.use { oc ->
-                                    payload.extract(part, oc) { d, t -> setProgress("提取 $name.img", d, t) }
+                            val oldPfd = olds[name]?.let { contentResolver.openFileDescriptor(it, "r") }
+                            try {
+                                contentResolver.openFileDescriptor(out, "rw")!!.use { o ->
+                                    java.io.FileOutputStream(o.fileDescriptor).channel.use { oc ->
+                                        payload.extract(part, oc, oldPfd?.let { java.io.FileInputStream(it.fileDescriptor).channel }) { d, t -> setProgress("提取 $name.img", d, t) }
+                                    }
                                 }
-                            }
+                                contentResolver.openFileDescriptor(out, "r")!!.use { r ->
+                                    when (payload.verify(part, java.io.FileInputStream(r.fileDescriptor).channel)) {
+                                        true -> log("🔒 $name.img 通過 SHA-256 驗證")
+                                        false -> throw java.io.IOException("提取出的 $name.img 驗證失敗（SHA-256 不符）")
+                                        null -> {}
+                                    }
+                                }
+                            } finally { oldPfd?.close() }
                         }
                         prefs.edit().putString("extract_$name", out.toString()).apply()
                         log("✅ $name.img（${mb(item.size)}）")
@@ -2164,6 +2228,7 @@ class MainActivity : AppCompatActivity() {
             val text = "型號：${v(0)}（${v(1)}）\nAndroid：${v(2)}　版本：${v(3)}\n槽位：$slot　Bootloader：$boot　🔋 $battery"
             main.post { infoText.text = text }
             rememberDevice(v(1))
+            connectedHost?.let { rememberHostName(it, v(0)) }
             log("📱 ${v(0)} · Android ${v(2)} · 槽位 $slot · $boot · 電量 $battery")
         } catch (e: Exception) {
             log("❌ 讀取裝置資訊失敗：${e.message}")
@@ -2200,6 +2265,71 @@ class MainActivity : AppCompatActivity() {
                 val sel = parts.filterIndexed { i, _ -> checked[i] }
                 if (sel.isNotEmpty()) io.execute { doBackup(sel) }
             }.setNegativeButton("取消", null).show()
+    }
+
+    /** 刷完之後比對：對方分割區的前 N 位元組 SHA-256 是否跟選的鏡像一樣 */
+    private fun verifyPartition() {
+        if (!requireConn()) return
+        pickAction = { uri ->
+            val name = uriName(uri)
+            var guess = name.substringBeforeLast('.').replace(Regex("(_patched.*|-patched.*)$"), "")
+            if (guess.startsWith("magisk")) guess = "boot"
+            val e = edit("分割區名稱，例如 boot、init_boot（自動加上目前槽位）", InputType.TYPE_CLASS_TEXT)
+            e.setText(guess)
+            AlertDialog.Builder(this).setTitle("要比對哪個分割區？").setView(e)
+                .setPositiveButton("開始比對") { _, _ ->
+                    val part = e.text.toString().trim()
+                    if (part.isNotEmpty()) io.execute { doVerify(uri, name, part) }
+                }.setNegativeButton("取消", null).show()
+        }
+        picker.launch(arrayOf("*/*"))
+    }
+
+    private fun doVerify(uri: android.net.Uri, name: String, part: String) {
+        log("\n=== 🔍 驗證分割區 $part ===")
+        try {
+            val size = uriSize(uri)
+            val head = ByteArray(4)
+            contentResolver.openInputStream(uri)!!.use { it.read(head) }
+            if (head[0] == 0x3a.toByte() && head[1] == 0xff.toByte() && head[2] == 0x26.toByte() && head[3] == 0xed.toByte()) {
+                log("⚠️ 這是 sparse 格式的鏡像，內容跟分割區上的不會逐位元相同，無法用這個方式比對"); return
+            }
+            if (!adb.shell("su -c id 2>&1").contains("uid=0")) { log("❌ 需要 Root：請在 Magisk／KSU 允許「Shell」的 Root 請求"); return }
+            val suffix = adb.shell("getprop ro.boot.slot_suffix").trim()
+            val names = if (part.endsWith("_a") || part.endsWith("_b")) listOf(part) else listOf(part + suffix, part).distinct()
+            val path = names.flatMap { n -> listOf("/dev/block/by-name/$n", "/dev/block/bootdevice/by-name/$n") }
+                .firstOrNull { adb.shell("su -c 'ls $it' 2>/dev/null").trim() == it }
+            if (path == null) { log("❌ 手機上找不到 $part 分割區"); return }
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            contentResolver.openInputStream(uri)!!.use { inp ->
+                val buf = ByteArray(1 shl 20)
+                var done = 0L
+                while (true) {
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    md.update(buf, 0, n)
+                    done += n
+                    setProgress("計算鏡像 SHA-256", done, size)
+                }
+            }
+            val local = md.digest().joinToString("") { "%02x".format(it) }
+            setProgress("讀取手機上的 $path", 0, 0)
+            val remote = adb.shell("su -c 'head -c $size $path | sha256sum'").trim().split(Regex("\\s+")).firstOrNull().orEmpty().lowercase()
+            log("鏡像 $name：$local")
+            log("手機 $path：${remote.ifEmpty { "?" }}")
+            if (remote == local) {
+                log("✅ 完全相同：$name 已正確寫入")
+                progFinish("✅ 驗證通過")
+                addHistory("驗證分割區", "$part ← $name 相同", true)
+            } else {
+                log("❌ 不相同：可能刷到另一個槽位、刷入失敗，或手機已被修改")
+                progFinish("❌ 驗證失敗", ok = false)
+                addHistory("驗證分割區", "$part ← $name 不相同", false)
+            }
+        } catch (e: Exception) {
+            log("❌ 驗證失敗：${e.message}")
+            progFinish("❌ 驗證失敗", ok = false)
+        }
     }
 
     /** 備份分割區，回傳成功的個數（-1 代表沒有 Root 或失敗） */
@@ -2323,6 +2453,7 @@ class MainActivity : AppCompatActivity() {
                 apps = readAppsDetailed() ?: readAppsBasic()
                 appCats = Categories.parse(adb.shell("cat ${Categories.REMOTE} 2>/dev/null"))
                 main.post { renderCatChips(); renderApps() }
+                loadIcons(apps)
             } catch (e: Exception) {
                 log("❌ 讀取 App 清單失敗：${e.message}")
                 main.post { appCount.text = "讀取失敗" }
@@ -2440,9 +2571,12 @@ class MainActivity : AppCompatActivity() {
         appList.removeAllViews()
         updateBatchBar()
         val df = SimpleDateFormat("yyyy/MM/dd", Locale.US)
-        shown.take(400).forEach { a ->
+        val sig = "$appMode|$appCat|$q|$appSort"
+        if (sig != appSig) { appSig = sig; appLimit = 120 }
+        shown.take(appLimit).forEach { a ->
             val cat = catOf(a)
             val off = !a.enabled
+            val icon = appIcons[a.pkg]
             appList.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -2453,6 +2587,14 @@ class MainActivity : AppCompatActivity() {
                         text = (if (off) "⛔ " else "") + a.label
                         textSize = 15f
                         setTypeface(typeface, Typeface.BOLD)
+                        if (icon != null) {
+                            val d = android.graphics.drawable.BitmapDrawable(resources, icon)
+                            d.setBounds(0, 0, dp(30), dp(30))
+                            if (off) d.alpha = 110
+                            setCompoundDrawablesRelative(d, null, null, null)
+                            compoundDrawablePadding = dp(10)
+                            gravity = Gravity.CENTER_VERTICAL
+                        }
                         setTextColor(if (off) muted else fg)
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     })
@@ -2478,14 +2620,50 @@ class MainActivity : AppCompatActivity() {
                 setOnLongClickListener { toggleSelect(a); true }
             })
         }
-        if (shown.size > 400) appList.addView(hint("只顯示前 400 個，請用搜尋或分類縮小範圍"))
+        if (shown.size > appLimit) appList.addView(button("顯示更多（還有 ${shown.size - appLimit} 個）", "#475569") {
+            appLimit += 150; renderApps()
+        })
+    }
+
+    // ------------------------------------------------------------------ App 圖示（flasher_helper.jar 的 flasher.AppIcons）
+    private val appIcons = java.util.concurrent.ConcurrentHashMap<String, android.graphics.Bitmap>()
+    private val appIconCodes = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private var appLimit = 120
+    private var appSig = ""
+
+    private fun loadIcons(list: List<AppInfo>) {
+        val need = list.filter { appIconCodes[it.pkg] != it.code || !appIcons.containsKey(it.pkg) }
+        if (need.isEmpty() || !appsDetailed) return
+        bg.execute {
+            try {
+                val args = if (need.size <= 150) need.joinToString(" ") { it.pkg } else ""
+                val out = String(adb.exec("CLASSPATH=$helperRemote app_process / flasher.AppIcons 96 $args"), Charsets.UTF_8)
+                var started = false
+                var n = 0
+                for (line in out.lineSequence()) {
+                    if (line.startsWith("FLASHER_ICONS")) { started = true; continue }
+                    if (line.startsWith("FLASHER_END")) break
+                    if (!started) continue
+                    val f = line.trimEnd('\r').split('\t')
+                    if (f.size != 3) continue
+                    try {
+                        val bytes = android.util.Base64.decode(f[2], android.util.Base64.DEFAULT)
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let {
+                            appIcons[f[0]] = it; appIconCodes[f[0]] = f[1].toLongOrNull() ?: 0; n++
+                        }
+                    } catch (_: Exception) {}
+                }
+                if (n > 0) main.post { renderApps() }
+            } catch (_: Exception) {}
+        }
     }
 
     private fun appActions(a: AppInfo) {
         val off = !a.enabled
         val pkg = a.pkg
         val items = arrayOf(if (off) "✅ 啟用" else "⛔ 停用（可隨時再啟用）", "🗑 移除（僅目前使用者，可用指令恢復）",
-            "🏷 設定分類（目前：${catOf(a).ifEmpty { "未分類" }}）", "📋 複製套件名稱", "💾 備份 APK", "☑️ 多選（批次操作）")
+            "🏷 設定分類（目前：${catOf(a).ifEmpty { "未分類" }}）", "📋 複製套件名稱", "💾 備份 APK", "☑️ 多選（批次操作）",
+            "🗄 備份 App 資料（需要 Root）", "♻️ 還原 App 資料（需要 Root）")
         AlertDialog.Builder(this).setTitle(if (a.label != pkg) "${a.label}\n$pkg" else pkg).setItems(items) { _, which ->
             when (which) {
                 0 -> runAppCmd(if (off) "pm enable $pkg" else "pm disable-user --user 0 $pkg")
@@ -2500,8 +2678,85 @@ class MainActivity : AppCompatActivity() {
                 }
                 4 -> backupApks(listOf(a))
                 5 -> toggleSelect(a)
+                6 -> backupAppData(listOf(a))
+                7 -> restoreAppData(a)
             }
         }.show()
+    }
+
+    /** 備份 App 資料（/data/data、/data/user_de、/sdcard/Android/data），需要對方已 Root；存成 .tar.gz */
+    private fun backupAppData(list: List<AppInfo>) {
+        if (!requireConn()) return
+        io.execute {
+            log("\n=== 🗄 備份 App 資料 ===")
+            if (!adb.shell("su -c id 2>&1").contains("uid=0")) {
+                log("❌ 備份 App 資料需要 Root：請在 Magisk／KSU 允許「Shell」的 Root 請求")
+                return@execute
+            }
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            var ok = 0
+            val start = System.currentTimeMillis()
+            var bytes = 0L
+            for (a in list) try {
+                adb.shell("am force-stop ${a.pkg}")
+                val pkg = a.pkg
+                val cmd = "su -c 'cd / && L=; for d in /data/data/$pkg /data/user_de/0/$pkg /sdcard/Android/data/$pkg; do " +
+                        "[ -d \$d ] && L=\"\$L \${d#/}\"; done; [ -n \"\$L\" ] && tar -czf - --exclude=*/cache --exclude=*/code_cache \$L 2>/dev/null'"
+                val out = newDownload("FlasherTool/appdata", "${pkg}_$stamp.tar.gz")
+                val n = contentResolver.openOutputStream(out)!!.use { o -> adb.execTo(cmd, o) { d -> setProgress("備份資料 ${a.label}", d, 0) } }
+                if (n < 100) { contentResolver.delete(out, null, null); log("❌ ${a.label}：沒有讀到資料"); continue }
+                bytes += n
+                ok++
+                log("✅ ${a.label} → 下載/FlasherTool/appdata/${pkg}_$stamp.tar.gz（${mb(n)}）")
+            } catch (e: Exception) { log("❌ ${a.label}：${e.message}") }
+            progStart = start
+            progFinish("✅ App 資料備份完成 $ok／${list.size}", ok = ok > 0, bytes = bytes)
+            log("💡 還原前要先在對方手機裝好同一個 App")
+            addHistory("備份 App 資料", list.joinToString("、") { it.label }, ok > 0)
+        }
+    }
+
+    private fun restoreAppData(a: AppInfo) {
+        if (!requireConn()) return
+        pickAction = { uri ->
+            val name = uriName(uri)
+            if (!name.endsWith(".tar.gz")) toast("請選 App 資料備份（.tar.gz）")
+            else AlertDialog.Builder(this).setTitle("還原 App 資料")
+                .setMessage("即將用\n\n  $name\n\n覆蓋 ${a.label} 目前的資料，確定嗎？\n（備份檔的套件名稱要跟 ${a.pkg} 相同）")
+                .setPositiveButton("還原") { _, _ -> io.execute { doRestoreAppData(a, uri, name) } }
+                .setNegativeButton("取消", null).show()
+        }
+        picker.launch(arrayOf("application/gzip", "application/x-gzip", "application/octet-stream", "*/*"))
+    }
+
+    private fun doRestoreAppData(a: AppInfo, uri: android.net.Uri, name: String) {
+        log("\n=== ♻️ 還原 ${a.label} 的資料 ===")
+        if (!name.startsWith(a.pkg + "_")) { log("❌ 備份檔「$name」不是 ${a.pkg} 的"); return }
+        try {
+            if (!adb.shell("su -c id 2>&1").contains("uid=0")) { log("❌ 需要 Root"); return }
+            val pkg = a.pkg
+            val remote = "/data/local/tmp/flasher_restore_$pkg.tar.gz"
+            val size = uriSize(uri)
+            contentResolver.openInputStream(uri)!!.use { inp ->
+                adb.execIn("head -c $size > $remote", inp, size) { d -> setProgress("推送備份 ${a.label}", d, size) }
+            }
+            val script = "am force-stop $pkg; tar -xzf $remote -C / && u=\$(stat -c %u /data/data/$pkg) && chown -R \$u:\$u /data/data/$pkg && " +
+                    "( [ -d /data/user_de/0/$pkg ] && chown -R \$u:\$u /data/user_de/0/$pkg; true ) && " +
+                    "restorecon -RF /data/data/$pkg /data/user_de/0/$pkg 2>/dev/null; rm -f $remote; echo FLASHER_OK"
+            val out = adb.shell("su -c '$script'")
+            if (out.contains("FLASHER_OK")) {
+                log("✅ 已還原 ${a.label}")
+                progFinish("✅ 已還原 ${a.label} 的資料")
+                addHistory("還原 App 資料", a.label, true)
+            } else {
+                log("❌ 還原失敗：${out.trim().takeLast(300)}")
+                progFinish("❌ 還原失敗", ok = false)
+                addHistory("還原 App 資料", "${a.label}：${out.trim().takeLast(100)}", false)
+            }
+        } catch (e: Exception) {
+            log("❌ 還原失敗：${e.message}")
+            progFinish("❌ 還原失敗", ok = false)
+        }
     }
 
     private fun chooseCategory(a: AppInfo) {
@@ -2747,6 +3002,7 @@ class MainActivity : AppCompatActivity() {
             "移除" -> AlertDialog.Builder(this).setTitle("移除 ${list.size} 個 App？").setMessage("$names\n\n只移除目前使用者，系統 App 之後可用 cmd package install-existing 恢復。")
                 .setPositiveButton("移除") { _, _ -> run { "pm uninstall --user 0 $it" } }.setNegativeButton("取消", null).show()
             "備份" -> { backupApks(list); selected.clear(); renderApps() }
+            "備份資料" -> { backupAppData(list); selected.clear(); renderApps() }
         }
     }
 

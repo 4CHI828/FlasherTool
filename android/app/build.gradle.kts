@@ -70,6 +70,8 @@ dependencies {
     implementation("com.github.luben:zstd-jni:1.5.6-8@aar")
     // 無線偵錯 QR Code 配對：產生 QR Code
     implementation("com.google.zxing:core:3.5.3")
+    // 增量 OTA 的 BROTLI_BSDIFF
+    implementation("org.brotli:dec:0.1.2")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="usb" android:enabled="true" android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/sc_usb" android:shortcutLongLabel="@string/sc_usb_long">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="com.chi828.flasher"
+            android:targetClass="com.chi828.flasher.MainActivity">
+            <extra android:name="do" android:value="usb" />
+        </intent>
+    </shortcut>
+    <shortcut android:shortcutId="search" android:enabled="true" android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/sc_search" android:shortcutLongLabel="@string/sc_search_long">
+        <intent android:action="android.intent.action.VIEW" android:targetPackage="com.chi828.flasher"
+            android:targetClass="com.chi828.flasher.MainActivity">
+            <extra android:name="do" android:value="search" />
+        </intent>
+    </shortcut>
+</shortcuts>

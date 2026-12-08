@@ -92,4 +92,46 @@ class PayloadTest {
         }
         f.delete()
     }
+
+    private fun le(v: Long) = ByteArray(8) { ((v ushr (8 * it)) and 0xff).toByte() }
+
+    /** 增量：block0 SOURCE_COPY（舊 block1）、block1 BSDF2 不壓縮的 bsdiff（舊 block0 + 差異） */
+    @Test fun incremental() {
+        val old = ByteArray(2 * bs) { (it * 3 % 251).toByte() }
+        val new = ByteArray(2 * bs)
+        System.arraycopy(old, bs, new, 0, bs)
+        for (i in 0 until bs) new[bs + i] = (old[i] + (i % 7)).toByte()
+        val diff = ByteArray(bs) { (it % 7).toByte() }
+        val ctrl = le(bs.toLong()) + le(0) + le(0)
+        val patch = "BSDF2".toByteArray() + byteArrayOf(0, 0, 0) + le(ctrl.size.toLong()) + le(diff.size.toLong()) + le(bs.toLong()) + ctrl + diff
+        val sha = { b: ByteArray -> java.security.MessageDigest.getInstance("SHA-256").digest(b) }
+        val blobs = ByteArrayOutputStream()
+        val op1 = pb { num(1, 4); msg(4, pb { num(1, 1); num(2, 1) }); msg(6, pb { num(1, 0); num(2, 1) }) }
+        val op2 = pb { num(1, 10); num(2, 0); num(3, patch.size.toLong()); msg(4, pb { num(1, 0); num(2, 1) }); msg(6, pb { num(1, 1); num(2, 1) }) }
+        blobs.write(patch)
+        val part = pb {
+            msg(1, "boot".toByteArray())
+            msg(6, pb { num(1, old.size.toLong()); msg(2, sha(old)) })
+            msg(7, pb { num(1, new.size.toLong()); msg(2, sha(new)) })
+            msg(8, op1); msg(8, op2)
+        }
+        val manifest = pb { num(3, bs.toLong()); msg(13, part) }
+        val out = ByteArrayOutputStream()
+        DataOutputStream(out).apply { write("CrAU".toByteArray()); writeLong(2); writeLong(manifest.size.toLong()); writeInt(0); write(manifest); write(blobs.toByteArray()) }
+        val f = File.createTempFile("inc", ".bin"); f.writeBytes(out.toByteArray())
+        val o = File.createTempFile("old", ".img"); o.writeBytes(old)
+        val r = File.createTempFile("new", ".img")
+        RandomAccessFile(f, "r").use { raf ->
+            val p = Payload.open(raf.channel)
+            val pt = p.partitions[0]
+            assertTrue(pt.isIncremental); assertTrue(pt.canExtract)
+            RandomAccessFile(o, "r").use { oc -> RandomAccessFile(r, "rw").use { rc -> p.extract(pt, rc.channel, oc.channel); assertEquals(true, p.verify(pt, rc.channel)) } }
+            assertArrayEquals(new, r.readBytes())
+            // 舊版不對要擋下
+            val bad = File.createTempFile("bad", ".img"); bad.writeBytes(ByteArray(old.size))
+            var failed = false
+            try { RandomAccessFile(bad, "r").use { oc -> RandomAccessFile(r, "rw").use { rc -> p.extract(pt, rc.channel, oc.channel) } } } catch (e: java.io.IOException) { failed = true }
+            assertTrue(failed)
+        }
+    }
 }

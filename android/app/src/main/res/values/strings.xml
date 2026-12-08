@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">刷機小幫手</string>
+    <string name="sc_usb">用 USB 連接</string>
+    <string name="sc_usb_long">用 USB 線連接對方手機</string>
+    <string name="sc_search">自動搜尋</string>
+    <string name="sc_search_long">自動搜尋區網內的手機</string>
 </resources>
