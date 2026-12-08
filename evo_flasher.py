@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.27"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.28"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -512,6 +512,24 @@ def find_helper_jar():
         if os.path.isfile(p):
             return p
     return None
+
+
+def parse_app_icons(text):
+    """解析 AppIcons 輸出 → {套件名稱: (版本代碼, PNG Base64)}"""
+    icons, started = {}, False
+    for line in text.splitlines():
+        if line.startswith("FLASHER_ICONS"):
+            started = True
+            continue
+        if line.startswith("FLASHER_END"):
+            break
+        f = line.rstrip("\r").split("\t")
+        if started and len(f) == 3 and f[2]:
+            try:
+                icons[f[0]] = (int(f[1]), f[2])
+            except ValueError:
+                pass
+    return icons
 
 
 def parse_app_lister(text):
@@ -2645,9 +2663,27 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.wifi_section = wf
         self.make_collapsible(wf, wf_h, "wifi")
 
+        # 進階工具
+        ad = ctk.CTkFrame(box)
+        ad.grid(row=6, column=0, padx=8, pady=4, sticky="ew")
+        ad.grid_columnconfigure((0, 1), weight=1, uniform="a")
+        ad_h = self.section_label(ad, T("🧪 進階工具"), 0, columnspan=2)
+        self._btn(ad, T("🔍 驗證分割區（比對鏡像）"), self.verify_partition, "#0EA5E9", "#0284C7", 1, 0,
+                  tip=T("刷完開機後，比對手機上的分割區跟電腦上的鏡像是否完全相同，確認真的寫進去了（需 Root）"))
+        self._btn(ad, T("📤 從 OTA 提取鏡像（含增量包）"), self.extract_ota, "#9333EA", "#7E22CE", 1, 1,
+                  tip=T("從 OTA 更新包或 payload.bin 提取 boot 等鏡像；增量包需要提供更新前的舊版鏡像，完成後自動用 SHA-256 驗證"))
+        self._btn(ad, T("🗄 備份 App 資料"), lambda: self.backup_app_data(), "#0D9488", "#0F766E", 2, 0,
+                  tip=T("把「App 管理」選取的 App 資料打包存到電腦（需 Root），換機或刷機後可以還原"))
+        self._btn(ad, T("♻️ 還原 App 資料"), self.restore_app_data, "#F59E0B", "#D97706", 2, 1,
+                  tip=T("把之前備份的 App 資料寫回手機（需 Root，App 要先安裝好）"))
+        self._btn(ad, T("📱 多支手機同時操作"), self.open_multi_device, "#2563EB", "#1D4ED8", 3, 0, colspan=2,
+                  tip=T("同時接多支手機時，勾選後一起安裝 APK、刷入同一個鏡像或重開機"))
+        ctk.CTkFrame(ad, fg_color="transparent", height=4).grid(row=4, column=0)
+        self.make_collapsible(ad, ad_h, "advanced")
+
         # USB 驅動（平常用不到，預設收起）
         dv = ctk.CTkFrame(box)
-        dv.grid(row=6, column=0, padx=8, pady=4, sticky="ew")
+        dv.grid(row=7, column=0, padx=8, pady=4, sticky="ew")
         dv.grid_columnconfigure((0, 1), weight=1, uniform="d")
         dv_h = self.section_label(dv, T("🔌 USB 驅動（偵測不到手機時才需要）"), 0, columnspan=2)
         self._btn(dv, T("🔌 檢查 / 安裝 USB 驅動（偵測不到手機時）"), self.check_usb_driver, "#7C3AED", None, 1, 0, colspan=2, tip=T("檢查 Windows 是否缺少手機的 USB 驅動，缺的話協助下載安裝"))
@@ -2658,7 +2694,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         # Bootloader 解鎖（危險操作，預設收起，標題用紅字）
         ul = ctk.CTkFrame(box)
-        ul.grid(row=7, column=0, padx=8, pady=4, sticky="ew")
+        ul.grid(row=8, column=0, padx=8, pady=4, sticky="ew")
         ul.grid_columnconfigure((0, 1), weight=1, uniform="u")
         ul_h = self.section_label(ul, T("🔓 Bootloader 解鎖（會清除手機所有資料）"), 0, columnspan=2)
         ul_h.configure(text_color="#EF4444")
@@ -2667,6 +2703,233 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._btn(ul, T("🟠 小米 / Redmi / POCO 解鎖助手"), self.show_xiaomi_assistant, "#EA580C", "#C2410C", 2, 0, colspan=2, tip=T("小米 / Redmi / POCO 官方解鎖流程的步驟說明與工具"))
         ctk.CTkFrame(ul, fg_color="transparent", height=4).grid(row=3, column=0)
         self.make_collapsible(ul, ul_h, "unlock", default_open=False)
+
+    # ------------------------------------------------------------------ 進階工具
+    def _partition_path(self, part):
+        """找出分割區的區塊裝置路徑（含目前槽位）；需要 Root"""
+        suffix = (self.run_capture(self.adb("shell", "getprop", "ro.boot.slot_suffix"), timeout=15).stdout or "").strip()
+        names = [part] if part.endswith(("_a", "_b")) else [part + suffix, part] if suffix else [part]
+        for n in names:
+            for d in ("/dev/block/by-name", "/dev/block/bootdevice/by-name"):
+                p = f"{d}/{n}"
+                out = (self.run_capture(self.adb("shell", f"su -c 'ls {p}'"), timeout=15).stdout or "").strip()
+                if out == p:
+                    return p
+        return None
+
+    def has_root(self):
+        out = self.run_capture(self.adb("shell", "su -c id"), timeout=20).stdout or ""
+        return "uid=0" in out
+
+    def verify_partition(self):
+        """刷完後比對：手機上分割區的內容跟電腦上的鏡像是否一模一樣（需開機進系統並 Root）"""
+        if not self.require_mode(("adb",), T("驗證分割區")):
+            return
+        path = filedialog.askopenfilename(title=T("選擇要比對的鏡像（剛刷進去的 .img）"), initialdir=get_exe_dir(),
+                                          filetypes=[("Image", "*.img"), ("All", "*.*")])
+        if not path:
+            return
+        guess = re.sub(r"(_patched.*|-patched.*|magisk_patched.*)$", "", os.path.splitext(os.path.basename(path))[0])
+        guess = "boot" if guess.startswith("magisk") else guess
+        part = (ask_text(self, T("驗證分割區"), T("要比對哪個分割區？（例如 boot、init_boot，會自動加上目前槽位）"), guess) or "").strip()
+        if not part:
+            return
+
+        def task():
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 🔍 驗證分割區 {p} ===", p=part))
+                    with open(path, "rb") as f:
+                        if f.read(4) == b"\x3a\xff\x26\xed":
+                            self.tlog(T("⚠️ 這是 sparse 格式的鏡像，內容跟分割區上的不會逐位元相同，無法用這個方式比對"))
+                            return
+                    if not self.has_root():
+                        self.tlog(T("❌ 需要 Root：請在 Magisk／KernelSU 允許「Shell」的 Root 請求"))
+                        return
+                    dev = self._partition_path(part)
+                    if not dev:
+                        self.tlog(T("❌ 手機上找不到 {p} 分割區", p=part))
+                        return
+                    size = os.path.getsize(path)
+                    self.tprogress(10, T("驗證分割區"))
+                    local = file_sha256(path)
+                    out = self.run_capture(self.adb("shell", f"su -c 'head -c {size} {dev} | sha256sum'"), timeout=600).stdout or ""
+                    remote = (out.split() or [""])[0].lower()
+                    self.tlog(T("電腦上的鏡像：{h}", h=local))
+                    self.tlog(T("手機上 {d}：{h}", d=dev, h=remote or "?"))
+                    if remote == local:
+                        self.tprogress(100, T("✅ 驗證通過"))
+                        self.tlog(T("✅ 完全相同：{p} 已正確寫入", p=os.path.basename(path)))
+                    else:
+                        self.tprogress(100, T("❌ 驗證失敗"))
+                        self.tlog(T("❌ 不相同：手機上的 {d} 跟這個鏡像內容不一樣（可能刷到另一個槽位、刷入失敗，或手機已被修改）", d=dev))
+            except Exception as e:
+                self.tlog(T("❌ 驗證失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ---- App 資料備份／還原（需 Root）
+    def backup_app_data(self, pkgs=None):
+        pkgs = pkgs or self.selected_packages()
+        if not pkgs:
+            messagebox.showinfo(T("備份 App 資料"), T("請先在「App 管理」清單選取 App（可按住 Ctrl / Shift 多選）。"))
+            return
+        if not self.require_mode(("adb",), T("備份 App 資料")):
+            return
+        folder = os.path.join(get_exe_dir(), "app_data_backups")
+        os.makedirs(folder, exist_ok=True)
+
+        def task():
+            with self.busy():
+                if not self.has_root():
+                    self.tlog(T("❌ 備份 App 資料需要 Root：請在 Magisk／KernelSU 允許「Shell」的 Root 請求"))
+                    return
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                ok = 0
+                for i, pkg in enumerate(pkgs):
+                    self.tprogress(int(i * 100 / len(pkgs)), T("備份 App 資料"))
+                    dest = os.path.join(folder, f"{pkg}_{stamp}.tar.gz")
+                    self.run_capture(self.adb("shell", "am", "force-stop", pkg), timeout=20)
+                    dirs = f"/data/data/{pkg} /data/user_de/0/{pkg} /sdcard/Android/data/{pkg}"
+                    cmd = (f"cd / && L=; for d in {dirs}; do [ -d $d ] && L=\"$L ${{d#/}}\"; done; "
+                           f"[ -n \"$L\" ] && tar -czf - --exclude=*/cache --exclude=*/code_cache $L 2>/dev/null")
+                    try:
+                        with open(dest, "wb") as out:
+                            r = subprocess.run(self.adb("exec-out", f"su -c '{cmd}'"), stdout=out, stderr=subprocess.PIPE,
+                                               timeout=1800, **self.popen_kwargs())
+                        sz = os.path.getsize(dest)
+                        if sz < 100:
+                            os.remove(dest)
+                            self.tlog(T("❌ {p}：沒有讀到資料（{e}）", p=self.app_display_name(pkg), e=(r.stderr or b"").decode("utf-8", "replace").strip()))
+                            continue
+                        ok += 1
+                        self.tlog(T("✅ {p} → {f}（{s}）", p=self.app_display_name(pkg), f=os.path.basename(dest), s=human_size(sz)))
+                    except Exception as e:
+                        self.tlog(T("❌ {p}：{e}", p=self.app_display_name(pkg), e=e))
+                self.tprogress(100, T("✅ 備份完成"))
+                self.tlog(T("🗄 App 資料備份完成：成功 {o} / 共 {n}，資料夾：{f}", o=ok, n=len(pkgs), f=folder))
+                self.tlog(T("💡 還原前要先裝好同一個 App（可用「💾 備份所選 APK」一起備份 APK）"))
+                if ok:
+                    open_path(folder)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def restore_app_data(self):
+        if not self.require_mode(("adb",), T("還原 App 資料")):
+            return
+        files = filedialog.askopenfilenames(title=T("選擇 App 資料備份（.tar.gz）"),
+                                            initialdir=os.path.join(get_exe_dir(), "app_data_backups"),
+                                            filetypes=[(T("App 資料備份"), "*.tar.gz")])
+        if not files:
+            return
+        items = []
+        for f in files:
+            m = re.match(r"(.+?)_\d{8}_\d{6}\.tar\.gz$", os.path.basename(f))
+            if m:
+                items.append((m.group(1), f))
+        if not items:
+            messagebox.showwarning(T("還原 App 資料"), T("檔名看不出是哪個 App（應該是 套件名稱_日期_時間.tar.gz）"))
+            return
+        names = "\n".join(f"  • {self.app_display_name(p)}" for p, _f in items)
+        if not messagebox.askyesno(T("還原 App 資料"), T("即將用備份覆蓋以下 App 目前的資料：\n\n{n}\n\n確定要還原嗎？", n=names)):
+            return
+
+        def task():
+            with self.busy():
+                if not self.has_root():
+                    self.tlog(T("❌ 還原 App 資料需要 Root：請在 Magisk／KernelSU 允許「Shell」的 Root 請求"))
+                    return
+                ok = 0
+                for i, (pkg, f) in enumerate(items):
+                    self.tprogress(int(i * 100 / len(items)), T("還原 App 資料"))
+                    name = self.app_display_name(pkg)
+                    if "package:" not in (self.run_capture(self.adb("shell", "pm", "path", pkg), timeout=20).stdout or ""):
+                        self.tlog(T("⏭️ {p}：手機上沒有安裝這個 App，請先安裝再還原", p=name))
+                        continue
+                    remote = f"/data/local/tmp/flasher_restore_{pkg}.tar.gz"
+                    r = self.run_capture(self.adb("push", f, remote), timeout=1800)
+                    if r.returncode != 0:
+                        self.tlog(T("❌ {p}：推送失敗 {e}", p=name, e=self.proc_output(r)))
+                        continue
+                    script = (f"am force-stop {pkg}; tar -xzf {remote} -C / && "
+                              f"u=$(stat -c %u /data/data/{pkg}) && chown -R $u:$u /data/data/{pkg} && "
+                              f"( [ -d /data/user_de/0/{pkg} ] && chown -R $u:$u /data/user_de/0/{pkg}; true ) && "
+                              f"restorecon -RF /data/data/{pkg} /data/user_de/0/{pkg} 2>/dev/null; rm -f {remote}; echo FLASHER_OK")
+                    out = self.run_capture(self.adb("shell", f"su -c '{script}'"), timeout=600).stdout or ""
+                    if "FLASHER_OK" in out:
+                        ok += 1
+                        self.tlog(T("✅ 已還原 {p}", p=name))
+                    else:
+                        self.tlog(T("❌ 還原 {p} 失敗：{e}", p=name, e=out.strip()[-300:]))
+                self.tprogress(100, T("✅ 還原完成"))
+                self.tlog(T("♻️ App 資料還原完成：成功 {o} / 共 {n}", o=ok, n=len(items)))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ---- 從 OTA（含增量包）提取鏡像
+    def extract_ota(self):
+        path = filedialog.askopenfilename(title=T("選擇 OTA 更新包（.zip）或 payload.bin"), initialdir=get_exe_dir(),
+                                          filetypes=[("OTA / payload", "*.zip *.bin"), ("All", "*.*")])
+        if not path:
+            return
+        try:
+            f, base, length = open_payload(path)
+            with f:
+                pl = parse_payload(f, base, length)
+        except Exception as e:
+            messagebox.showerror(T("從 OTA 提取鏡像"), str(e))
+            return
+        parts = pl["parts"]
+        opts = []
+        for p in parts:
+            tag = T("增量") if p["incremental"] else T("完整")
+            if p["unsupported"]:
+                tag += " ⚠️ " + T("不支援：{k}", k="、".join(p["unsupported"]))
+            opts.append((p["name"], f"{human_size(p['size'])} · {tag}"))
+        idx = self._ask_choice(T("從 OTA 提取鏡像"), T("要提取哪個分割區？（增量包需要提供更新前的舊版鏡像）"), opts)
+        if idx is None:
+            return
+        part = parts[idx]
+        if part["unsupported"]:
+            messagebox.showwarning(T("從 OTA 提取鏡像"), T("{p} 用到目前不支援的增量格式：{k}", p=part["name"], k="、".join(part["unsupported"])))
+            return
+        old = None
+        if part["incremental"]:
+            messagebox.showinfo(T("從 OTA 提取鏡像"), T("{p} 是增量更新：接下來請選擇「更新前」手機上的 {p}.img（例如之前備份的，或舊版完整包提取的）。", p=part["name"]))
+            old = filedialog.askopenfilename(title=T("選擇更新前的 {p}.img", p=part["name"]), initialdir=os.path.join(get_exe_dir(), "backups"),
+                                             filetypes=[("Image", "*.img"), ("All", "*.*")])
+            if not old:
+                return
+        folder = os.path.join(get_exe_dir(), "extracted")
+        os.makedirs(folder, exist_ok=True)
+        out = os.path.join(folder, f"{part['name']}.img")
+
+        def task():
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 📤 從 OTA 提取 {p} ===", p=part["name"]))
+                    tr = ProgressTracker(part["size"] or 1)
+
+                    def prog(done, total):
+                        tr.update(done)
+                        self.tprogress(int(done * 100 / max(total, 1)), T("提取 {p}", p=part["name"]), tr)
+
+                    payload_extract(path, part["name"], out, old, prog)
+                    tr.finish()
+                    self.tprogress(100, T("✅ 提取完成"), tr)
+                    self.tlog(T("✅ {p}.img 已提取並通過 SHA-256 驗證：{f}", p=part["name"], f=out))
+                    if part["name"] in ("boot", "init_boot") and part["name"] in self.img_paths:
+                        self.ui(self.img_paths[part["name"]].set, out)
+                        self.tlog(T("📌 已填入「{p}」欄位", p=part["name"]))
+                    open_path(folder)
+            except Exception as e:
+                self.tlog(T("❌ 提取失敗：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # ---- 多支手機同時操作
+    def open_multi_device(self):
+        MultiDeviceWindow(self)
 
     def build_apps_tab(self, tab):
         tab.grid_rowconfigure(0, weight=0)
@@ -2707,9 +2970,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             ("cat", T("分類"), 90, "center"),
         ]
         self.app_tree = ttk.Treeview(
-            lf, columns=[c[0] for c in self.app_columns], show="headings",
+            lf, columns=[c[0] for c in self.app_columns], show="tree headings",
             selectmode="extended", style="Flasher.Treeview",
         )
+        self.app_tree.column("#0", width=self.icon_px() + 18, minwidth=self.icon_px() + 18, stretch=False, anchor="center")
         for key, title, width, anchor in self.app_columns:
             self.app_tree.heading(key, text=title, command=lambda k=key: self.sort_apps_by(k))
             self.app_tree.column(key, width=width, minwidth=50, anchor=anchor, stretch=key in ("label", "pkg"))
@@ -5785,6 +6049,71 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         win.lift()
         win.focus_force()
 
+    # ---- App 圖示（手機端小程式 flasher.AppIcons 產生，快取在 app_icons_cache.json）
+    def icon_px(self):
+        try:
+            scale = ctk.ScalingTracker.get_widget_scaling(self)
+        except Exception:
+            scale = 1.0
+        return max(16, int(24 * scale))
+
+    def _icon_cache_path(self):
+        return os.path.join(get_exe_dir(), "app_icons_cache.json")
+
+    def _icon_cache(self):
+        if not hasattr(self, "_icons_b64"):
+            try:
+                with open(self._icon_cache_path(), encoding="utf-8") as f:
+                    data = json.load(f)
+                self._icons_b64 = data if isinstance(data, dict) and data.get("px") == self.icon_px() else {"px": self.icon_px()}
+            except Exception:
+                self._icons_b64 = {"px": self.icon_px()}
+            self._icon_imgs = {}
+        return self._icons_b64
+
+    def _icon_image(self, pkg):
+        cache = self._icon_cache()
+        img = self._icon_imgs.get(pkg)
+        if img is None and isinstance(cache.get(pkg), list):
+            try:
+                img = tk.PhotoImage(master=self, data=cache[pkg][1])
+                self._icon_imgs[pkg] = img
+            except Exception:
+                cache.pop(pkg, None)
+        return img
+
+    def load_app_icons(self, apps):
+        """背景讀取缺少或已更新的 App 圖示，讀完逐列補上"""
+        cache = self._icon_cache()
+        need = [p for p, a in apps.items() if not (isinstance(cache.get(p), list) and cache[p][0] == a.get("code", 0))]
+        if not need or not find_helper_jar():
+            return
+        try:
+            args = [str(self.icon_px())] + (need if len(need) <= 150 else [])
+            r = self.run_capture(self.adb("shell", f"CLASSPATH={HELPER_REMOTE} app_process / flasher.AppIcons " + " ".join(args)),
+                                 timeout=240)
+            got = parse_app_icons(r.stdout or "")
+        except Exception:
+            return
+        if not got:
+            return
+        for p, (code, b64) in got.items():
+            cache[p] = [code, b64]
+            self._icon_imgs.pop(p, None)
+        try:
+            with open(self._icon_cache_path(), "w", encoding="utf-8") as f:
+                json.dump(cache, f)
+        except Exception:
+            pass
+
+        def apply():
+            for p in got:
+                if self.app_tree.exists(p):
+                    img = self._icon_image(p)
+                    if img:
+                        self.app_tree.item(p, image=img)
+        self.ui(apply)
+
     # ---- App 名稱快取（沒有手機端小程式時，至少顯示以前查過的名稱）
     def _label_cache_path(self):
         return os.path.join(get_exe_dir(), "app_names_cache.json")
@@ -5820,6 +6149,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     self._save_label_cache()
                 self.load_categories_from_phone()
                 self.ui(self._set_apps, apps)
+                self.load_app_icons(apps)
             except Exception as e:
                 self.tlog(T("❌ 讀取 App 清單失敗：{e}", e=e))
                 self.ui(lambda: self.app_count.configure(text=T("❌ 讀取 App 清單失敗：{e}", e=e)))
@@ -5916,8 +6246,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             if not a["enabled"]:
                 kind += T("・停用")
             cat = self.app_cat(a["pkg"])
+            img = self._icon_image(a["pkg"])
             self.app_tree.insert(
-                "", "end", iid=a["pkg"],
+                "", "end", iid=a["pkg"], **({"image": img} if img else {}),
                 tags=(cat_color_tag(cat),) if (a["enabled"] and cat) else (() if a["enabled"] else ("disabled",)),
                 values=(a["label"], a["pkg"], a["version"] or "—", human_size(a["size"]), ms_date(a["installed"]), kind,
                         self.app_cat(a["pkg"]) or "—"),
@@ -6024,6 +6355,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             menu.add_command(label=T("    ✖ 清除分類"), command=lambda: self.set_categories(pkgs, ""))
         else:
             menu.add_command(label=T("（先在清單選取 App，才能設定分類）"), state="disabled")
+        if pkgs:
+            menu.add_separator()
+            menu.add_command(label=T("🗄 備份選取 App 的資料（需 Root）"), command=lambda: self.backup_app_data(pkgs))
+        menu.add_command(label=T("♻️ 還原 App 資料...（需 Root）"), command=self.restore_app_data)
         if len(pkgs) >= 2:
             menu.add_separator()
             menu.add_command(label=T("📂 把選取的 App 在手機桌面合併成資料夾"), command=lambda: self.merge_icons_to_folder(pkgs))
@@ -7229,6 +7564,372 @@ def install_split_package(app, path, flags=(), log=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ---------------------------------------------------------------------- payload.bin（含增量 OTA）
+class PayloadError(Exception):
+    pass
+
+
+PAYLOAD_OP_NAMES = {
+    0: "REPLACE", 1: "REPLACE_BZ", 2: "MOVE", 3: "BSDIFF", 4: "SOURCE_COPY", 5: "SOURCE_BSDIFF", 6: "ZERO",
+    7: "DISCARD", 8: "REPLACE_XZ", 9: "PUFFDIFF", 10: "BROTLI_BSDIFF", 11: "ZUCCHINI", 12: "LZ4DIFF_BSDIFF",
+    13: "LZ4DIFF_PUFFDIFF", 14: "REPLACE_ZSTD",
+}
+PAYLOAD_SUPPORTED_OPS = {0, 1, 4, 5, 6, 7, 8, 10}
+
+
+def _pb_fields(b):
+    """最簡單的 protobuf 解碼：逐一回傳 (欄位編號, 型別, 值)；型別 0 的值是整數，型別 2 是 bytes"""
+    i, n = 0, len(b)
+
+    def varint():
+        nonlocal i
+        r = s = 0
+        while True:
+            if i >= n:
+                raise PayloadError(T("payload.bin 的 manifest 損壞"))
+            x = b[i]
+            i += 1
+            r |= (x & 0x7F) << s
+            if x < 0x80:
+                return r
+            s += 7
+
+    while i < n:
+        tag = varint()
+        f, t = tag >> 3, tag & 7
+        if t == 0:
+            yield f, t, varint()
+        elif t == 2:
+            ln = varint()
+            yield f, t, b[i:i + ln]
+            i += ln
+        elif t == 1:
+            i += 8
+        elif t == 5:
+            i += 4
+        else:
+            raise PayloadError(T("payload.bin 的 manifest 損壞"))
+
+
+def _pb_part_info(b):
+    size, digest = 0, b""
+    for f, t, v in _pb_fields(b):
+        if f == 1 and t == 0:
+            size = v
+        elif f == 2 and t == 2:
+            digest = bytes(v)
+    return size, digest
+
+
+def _pb_extent(b):
+    s = n = 0
+    for f, t, v in _pb_fields(b):
+        if f == 1 and t == 0:
+            s = v
+        elif f == 2 and t == 0:
+            n = v
+    return s, n
+
+
+def _pb_op(b):
+    op = {"type": 0, "off": 0, "len": 0, "src": [], "dst": [], "src_len": 0, "dst_len": 0}
+    for f, t, v in _pb_fields(b):
+        if t == 0 and f in (1, 2, 3, 5, 7):
+            op[{1: "type", 2: "off", 3: "len", 5: "src_len", 7: "dst_len"}[f]] = v
+        elif t == 2 and f == 4:
+            op["src"].append(_pb_extent(v))
+        elif t == 2 and f == 6:
+            op["dst"].append(_pb_extent(v))
+    return op
+
+
+def open_payload(path):
+    """開啟 ROM zip（內含 payload.bin）或 payload.bin；回傳 (檔案物件, payload 起點, payload 大小)"""
+    f = open(path, "rb")
+    try:
+        if f.read(4) == b"CrAU":
+            return f, 0, os.path.getsize(path)
+        try:
+            zf = zipfile.ZipFile(f)
+            info = zf.getinfo("payload.bin")
+        except (zipfile.BadZipFile, KeyError):
+            raise PayloadError(T("不是 ROM zip，也找不到 payload.bin（非 A/B 機型的 ROM 沒有 payload.bin）"))
+        if info.compress_type != zipfile.ZIP_STORED:
+            raise PayloadError(T("payload.bin 被壓縮過，無法直接讀取"))
+        f.seek(info.header_offset)
+        hdr = f.read(30)
+        start = info.header_offset + 30 + int.from_bytes(hdr[26:28], "little") + int.from_bytes(hdr[28:30], "little")
+        return f, start, info.file_size
+    except Exception:
+        f.close()
+        raise
+
+
+def parse_payload(f, base, length):
+    """讀 payload 的 manifest，回傳 {"block": 區塊大小, "data": 資料起點, "parts": [...]}"""
+    f.seek(base)
+    head = f.read(24)
+    if head[:4] != b"CrAU":
+        raise PayloadError(T("不是 payload.bin（開頭不是 CrAU）"))
+    ver = int.from_bytes(head[4:12], "big")
+    msize = int.from_bytes(head[12:20], "big")
+    sig = int.from_bytes(head[20:24], "big") if ver >= 2 else 0
+    hsize = 24 if ver >= 2 else 20
+    if msize <= 0 or hsize + msize > length:
+        raise PayloadError(T("payload.bin 的 manifest 大小不正確，檔案可能損壞"))
+    f.seek(base + hsize)
+    manifest = f.read(msize)
+    res = {"block": 4096, "data": base + hsize + msize + sig, "parts": []}
+    for fld, t, v in _pb_fields(manifest):
+        if fld == 3 and t == 0:
+            res["block"] = v
+        elif fld == 13 and t == 2:
+            part = {"name": "", "size": 0, "hash": b"", "old_size": 0, "old_hash": b"", "ops": []}
+            for g, u, w in _pb_fields(v):
+                if g == 1 and u == 2:
+                    part["name"] = bytes(w).decode("utf-8", "replace")
+                elif g == 6 and u == 2:
+                    part["old_size"], part["old_hash"] = _pb_part_info(w)
+                elif g == 7 and u == 2:
+                    part["size"], part["hash"] = _pb_part_info(w)
+                elif g == 8 and u == 2:
+                    part["ops"].append(_pb_op(w))
+            part["incremental"] = any(o["type"] in (2, 3, 4, 5, 9, 10, 11, 12, 13) for o in part["ops"])
+            part["unsupported"] = sorted({PAYLOAD_OP_NAMES.get(o["type"], str(o["type"]))
+                                          for o in part["ops"] if o["type"] not in PAYLOAD_SUPPORTED_OPS})
+            res["parts"].append(part)
+    return res
+
+
+def _offtin(b):
+    x = int.from_bytes(b[:8], "little")
+    return -(x & 0x7FFFFFFFFFFFFFFF) if x & (1 << 63) else x
+
+
+_M7F = {}
+
+
+def add_bytes(a, b):
+    """兩段等長 bytes 逐位元組相加（mod 256），用大整數一次算完，不用逐位元組迴圈"""
+    n = len(a)
+    if n == 0:
+        return b""
+    if n not in _M7F:
+        _M7F[n] = (int.from_bytes(b"\x7f" * n, "little"), int.from_bytes(b"\x80" * n, "little"))
+    m7, m8 = _M7F[n]
+    x, y = int.from_bytes(a, "little"), int.from_bytes(b, "little")
+    return (((x & m7) + (y & m7)) ^ ((x ^ y) & m8)).to_bytes(n, "little")
+
+
+def _bs_stream(kind, data):
+    if kind == 0:
+        return data
+    if kind == 1:
+        import bz2
+        return bz2.decompress(data)
+    if kind == 2:
+        try:
+            import brotli
+        except ImportError:
+            raise PayloadError(T("這個增量包用 Brotli 壓縮，缺少 brotli 模組"))
+        return brotli.decompress(data)
+    raise PayloadError(T("不支援的 bsdiff 壓縮方式 {k}", k=kind))
+
+
+def bspatch(old, patch):
+    """套用 bsdiff 修補檔（BSDIFF40 或 Android 的 BSDF2）"""
+    if patch[:8] == b"BSDIFF40":
+        kinds, hdr = (1, 1, 1), 8
+    elif patch[:5] == b"BSDF2":
+        kinds, hdr = (patch[5], patch[6], patch[7]), 8
+    else:
+        raise PayloadError(T("不是 bsdiff 修補檔"))
+    clen, dlen, nsize = _offtin(patch[hdr:hdr + 8]), _offtin(patch[hdr + 8:hdr + 16]), _offtin(patch[hdr + 16:hdr + 24])
+    p = hdr + 24
+    ctrl = _bs_stream(kinds[0], patch[p:p + clen])
+    diff = _bs_stream(kinds[1], patch[p + clen:p + clen + dlen])
+    extra = _bs_stream(kinds[2], patch[p + clen + dlen:])
+    new = bytearray()
+    oldpos = ci = di = ei = 0
+    olen = len(old)
+    while len(new) < nsize:
+        x, y, z = _offtin(ctrl[ci:ci + 8]), _offtin(ctrl[ci + 8:ci + 16]), _offtin(ctrl[ci + 16:ci + 24])
+        ci += 24
+        if x < 0 or y < 0 or len(new) + x + y > nsize:
+            raise PayloadError(T("bsdiff 修補檔損壞"))
+        if x:
+            pre = max(0, min(x, -oldpos))
+            lo, hi = max(oldpos, 0), min(oldpos + x, olen)
+            mid = old[lo:hi] if hi > lo else b""
+            src = b"\x00" * pre + mid + b"\x00" * (x - pre - len(mid))
+            new += add_bytes(diff[di:di + x], src)
+            di += x
+        new += extra[ei:ei + y]
+        ei += y
+        oldpos += x + z
+    return bytes(new)
+
+
+def payload_extract(path, part_name, out_path, old_path=None, progress=None):
+    """從 payload 提取分割區；增量包要提供舊版鏡像（old_path）。完成後用 manifest 的 SHA-256 驗證。"""
+    f, base, length = open_payload(path)
+    try:
+        pl = parse_payload(f, base, length)
+        part = next((p for p in pl["parts"] if p["name"] == part_name), None)
+        if part is None:
+            raise PayloadError(T("payload 裡沒有 {p}", p=part_name))
+        if part["unsupported"]:
+            raise PayloadError(T("{p} 用到目前不支援的增量格式：{k}", p=part_name, k="、".join(part["unsupported"])))
+        bs = pl["block"]
+        old = None
+        if part["incremental"]:
+            if not old_path:
+                raise PayloadError(T("{p} 是增量更新，需要目前手機上的舊版 {p}.img", p=part_name))
+            with open(old_path, "rb") as of:
+                old = of.read(part["old_size"]) if part["old_size"] else of.read()
+            if part["old_hash"] and hashlib.sha256(old).digest() != part["old_hash"]:
+                raise PayloadError(T("舊版 {p}.img 跟這個增量包要求的版本不同（SHA-256 不符），請改用更新前手機上的 {p}", p=part_name))
+        total = sum(n for o in part["ops"] for _s, n in o["dst"]) * bs
+        done = 0
+        with open(out_path, "wb") as out:
+            for op in part["ops"]:
+                t = op["type"]
+                dst_bytes = sum(n for _s, n in op["dst"]) * bs
+                if t in (6, 7):
+                    data = b"\x00" * dst_bytes
+                elif t == 4:
+                    data = b"".join(old[s * bs:(s + n) * bs] for s, n in op["src"])
+                else:
+                    f.seek(pl["data"] + op["off"])
+                    blob = f.read(op["len"])
+                    if len(blob) != op["len"]:
+                        raise PayloadError(T("payload.bin 不完整"))
+                    if t == 0:
+                        data = blob
+                    elif t == 1:
+                        import bz2
+                        data = bz2.decompress(blob)
+                    elif t == 8:
+                        import lzma
+                        data = lzma.decompress(blob)
+                    else:  # 5 / 10：bsdiff
+                        src = b"".join(old[s * bs:(s + n) * bs] for s, n in op["src"])
+                        if op["src_len"]:
+                            src = src[:op["src_len"]]
+                        data = bspatch(src, blob)
+                pos = 0
+                for s, n in op["dst"]:
+                    chunk = data[pos:pos + n * bs]
+                    out.seek(s * bs)
+                    out.write(chunk)
+                    pos += n * bs
+                done += dst_bytes
+                if progress:
+                    progress(done, total)
+            if part["size"]:
+                out.truncate(part["size"])
+        if part["hash"]:
+            if file_sha256(out_path) != part["hash"].hex():
+                raise PayloadError(T("提取出的 {p}.img 驗證失敗（SHA-256 不符）", p=part_name))
+        return part
+    finally:
+        f.close()
+
+
+# ---------------------------------------------------------------------- 安裝包資訊（安裝前顯示 App 名稱與版本）
+def _axml_manifest(data):
+    """讀 APK 裡二進位格式的 AndroidManifest.xml，取出 package、versionName、versionCode、label（文字才有）"""
+    import struct
+    res = {}
+    if len(data) < 8 or struct.unpack_from("<H", data, 0)[0] != 0x0003:
+        return res
+    strings = []
+    pos = 8
+    first = True
+    while pos + 8 <= len(data):
+        ctype, hsize, csize = struct.unpack_from("<HHI", data, pos)
+        if csize < 8:
+            break
+        if ctype == 0x0001:  # 字串池
+            count, _sty, flags, sstart = struct.unpack_from("<IIII", data, pos + 8)
+            utf8 = flags & 0x100
+            offs = struct.unpack_from(f"<{count}I", data, pos + 28)
+            base = pos + sstart
+            for o in offs:
+                p = base + o
+                try:
+                    if utf8:
+                        n = data[p]
+                        p += 2 if n & 0x80 else 1
+                        n2 = data[p]
+                        if n2 & 0x80:
+                            n2 = ((n2 & 0x7F) << 8) | data[p + 1]
+                            p += 2
+                        else:
+                            p += 1
+                        strings.append(data[p:p + n2].decode("utf-8", "replace"))
+                    else:
+                        n = struct.unpack_from("<H", data, p)[0]
+                        p += 2
+                        if n & 0x8000:
+                            n = ((n & 0x7FFF) << 16) | struct.unpack_from("<H", data, p)[0]
+                            p += 2
+                        strings.append(data[p:p + n * 2].decode("utf-16-le", "replace"))
+                except Exception:
+                    strings.append("")
+        elif ctype == 0x0102:  # 元素開始
+            name_i = struct.unpack_from("<i", data, pos + 20)[0]
+            tag = strings[name_i] if 0 <= name_i < len(strings) else ""
+            astart, asize, acount = struct.unpack_from("<HHH", data, pos + 24)
+            ap = pos + 16 + astart
+            for k in range(acount):
+                a = ap + k * asize
+                _ns, an, raw, _sz, _r0, dtype, dval = struct.unpack_from("<iiiHBBi", data, a)
+                key = strings[an] if 0 <= an < len(strings) else ""
+                if dtype == 0x03:
+                    val = strings[dval] if 0 <= dval < len(strings) else ""
+                elif raw >= 0 and raw < len(strings):
+                    val = strings[raw]
+                else:
+                    val = dval
+                if tag == "manifest" and key in ("package", "versionName", "versionCode"):
+                    res[key] = val
+                if tag == "application" and key == "label" and isinstance(val, str):
+                    res["label"] = val
+            if tag == "application":
+                break
+        if first:
+            first = False
+        pos += csize
+    return res
+
+
+def package_info(path):
+    """APK／XAPK／APKS 的套件名稱、版本、名稱；讀不到回傳空 dict"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            if "manifest.json" in names:  # XAPK
+                m = json.loads(z.read("manifest.json").decode("utf-8", "replace"))
+                return {"package": m.get("package_name", ""), "versionName": m.get("version_name", ""),
+                        "versionCode": m.get("version_code", ""), "label": m.get("name", "")}
+            for meta in ("meta.sai_v2.json", "meta.sai_v1.json", "info.json"):  # APKS（SAI）／APKM
+                if meta in names:
+                    m = json.loads(z.read(meta).decode("utf-8", "replace"))
+                    return {"package": m.get("package", m.get("pname", "")), "versionName": m.get("version_name", m.get("versionName", m.get("release_version", ""))),
+                            "versionCode": m.get("version_code", m.get("versionCode", "")), "label": m.get("label", m.get("app_name", ""))}
+            if "AndroidManifest.xml" in names:
+                return _axml_manifest(z.read("AndroidManifest.xml"))
+            base = next((n for n in names if n.lower() in ("base.apk",) or n.lower().endswith("/base.apk")), None)
+            if base:
+                import io as _io
+                with zipfile.ZipFile(_io.BytesIO(z.read(base))) as b:
+                    return _axml_manifest(b.read("AndroidManifest.xml"))
+    except Exception:
+        pass
+    return {}
+
+
 def pick_release_apks(assets):
     """從 GitHub release 的檔案中挑出可安裝的 APK（排除 debug / stub），release 版優先"""
     apks = [a for a in assets if a.get("name", "").lower().endswith(".apk")]
@@ -7452,6 +8153,9 @@ class ApkQueueWindow(ctk.CTkToplevel):
         ctk.CTkButton(bar, text=T("📁 加入資料夾"), width=110, command=self.pick_folder).pack(side="left", padx=6)
         ctk.CTkButton(bar, text=T("🧹 清空清單"), width=100, command=self.clear,
                       fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER).pack(side="left")
+        self.btn_retry = ctk.CTkButton(bar, text=T("🔁 重試失敗的"), width=110, command=self.retry_failed,
+                                       fg_color="#F59E0B", hover_color="#D97706")
+        self.btn_retry.pack(side="left", padx=6)
         self.count_label = ctk.CTkLabel(bar, text="", text_color=C_MUTED)
         self.count_label.pack(side="right")
 
@@ -7550,8 +8254,50 @@ class ApkQueueWindow(ctk.CTkToplevel):
             if key in have:
                 continue
             have.add(key)
-            self.items.append({"path": p, "size": os.path.getsize(p), "status": "wait"})
+            self.items.append({"path": p, "size": os.path.getsize(p), "status": "wait", "meta": package_info(p)})
         self.rebuild()
+        threading.Thread(target=self.check_installed_versions, daemon=True).start()
+
+    def check_installed_versions(self):
+        """查手機上已安裝的版本，標示「新安裝／升級／同版本／降版」"""
+        app = self.app
+        if app.dev_mode != "adb":
+            return
+        for it in list(self.items):
+            pkg = (it.get("meta") or {}).get("package")
+            if not pkg or "phone_ver" in it:
+                continue
+            try:
+                out = app.run_capture(app.adb("shell", "dumpsys", "package", pkg), timeout=20).stdout or ""
+            except Exception:
+                continue
+            m = re.search(r"versionName=(\S+)", out)
+            c = re.search(r"versionCode=(\d+)", out)
+            it["phone_ver"] = (m.group(1) if m else "", int(c.group(1)) if c else 0) if "Package [" in out else None
+        app.ui(self.rebuild)
+
+    def describe(self, it):
+        """清單第二行：App 名稱、版本，以及跟手機上已安裝版本的比較"""
+        meta = it.get("meta") or {}
+        if not meta.get("package"):
+            return ""
+        txt = (meta.get("label") or meta["package"]) + (f"  v{meta['versionName']}" if meta.get("versionName") else "")
+        if meta.get("label"):
+            txt += f"  ({meta['package']})"
+        pv = it.get("phone_ver", "?")
+        if pv is None:
+            txt += "  · " + T("新安裝")
+        elif pv != "?":
+            try:
+                new_code = int(meta.get("versionCode") or 0)
+            except (TypeError, ValueError):
+                new_code = 0
+            if new_code and pv[1]:
+                rel = T("升級") if new_code > pv[1] else T("同版本") if new_code == pv[1] else T("⚠️ 降版")
+            else:
+                rel = T("已安裝")
+            txt += "  · " + T("手機上 v{v}，{r}", v=pv[0] or "?", r=rel)
+        return txt
 
     def remove(self, item):
         if self.running:
@@ -7579,7 +8325,9 @@ class ApkQueueWindow(ctk.CTkToplevel):
         for r, it in enumerate(self.items):
             it["icon"] = ctk.CTkLabel(self.list_frame, text=self.ICONS[it["status"]], width=26)
             it["icon"].grid(row=r, column=0, padx=(2, 4), pady=2)
-            it["name"] = ctk.CTkLabel(self.list_frame, text=os.path.basename(it["path"]), anchor="w")
+            desc = self.describe(it)
+            it["name"] = ctk.CTkLabel(self.list_frame, text=os.path.basename(it["path"]) + (("\n" + desc) if desc else ""),
+                                      anchor="w", justify="left")
             it["name"].grid(row=r, column=1, sticky="ew", pady=2)
             it["info"] = ctk.CTkLabel(self.list_frame, text=f"{it['size'] / 1048576:.1f} MB", text_color=C_MUTED, width=170)
             it["info"].grid(row=r, column=2, padx=4)
@@ -7620,6 +8368,15 @@ class ApkQueueWindow(ctk.CTkToplevel):
         if self.opt_t.get():
             flags.append("-t")
         threading.Thread(target=self.worker, args=(flags,), daemon=True).start()
+
+    def retry_failed(self):
+        """只重新安裝失敗或被略過的項目（成功的不會重裝）"""
+        if self.running:
+            return
+        if not any(it["status"] in ("fail", "skip") for it in self.items):
+            messagebox.showinfo(T("批次安裝 APK"), T("沒有失敗的項目"), parent=self)
+            return
+        self.start()
 
     def stop(self):
         self.stop_flag = True
@@ -7755,6 +8512,204 @@ class ApkQueueWindow(ctk.CTkToplevel):
             if ok:
                 app.refresh_packages()
         app.ui(done)
+
+
+class _SerialApp:
+    """把主程式的 adb / fastboot 指令綁定到某一支手機（多裝置同時操作用）"""
+
+    def __init__(self, app, serial, log):
+        self.app, self.serial, self.tlog = app, serial, log
+
+    def adb(self, *args):
+        return [self.app.get_tool_cmd("adb"), "-s", self.serial, *args]
+
+    def fastboot(self, *args):
+        return [self.app.get_tool_cmd("fastboot"), "-s", self.serial, *args]
+
+    def run_capture(self, cmd, timeout=None):
+        return self.app.run_capture(cmd, timeout=timeout)
+
+    def proc_output(self, r):
+        return self.app.proc_output(r)
+
+
+class MultiDeviceWindow(ctk.CTkToplevel):
+    """同時操作多支手機：勾選裝置後一起安裝 APK、刷入同一個鏡像、重新開機（每支手機各自一條執行緒並行）"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(T("多支手機同時操作"))
+        self.geometry("760x520")
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.rows = {}  # serial -> {"var","mode","status"}
+        bar = ctk.CTkFrame(self, fg_color="transparent")
+        bar.grid(row=0, column=0, padx=12, pady=(12, 4), sticky="ew")
+        ctk.CTkButton(bar, text=T("🔄 重新偵測"), width=110, command=self.refresh).pack(side="left")
+        ctk.CTkButton(bar, text=T("☑️ 全選"), width=80, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=lambda: [r["var"].set(True) for r in self.rows.values()]).pack(side="left", padx=6)
+        self.hint = ctk.CTkLabel(bar, text="", text_color=C_MUTED)
+        self.hint.pack(side="left", padx=8)
+        self.list = ctk.CTkScrollableFrame(self)
+        self.list.grid(row=1, column=0, padx=12, pady=4, sticky="nsew")
+        self.list.grid_columnconfigure(2, weight=1)
+        act = ctk.CTkFrame(self, fg_color="transparent")
+        act.grid(row=2, column=0, padx=12, pady=(4, 12), sticky="ew")
+        act.grid_columnconfigure((0, 1, 2), weight=1, uniform="m")
+        ctk.CTkButton(act, text=T("📥 安裝 APK／XAPK 到勾選的手機"), command=self.install_apks,
+                      fg_color="#10B981", hover_color="#059669").grid(row=0, column=0, padx=4, sticky="ew")
+        ctk.CTkButton(act, text=T("⚡ 刷入鏡像到勾選的 Fastboot 手機"), command=self.flash_image,
+                      fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=1, padx=4, sticky="ew")
+        ctk.CTkButton(act, text=T("🔁 勾選的手機重開到系統"), command=self.reboot_all,
+                      fg_color="#475569", hover_color="#334155").grid(row=0, column=2, padx=4, sticky="ew")
+        self.after(100, self.refresh)
+        self.after(150, self.lift)
+
+    def refresh(self):
+        def task():
+            found = []
+            try:
+                out = self.app.run_capture([self.app.get_tool_cmd("adb"), "devices", "-l"], timeout=20).stdout or ""
+                for ln in out.splitlines()[1:]:
+                    f = ln.split()
+                    if len(f) >= 2 and f[1] in ("device", "recovery", "sideload", "unauthorized"):
+                        model = next((x.split(":", 1)[1] for x in f if x.startswith("model:")), "")
+                        found.append((f[0], f[1], model.replace("_", " ")))
+            except Exception:
+                pass
+            try:
+                out = self.app.run_capture([self.app.get_tool_cmd("fastboot"), "devices"], timeout=20).stdout or ""
+                for ln in out.splitlines():
+                    f = ln.split()
+                    if len(f) >= 2:
+                        found.append((f[0], "fastboot", ""))
+            except Exception:
+                pass
+            self.app.ui(self.show, found)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def show(self, found):
+        for w in self.list.winfo_children():
+            w.destroy()
+        old = {s: r["var"].get() for s, r in self.rows.items()}
+        self.rows = {}
+        if not found:
+            ctk.CTkLabel(self.list, text=T("沒有偵測到手機"), text_color=C_MUTED).grid(row=0, column=0, pady=30)
+        mode_txt = {"device": T("系統"), "recovery": "Recovery", "sideload": "Sideload", "fastboot": "Fastboot",
+                    "unauthorized": T("未授權")}
+        for i, (serial, mode, model) in enumerate(found):
+            var = ctk.BooleanVar(value=old.get(serial, True))
+            ctk.CTkCheckBox(self.list, text="", variable=var, width=24).grid(row=i, column=0, padx=4, pady=3)
+            ctk.CTkLabel(self.list, text=f"{model or serial}", anchor="w", width=170).grid(row=i, column=1, sticky="w")
+            ctk.CTkLabel(self.list, text=f"{serial} · {mode_txt.get(mode, mode)}", anchor="w", text_color=C_MUTED).grid(row=i, column=2, sticky="w")
+            st = ctk.CTkLabel(self.list, text="", anchor="e", width=220)
+            st.grid(row=i, column=3, padx=6, sticky="e")
+            self.rows[serial] = {"var": var, "mode": mode, "status": st, "model": model or serial}
+        self.hint.configure(text=T("偵測到 {n} 支", n=len(found)))
+
+    def _targets(self, modes):
+        t = [(s, r) for s, r in self.rows.items() if r["var"].get() and r["mode"] in modes]
+        if not t:
+            messagebox.showinfo(T("多支手機同時操作"), T("請先勾選符合模式的手機"), parent=self)
+        return t
+
+    def _status(self, row, text, color=None):
+        self.app.ui(lambda: row["status"].configure(text=text, text_color=color or C_MUTED))
+
+    def _run_parallel(self, targets, work, title):
+        app = self.app
+
+        def runner():
+            threads, results = [], {}
+            for serial, row in targets:
+                def one(serial=serial, row=row):
+                    log = lambda m, model=row["model"]: app.tlog(f"[{model}] {m}")
+                    try:
+                        results[serial] = work(_SerialApp(app, serial, log), row)
+                    except Exception as e:
+                        log(T("❌ {e}", e=e))
+                        self._status(row, T("❌ 失敗"), "#EF4444")
+                        results[serial] = False
+                th = threading.Thread(target=one, daemon=True)
+                th.start()
+                threads.append(th)
+            for th in threads:
+                th.join()
+            ok = sum(1 for v in results.values() if v)
+            app.tlog(T("📱 {t}：成功 {o} / 共 {n} 支", t=title, o=ok, n=len(targets)))
+
+        app.tlog(T("\n=== 📱 {t}（{n} 支手機同時進行）===", t=title, n=len(targets)))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def install_apks(self):
+        targets = self._targets(("device",))
+        if not targets:
+            return
+        files = filedialog.askopenfilenames(parent=self, title=T("選擇要安裝的 APK"), initialdir=get_exe_dir(),
+                                            filetypes=[("APK / XAPK / APKS", "*.apk *.xapk *.apks *.apkm")])
+        if not files:
+            return
+
+        def work(sa, row):
+            good = 0
+            for k, f in enumerate(files):
+                self._status(row, T("安裝中 {i}/{n}", i=k + 1, n=len(files)))
+                if is_split_package(f):
+                    ok, out = install_split_package(sa, f, log=sa.tlog)
+                else:
+                    r = sa.run_capture(sa.adb("install", "-r", f), timeout=900)
+                    out = sa.proc_output(r)
+                    ok = r.returncode == 0 and "Success" in out
+                sa.tlog(("✅ " if ok else "❌ ") + os.path.basename(f) + ("" if ok else "：" + (out or "").strip()[-200:]))
+                good += ok
+            self._status(row, T("✅ {o}/{n} 個", o=good, n=len(files)) if good == len(files) else T("⚠️ {o}/{n} 個", o=good, n=len(files)),
+                         "#10B981" if good == len(files) else "#F59E0B")
+            return good == len(files)
+
+        self._run_parallel(targets, work, T("安裝 APK"))
+
+    def flash_image(self):
+        targets = self._targets(("fastboot",))
+        if not targets:
+            return
+        path = filedialog.askopenfilename(parent=self, title=T("選擇要刷入的鏡像"), initialdir=get_exe_dir(),
+                                          filetypes=[("Image", "*.img"), ("All", "*.*")])
+        if not path:
+            return
+        guess = os.path.splitext(os.path.basename(path))[0]
+        part = (ask_text(self, T("刷入鏡像"), T("要刷到哪個分割區？"), guess) or "").strip()
+        if not part:
+            return
+        names = "\n".join(f"  • {r['model']}" for _s, r in targets)
+        if not messagebox.askyesno(T("刷入鏡像"), T("即將把 {f} 刷入以下 {n} 支手機的 {p}：\n\n{d}\n\n確定嗎？",
+                                                   f=os.path.basename(path), n=len(targets), p=part, d=names), parent=self):
+            return
+
+        def work(sa, row):
+            self._status(row, T("刷入中…"))
+            r = sa.run_capture(sa.fastboot("flash", part, path), timeout=1800)
+            out = sa.proc_output(r)
+            ok = r.returncode == 0 and "FAILED" not in (out or "")
+            sa.tlog(("✅ " if ok else "❌ ") + T("刷入 {p}", p=part) + ("" if ok else "：" + (out or "").strip()[-300:]))
+            self._status(row, T("✅ 完成") if ok else T("❌ 失敗"), "#10B981" if ok else "#EF4444")
+            return ok
+
+        self._run_parallel(targets, work, T("刷入 {p}", p=part))
+
+    def reboot_all(self):
+        targets = self._targets(("device", "recovery", "sideload", "fastboot"))
+        if not targets:
+            return
+
+        def work(sa, row):
+            cmd = sa.fastboot("reboot") if row["mode"] == "fastboot" else sa.adb("reboot")
+            r = sa.run_capture(cmd, timeout=60)
+            self._status(row, T("🔁 已重開"))
+            return r.returncode == 0
+
+        self._run_parallel(targets, work, T("重新開機"))
 
 
 class SideloadGuide(ctk.CTkToplevel):
@@ -8359,6 +9314,111 @@ EN = {
     "KernelSU Next Manager": "KernelSU Next Manager",
     "📦 {n}：{c} 個 APK{o}": "📦 {n}: {c} APK(s){o}",
     "➕ 加入 APK／XAPK": "➕ Add APK / XAPK",
+    "不支援的 bsdiff 壓縮方式 {k}": "Unsupported bsdiff compression {k}",
+    "🧪 進階工具": "🧪 Advanced tools",
+    "🔍 驗證分割區（比對鏡像）": "🔍 Verify partition (compare image)",
+    "📤 從 OTA 提取鏡像（含增量包）": "📤 Extract images from OTA (incl. incremental)",
+    "🗄 備份 App 資料": "🗄 Back up app data",
+    "♻️ 還原 App 資料": "♻️ Restore app data",
+    "📱 多支手機同時操作": "📱 Work on multiple phones",
+    "從 OTA 提取鏡像": "Extract images from OTA",
+    "要提取哪個分割區？（增量包需要提供更新前的舊版鏡像）": "Which partition? (incremental packages need the pre-update image)",
+    "不是 payload.bin（開頭不是 CrAU）": "Not a payload.bin (does not start with CrAU)",
+    "payload.bin 的 manifest 大小不正確，檔案可能損壞": "payload.bin manifest size is invalid; the file may be corrupt",
+    "多支手機同時操作": "Work on multiple phones",
+    "未授權": "Unauthorized",
+    "\n=== 📱 {t}（{n} 支手機同時進行）===": "\n=== 📱 {t} ({n} phones in parallel) ===",
+    "刷入 {p}": "Flash {p}",
+    "刷完開機後，比對手機上的分割區跟電腦上的鏡像是否完全相同，確認真的寫進去了（需 Root）": "After flashing and booting, check the partition on the phone is identical to the image on the PC (needs root)",
+    "從 OTA 更新包或 payload.bin 提取 boot 等鏡像；增量包需要提供更新前的舊版鏡像，完成後自動用 SHA-256 驗證": "Extract boot and other images from an OTA package or payload.bin; incremental packages need the pre-update image; verified with SHA-256",
+    "把「App 管理」選取的 App 資料打包存到電腦（需 Root），換機或刷機後可以還原": "Save the data of apps selected in App manager to the PC (needs root) to restore after flashing or switching phones",
+    "把之前備份的 App 資料寫回手機（需 Root，App 要先安裝好）": "Write backed-up app data back to the phone (needs root; install the app first)",
+    "同時接多支手機時，勾選後一起安裝 APK、刷入同一個鏡像或重開機": "With several phones connected, tick them to install APKs, flash the same image or reboot together",
+    "驗證分割區": "Verify partition",
+    "選擇要比對的鏡像（剛刷進去的 .img）": "Choose the image to compare (the .img you just flashed)",
+    "備份 App 資料": "Back up app data",
+    "請先在「App 管理」清單選取 App（可按住 Ctrl / Shift 多選）。": "Select apps in the App manager list first (Ctrl / Shift for multiple).",
+    "還原 App 資料": "Restore app data",
+    "選擇 App 資料備份（.tar.gz）": "Choose app data backups (.tar.gz)",
+    "檔名看不出是哪個 App（應該是 套件名稱_日期_時間.tar.gz）": "Can't tell the app from the file name (expected package_date_time.tar.gz)",
+    "即將用備份覆蓋以下 App 目前的資料：\n\n{n}\n\n確定要還原嗎？": "This will overwrite the current data of these apps:\n\n{n}\n\nRestore?",
+    "選擇 OTA 更新包（.zip）或 payload.bin": "Choose an OTA package (.zip) or payload.bin",
+    "增量": "Incremental",
+    "完整": "Full",
+    "{p} 用到目前不支援的增量格式：{k}": "{p} uses unsupported incremental operations: {k}",
+    "{p} 是增量更新：接下來請選擇「更新前」手機上的 {p}.img（例如之前備份的，或舊版完整包提取的）。": "{p} is an incremental update: next, choose the pre-update {p}.img from the phone (e.g. a backup, or extracted from the old full package).",
+    "♻️ 還原 App 資料...（需 Root）": "♻️ Restore app data... (root)",
+    "payload.bin 被壓縮過，無法直接讀取": "payload.bin is compressed and can't be read directly",
+    "不是 bsdiff 修補檔": "Not a bsdiff patch",
+    "bsdiff 修補檔損壞": "Corrupt bsdiff patch",
+    "payload 裡沒有 {p}": "{p} is not in the payload",
+    "🔁 重試失敗的": "🔁 Retry failed",
+    "新安裝": "new install",
+    "沒有失敗的項目": "No failed items",
+    "偵測到 {n} 支": "{n} found",
+    "請先勾選符合模式的手機": "Tick phones in the right mode first",
+    "📱 {t}：成功 {o} / 共 {n} 支": "📱 {t}: {o} of {n} phones succeeded",
+    "選擇要刷入的鏡像": "Choose the image to flash",
+    "即將把 {f} 刷入以下 {n} 支手機的 {p}：\n\n{d}\n\n確定嗎？": "Flash {f} to {p} on these {n} phones:\n\n{d}\n\nContinue?",
+    "刷入中…": "Flashing…",
+    "🔁 已重開": "🔁 Rebooted",
+    "🗄 App 資料備份完成：成功 {o} / 共 {n}，資料夾：{f}": "🗄 App data backup done: {o} of {n}, folder: {f}",
+    "💡 還原前要先裝好同一個 App（可用「💾 備份所選 APK」一起備份 APK）": "💡 Install the same app before restoring (use \"💾 Back up selected APKs\" to keep the APK too)",
+    "♻️ App 資料還原完成：成功 {o} / 共 {n}": "♻️ App data restore done: {o} of {n}",
+    "不支援：{k}": "unsupported: {k}",
+    "選擇更新前的 {p}.img": "Choose the pre-update {p}.img",
+    "🗄 備份選取 App 的資料（需 Root）": "🗄 Back up data of selected apps (root)",
+    "payload.bin 的 manifest 損壞": "payload.bin manifest is corrupt",
+    "不是 ROM zip，也找不到 payload.bin（非 A/B 機型的 ROM 沒有 payload.bin）": "Not a ROM zip and no payload.bin found (non-A/B ROMs have no payload.bin)",
+    "這個增量包用 Brotli 壓縮，缺少 brotli 模組": "This incremental package uses Brotli, but the brotli module is missing",
+    "{p} 是增量更新，需要目前手機上的舊版 {p}.img": "{p} is an incremental update and needs the phone's current {p}.img",
+    "舊版 {p}.img 跟這個增量包要求的版本不同（SHA-256 不符），請改用更新前手機上的 {p}": "The old {p}.img is not the version this package expects (SHA-256 mismatch); use the phone's pre-update {p}",
+    "提取出的 {p}.img 驗證失敗（SHA-256 不符）": "Extracted {p}.img failed verification (SHA-256 mismatch)",
+    "已安裝": "installed",
+    "手機上 v{v}，{r}": "on phone v{v}, {r}",
+    "安裝中 {i}/{n}": "Installing {i}/{n}",
+    "✅ {o}/{n} 個": "✅ {o}/{n}",
+    "⚠️ {o}/{n} 個": "⚠️ {o}/{n}",
+    "✅ 完成": "✅ Done",
+    "要比對哪個分割區？（例如 boot、init_boot，會自動加上目前槽位）": "Which partition? (e.g. boot, init_boot; the current slot is added automatically)",
+    "\n=== 🔍 驗證分割區 {p} ===": "\n=== 🔍 Verify partition {p} ===",
+    "電腦上的鏡像：{h}": "Image on PC: {h}",
+    "手機上 {d}：{h}": "On phone {d}: {h}",
+    "❌ 驗證失敗：{e}": "❌ Verification failed: {e}",
+    "❌ 備份 App 資料需要 Root：請在 Magisk／KernelSU 允許「Shell」的 Root 請求": "❌ Backing up app data needs root: allow Shell's root request in Magisk / KernelSU",
+    "App 資料備份": "App data backup",
+    "❌ 還原 App 資料需要 Root：請在 Magisk／KernelSU 允許「Shell」的 Root 請求": "❌ Restoring app data needs root: allow Shell's root request in Magisk / KernelSU",
+    "\n=== 📤 從 OTA 提取 {p} ===": "\n=== 📤 Extract {p} from OTA ===",
+    "✅ 提取完成": "✅ Extraction done",
+    "✅ {p}.img 已提取並通過 SHA-256 驗證：{f}": "✅ {p}.img extracted and verified (SHA-256): {f}",
+    "❌ 提取失敗：{e}": "❌ Extraction failed: {e}",
+    "升級": "upgrade",
+    "☑️ 全選": "☑️ Select all",
+    "📥 安裝 APK／XAPK 到勾選的手機": "📥 Install APK / XAPK on ticked phones",
+    "⚡ 刷入鏡像到勾選的 Fastboot 手機": "⚡ Flash image to ticked Fastboot phones",
+    "🔁 勾選的手機重開到系統": "🔁 Reboot ticked phones to system",
+    "要刷到哪個分割區？": "Which partition?",
+    "❌ 需要 Root：請在 Magisk／KernelSU 允許「Shell」的 Root 請求": "❌ Needs root: allow Shell's root request in Magisk / KernelSU",
+    "❌ 手機上找不到 {p} 分割區": "❌ Partition {p} not found on the phone",
+    "✅ 驗證通過": "✅ Verified",
+    "✅ 完全相同：{p} 已正確寫入": "✅ Identical: {p} was written correctly",
+    "❌ 驗證失敗": "❌ Verification failed",
+    "❌ 不相同：手機上的 {d} 跟這個鏡像內容不一樣（可能刷到另一個槽位、刷入失敗，或手機已被修改）": "❌ Different: {d} on the phone does not match this image (other slot, failed flash, or modified since)",
+    "✅ {p} → {f}（{s}）": "✅ {p} → {f} ({s})",
+    "⏭️ {p}：手機上沒有安裝這個 App，請先安裝再還原": "⏭️ {p}: not installed on the phone; install it first",
+    "❌ {p}：推送失敗 {e}": "❌ {p}: push failed {e}",
+    "✅ 已還原 {p}": "✅ Restored {p}",
+    "❌ 還原 {p} 失敗：{e}": "❌ Restoring {p} failed: {e}",
+    "提取 {p}": "Extract {p}",
+    "📌 已填入「{p}」欄位": "📌 Filled into the \"{p}\" field",
+    "同版本": "same version",
+    "⚠️ 降版": "⚠️ downgrade",
+    "沒有偵測到手機": "No phones detected",
+    "⚠️ 這是 sparse 格式的鏡像，內容跟分割區上的不會逐位元相同，無法用這個方式比對": "⚠️ This is a sparse image; it won't match the partition byte for byte, so it can't be compared this way",
+    "❌ {p}：沒有讀到資料（{e}）": "❌ {p}: no data read ({e})",
+    "❌ {p}：{e}": "❌ {p}: {e}",
+    "payload.bin 不完整": "payload.bin is incomplete",
+    "❌ {e}": "❌ {e}",
     "清單是空的\n按「➕ 加入 APK／XAPK」多選檔案，或把 APK／XAPK／APKS／資料夾拖進程式視窗": "The list is empty\nClick \"➕ Add APK / XAPK\" to pick files, or drag APK / XAPK / APKS files or folders into the window",
     "不是有效的安裝包（不是 zip 格式）": "Not a valid package (not a zip file)",
     "安裝包裡沒有 APK": "No APK inside the package",

@@ -12,3 +12,4 @@ bin/
 extracted_images/
 .flasher_history
 drivers/
+app_icons_cache.json
