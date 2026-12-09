@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.33"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.34"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -6229,8 +6229,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.ui(self._set_apps, apps)
                 self.load_app_icons(apps)
             except Exception as e:
-                self.tlog(T("❌ 讀取 App 清單失敗：{e}", e=e))
-                self.ui(lambda: self.app_count.configure(text=T("❌ 讀取 App 清單失敗：{e}", e=e)))
+                msg = T("❌ 讀取 App 清單失敗：{e}", e=e)  # except 結束後 e 會被刪掉，不能直接放進延後執行的 lambda
+                self.tlog(msg)
+                self.ui(lambda: self.app_count.configure(text=msg))
 
         threading.Thread(target=task, daemon=True).start()
 
