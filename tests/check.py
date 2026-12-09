@@ -12,6 +12,12 @@ import subprocess
 import sys
 import tempfile
 
+try:  # Windows 主控台預設不是 UTF-8，印中文會出錯
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, "evo_flasher.py")
 fails = []
@@ -36,7 +42,7 @@ for cls in [n for n in tree.body if isinstance(n, ast.ClassDef)]:
 
 # 2. 未定義名稱
 try:
-    out = subprocess.run([sys.executable, "-m", "pyflakes", SRC], capture_output=True, text=True).stdout
+    out = subprocess.run([sys.executable, "-m", "pyflakes", SRC], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
     for line in out.splitlines():
         if "undefined name" in line:
             fail(line)
@@ -44,7 +50,7 @@ except Exception as e:  # pyflakes 沒裝就略過
     print("skip pyflakes:", e)
 
 # 4. selftest
-r = subprocess.run([sys.executable, SRC, "--selftest"], capture_output=True, text=True, timeout=120)
+r = subprocess.run([sys.executable, SRC, "--selftest"], capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
 if r.returncode != 0:
     fail(f"--selftest 傳回 {r.returncode}：{r.stderr[-300:]}")
 

@@ -103,6 +103,8 @@ jobs:
         run: python -m pip install --upgrade pip pyinstaller customtkinter tkinterdnd2 qrcode brotli
 
       - name: 自動檢查（重複函式、未定義變數、啟動自測、還原點邏輯）
+        env:
+          PYTHONUTF8: "1"
         run: |
           python -m pip install pyflakes
           python tests/check.py
