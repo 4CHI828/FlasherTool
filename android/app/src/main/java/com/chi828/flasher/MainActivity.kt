@@ -1169,6 +1169,14 @@ class MainActivity : AppCompatActivity() {
             addView(button("🔄 讀取資訊", "#475569") { io.execute { readFastbootInfo() } })
         })
         col.addView(button("💾 刷入鏡像（選分割區）", "#DC2626") { pickFlash() })
+        col.addView(hint("或直接按分割區：選好檔案後確認就刷入，不用再選分割區。"))
+        col.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            for (part in listOf("boot", "init_boot", "vendor_boot", "dtbo", "recovery")) {
+                addView(smallButton("⚡ $part") { pickFlashPart(part) },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(2, 0, 2, 0) })
+            }
+        })
         col.addView(button("📂 一次刷多個鏡像（依檔名自動對應分割區）", "#B91C1C") { pickFlashMany() })
         col.addView(hint("system／vendor／product 等動態分割區要在 Fastbootd 模式刷；超過單次上限的大檔會自動分段傳送。"))
         col.addView(button("♻️ 從備份還原（選「🧰 工具 → 備份」存的 .img）", "#0F766E") { pickRestore() })
@@ -1429,6 +1437,13 @@ class MainActivity : AppCompatActivity() {
         }.show()
     }
 
+    /** 直接指定分割區：選好檔案就進確認畫面 */
+    private fun pickFlashPart(part: String) {
+        requireFastboot() ?: return
+        pickAction = { uri -> confirmFlash(listOf(part to uri)) }
+        picker.launch(arrayOf("*/*"))
+    }
+
     private val multiPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNullOrEmpty()) return@registerForActivityResult
         val items = mutableListOf<Pair<String, android.net.Uri>>()
@@ -1505,8 +1520,10 @@ class MainActivity : AppCompatActivity() {
     private fun confirmFlash(items: List<Pair<String, android.net.Uri>>) {
         val lines = items.joinToString("\n") { (p, u) -> "  • $p ← ${uriName(u)}（${uriSize(u) / 1048576} MB）" }
         items.forEach { (_, u) -> if (!uriName(u).lowercase().endsWith(".img")) log("💡 ${uriName(u)} 不是 .img，請確認是要刷的鏡像") }
+        val patched = items.any { (_, u) -> uriName(u).lowercase().let { "patched" in it || "magisk" in it } }
+        val warn = if (patched) "\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，請改刷原廠、沒修補的鏡像。" else ""
         AlertDialog.Builder(this).setTitle("確認刷入")
-            .setMessage("即將刷入對方手機：\n\n$lines\n\n刷錯檔案可能無法開機，確定嗎？\n\n目標：$connectedHost")
+            .setMessage("即將刷入對方手機：\n\n$lines\n\n刷錯檔案可能無法開機，確定嗎？$warn\n\n目標：$connectedHost")
             .setPositiveButton("刷入") { _, _ -> batteryCheck { io.execute { flashItems(items) } } }
             .setNegativeButton("取消", null).show()
     }
