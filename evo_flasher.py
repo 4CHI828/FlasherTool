@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.29"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.30"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -4492,8 +4492,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         sources = [s for s in ROOT_SOURCES if s["mode"] == "recovery"]
         idx = self._ask_choice(
             T("自動下載 Root 工具"),
-            T("要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）") if has_file
-            else T("「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）"),
+            (T("要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版；下載後會取代欄位目前的檔案）") if has_file
+             else T("「Magisk / KSU」欄位是空的。要自動下載哪一個？（從 GitHub 官方 Releases 取得最新版）"))
+            + "\n\n" + T("💡 這裡只有 Magisk 能在 Recovery 直接 Sideload 刷入。KernelSU／KernelSU Next／APatch 沒有 Recovery 刷入包：請按上方狀態列的「⬇️ Root」把 Manager 裝到手機，再用「6a–6c」修補 boot 後刷入。"),
             [(T(r["name"]), T(r["desc"])) for r in sources],
         )
         return None if idx is None else sources[idx]
@@ -9666,6 +9667,7 @@ EN = {
     "🚀 3. 開始 ADB Sideload 刷入 ROM": "🚀 3. ADB sideload the ROM",
     "【步驟 3：Recovery Sideload 選刷 Magisk / KernelSU 與重啟控制】": "[Step 3: Optional Magisk / KernelSU sideload and reboot]",
     "🔄 4a. 重啟至 Recovery (切換槽位)": "🔄 4a. Reboot to Recovery (switch slot)",
+    "💡 這裡只有 Magisk 能在 Recovery 直接 Sideload 刷入。KernelSU／KernelSU Next／APatch 沒有 Recovery 刷入包：請按上方狀態列的「⬇️ Root」把 Manager 裝到手機，再用「6a–6c」修補 boot 後刷入。": "💡 Only Magisk can be sideloaded straight from Recovery here. KernelSU / KernelSU Next / APatch have no Recovery-flashable zip: press \"⬇️ Root\" in the status bar to install the Manager on the phone, then patch boot with \"6a–6c\" and flash it.",
     "🧩 4b. Sideload 刷入 Magisk / KSU": "🧩 4b. Sideload Magisk / KSU",
     "🎉 5. 重啟進入系統 (Reboot System)": "🎉 5. Reboot system",
     "【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】": "[Step 4: Advanced root - extract image → patch in the phone app → flash patched image]",
