@@ -10,6 +10,7 @@ import posixpath
 import queue
 import re
 import shlex
+import glob
 import shutil
 import signal
 import subprocess
@@ -38,7 +39,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.34"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.35"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2300,7 +2301,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             messagebox.showwarning(T("缺少檔案"), T("請先選擇要刷入 {p} 的鏡像檔！", p=part))
             return
         low = os.path.basename(path).lower()
-        note = T("\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，請改刷原廠、沒修補的鏡像。") if ("patched" in low or "magisk" in low) else ""
+        note = ""
+        if "patched" in low or "magisk" in low:
+            note = T("\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，請改刷原廠、沒修補的鏡像。")
+            w = self.patch_warning(part, path)
+            if w:
+                note += "\n" + w
         if not self.bootloader_ok(T("刷入鏡像")):
             return
         if not self.battery_ok(T("刷入鏡像")):
@@ -2593,7 +2599,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.btn_extract_boot = self._btn(af, T("📦 6a. 從 ROM 提取鏡像"), self.extract_boot_from_rom, "#0284C7", "#0369A1", 8, 0)
         self._btn(af, T("📲 6b. 推送鏡像至手機修補"), self.push_boot_to_phone, "#0284C7", "#0369A1", 8, 1)
         self.btn_flash_patched = self._btn(af, T("🔥 6c. 拉回/刷入修補檔"), self.pull_and_flash_patched_boot, "#DC2626", "#B91C1C", 8, 2)
-        ctk.CTkFrame(af, fg_color="transparent", height=4).grid(row=9, column=0)
+        self.btn_rescue = self._btn(af, T("🛟 7. 救援：刷回原廠鏡像"), self.rescue_boot, "#B45309", "#92400E", 9, 0,
+                                    tip=T("刷了 Root 一直重開時：把 6b 記下的原廠（沒修補）鏡像，或最近一次備份，刷回去"))
+        self._btn(af, T("📖 一直重開怎麼辦"), self.show_bootloop_help, "#6C757D", "#5A6268", 9, 1, height=26)
+        self._btn(af, T("🔓 刷入 vbmeta（關閉驗證）"), self.flash_vbmeta_disabled, "#6C757D", "#5A6268", 9, 2, height=26,
+                  tip=T("刷了修改過的 boot 卻一直重開，有些機型要關閉 vbmeta 驗證才能開機"))
+        ctk.CTkFrame(af, fg_color="transparent", height=4).grid(row=10, column=0)
 
     def build_tools_tab(self, tab):
         box = self.tools_scroll = ctk.CTkScrollableFrame(tab, fg_color="transparent")
@@ -5487,7 +5498,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         threading.Thread(target=task, daemon=True).start()
 
     SETTINGS_FILES = ("flasher_settings.json", "app_names_cache.json", "launcher_categories.json",
-                      ".flasher_history", "flash_history.jsonl")
+                      ".flasher_history", "flash_history.jsonl", "restore_points.json")
 
     def export_settings(self):
         path = filedialog.asksaveasfilename(
@@ -5697,11 +5708,120 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             messagebox.showwarning(T("缺少檔案"), T("請先選擇 {p}.img，或點擊「6a. 從 ROM 提取鏡像」！", p=part))
             return
         remote = f"/sdcard/Download/{part}.img"
+        self.record_restore_point(part, img)  # 記下原廠鏡像，刷壞時「🛟 7. 救援」可以刷回
         self.log(T("\n📲 正在將 {n} 推送至手機的 {r} ...", n=os.path.basename(img), r=remote))
         self.run_command_async(
             self.adb("push", img, remote),
             T("已推送至手機 Download 資料夾！請打開 Magisk / KernelSU / APatch App →「安裝 → 選擇並修補一個檔案」選取 {p}.img，完成後再點「6c. 拉回/刷入修補檔」。", p=part),
         )
+
+    # ---- 還原點：6b 推送原廠鏡像去修補時，記下原廠鏡像與來源 ROM，刷壞時能刷回去
+    RESTORE_FILE = "restore_points.json"
+
+    def _rp_path(self):
+        return os.path.join(get_exe_dir(), self.RESTORE_FILE)
+
+    def _rp_load(self):
+        try:
+            with open(self._rp_path(), encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def record_restore_point(self, part, img):
+        try:
+            data = self._rp_load()
+            data[part] = {"img": os.path.abspath(img), "rom": os.path.basename(self.rom_path.get().strip()),
+                          "version": str(self.device_info.get("version") or ""), "time": int(time.time())}
+            with open(self._rp_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
+
+    def find_original(self, part):
+        """找原廠（沒修補）鏡像：先看 6b 記下的還原點，再找最近一次的分割區備份。回傳 (路徑, 說明) 或 (None, "")"""
+        rp = self._rp_load().get(part) or {}
+        if rp.get("img") and os.path.isfile(rp["img"]):
+            return rp["img"], T("6b 當時推送去修補的原廠鏡像（來源 ROM：{r}）", r=rp.get("rom") or "?")
+        found = glob.glob(os.path.join(get_exe_dir(), "backups", "*", f"{part}*.img"))
+        if found:
+            newest = max(found, key=os.path.getmtime)
+            return newest, T("最近一次的分割區備份")
+        return None, ""
+
+    def patch_warning(self, part, patched_path):
+        """刷修補檔前的檢查：來源 ROM 跟目前 ROM 欄位是否一致、有沒有原廠鏡像可救援。回傳警告文字（沒問題回傳空字串）"""
+        warns = []
+        rp = self._rp_load().get(part) or {}
+        cur_rom = os.path.basename(self.rom_path.get().strip())
+        if not rp:
+            warns.append(T("• 沒有這個修補檔的來源紀錄（不是用 6b 推送的），無法確認它跟手機目前的 ROM 版本相符。修補檔必須來自手機現在裝的同一版 ROM 的 boot。"))
+        elif rp.get("rom") and cur_rom and rp["rom"] != cur_rom:
+            warns.append(T("• 修補用的原廠鏡像來自 ROM「{a}」，但目前 ROM 欄位是「{b}」，版本可能不一致。", a=rp["rom"], b=cur_rom))
+        elif rp.get("time") and os.path.isfile(patched_path) and os.path.getmtime(patched_path) < rp["time"]:
+            warns.append(T("• 這個修補檔比最近一次 6b 推送還舊，可能是之前別個版本修補的。"))
+        orig, _src = self.find_original(part)
+        if not orig:
+            warns.append(T("• 沒有找到原廠 {p} 備份或還原點，刷壞時要自己找原廠鏡像（可先用「6a」提取）。", p=part))
+        return "\n".join(warns)
+
+    def rescue_boot(self):
+        """刷回原廠（沒修補）鏡像，救一直重開"""
+        part = self.root_partition.get()
+        img, src = self.find_original(part)
+        if not img:
+            messagebox.showwarning(T("救援"), T("找不到原廠 {p} 鏡像。請先用「6a. 從 ROM 提取鏡像」取得，再用該列的「⚡ 刷入」刷入。", p=part))
+            return
+        if not self.bootloader_ok(T("刷入鏡像")):
+            return
+        if not messagebox.askyesno(T("救援：刷回原廠"), T("要把原廠 {p} 刷回去嗎？\n\n檔案：{f}\n來源：{s}\n\n刷完手機會失去 Root，但應該能正常開機。", p=part, f=img, s=src) + self.device_desc()):
+            return
+        self.hist_start(T("救援刷回原廠"), [img])
+
+        def task():
+            try:
+                with self.busy():
+                    if self.dev_mode != "fastboot":
+                        self.tlog(T("🔄 手機尚未進入 Fastboot，正在發送 adb reboot bootloader..."))
+                        self.run_capture(self.adb("reboot", "bootloader"), timeout=15)
+                        if not self.wait_for_mode(("fastboot",), 40, T("⏳ 等待手機進入 Fastboot 模式 (最多 40 秒)...")):
+                            self.tlog(T("❌ 等待逾時，未偵測到 Fastboot 裝置。請手動進入 Fastboot（電源鍵 + 音量減）後再按一次。"))
+                            return
+                    self.tlog(T("\n=== 🛟 救援：刷回原廠 {p} ===", p=part))
+                    if self.flash_list([(part, img)], T("救援刷回原廠")):
+                        self.tprogress(100, T("✅ 已刷回原廠"))
+                        self.tlog(T("🎉 已刷回原廠 {p}，正在重啟進入系統...", p=part))
+                        self.run_capture(self.fastboot("reboot"), timeout=15)
+            except Exception as e:
+                self.tlog(T("❌ 救援失敗: {e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def show_bootloop_help(self):
+        messagebox.showinfo(T("一直重開怎麼辦"), T(
+            "1. 手機關機後，長按「電源 + 音量減」進入 Fastboot（有的機型是兔子或 FASTBOOT 字樣），接上電腦。\n"
+            "2. 按「🛟 7. 救援：刷回原廠鏡像」，或在該分割區那一列選沒修補過的鏡像，按「⚡ 刷入」。\n"
+            "3. 重啟進系統，確認能開機（這時沒有 Root）。\n"
+            "4. 重做 Root：用「跟手機現在同一版 ROM」的 boot 重新「6a 提取 → 6b 推送 → 手機 App 修補 → 6c 刷入」。\n"
+            "5. 還是重開：試「🔓 刷入 vbmeta（關閉驗證）」，並確認「Root 目標分割區」選對（Android 13 後出廠多為 init_boot）。\n\n"
+            "鏡像不要混用：修補檔一定要來自目前手機上的 ROM 版本。"))
+
+    def flash_vbmeta_disabled(self):
+        path = filedialog.askopenfilename(title=T("選擇 vbmeta.img（從 ROM 提取的原廠檔）"), initialdir=self.last_dir("files"),
+                                          filetypes=[("Image", "*.img")])
+        if not path:
+            return
+        if not self.bootloader_ok(T("刷入 vbmeta")):
+            return
+        if not messagebox.askyesno(T("關閉 vbmeta 驗證"), T(
+                "即將用 --disable-verity --disable-verification 刷入 vbmeta：\n\n{f}\n\n"
+                "這會關閉開機驗證，讓修改過的 boot 能開機，但系統完整性檢查（例如部分銀行、支付 App）可能受影響。\n"
+                "刷完建議重新設定，確定嗎？", f=os.path.basename(path)) + self.device_desc()):
+            return
+
+        self.log(T("\n=== 刷入 vbmeta（關閉驗證）==="))
+        self.run_command_async(self.fastboot("--disable-verity", "--disable-verification", "flash", "vbmeta", path),
+                               T("✅ vbmeta 已刷入（驗證已關閉）。"))
 
     def pull_and_flash_patched_boot(self):
         part = self.root_partition.get()
@@ -5735,6 +5855,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                             self.tlog(T("✅ 已成功拉回至電腦: {f}", f=patched_local))
                     if not patched_local or not os.path.isfile(patched_local):
                         self.tlog(T("❌ 找不到修補後的 .img 檔案！請確認手機已開啟 USB 偵錯且完成修補，或在「修補後鏡像」欄位手動選擇檔案。"))
+                        return
+                    warn = self.patch_warning(part, patched_local)
+                    if warn and not self.ask_main(messagebox.askyesno, T("刷入修補檔前確認"),
+                                                  T("刷入前有幾點要注意：\n\n{w}\n\n仍要繼續刷入嗎？", w=warn)):
+                        self.tlog(T("⏹ 已取消刷入修補檔"))
                         return
                     if self.dev_mode != "fastboot":
                         self.tlog(T("🔄 手機尚未進入 Fastboot，正在發送 adb reboot bootloader..."))
@@ -9807,6 +9932,39 @@ EN = {
     "\n=== 刷入 {p} ===": "\n=== Flashing {p} ===",
     "✅ {p} 刷入完成": "✅ {p} flashed",
     "🎉 {p} 刷入成功！需要的話按「🔄 Fastboot 重啟進系統」。": "🎉 {p} flashed! Use the Fastboot reboot-to-system button when ready.",
+    "🛟 7. 救援：刷回原廠鏡像": "🛟 7. Rescue: flash the original image back",
+    "刷了 Root 一直重開時：把 6b 記下的原廠（沒修補）鏡像，或最近一次備份，刷回去": "If it bootloops after rooting: flash back the original (unpatched) image recorded at 6b, or the latest backup",
+    "📖 一直重開怎麼辦": "📖 Bootloop help",
+    "🔓 刷入 vbmeta（關閉驗證）": "🔓 Flash vbmeta (verification off)",
+    "刷了修改過的 boot 卻一直重開，有些機型要關閉 vbmeta 驗證才能開機": "Some devices need vbmeta verification disabled to boot a modified boot image",
+    "6b 當時推送去修補的原廠鏡像（來源 ROM：{r}）": "The original image pushed for patching at 6b (source ROM: {r})",
+    "最近一次的分割區備份": "Latest partition backup",
+    "• 沒有這個修補檔的來源紀錄（不是用 6b 推送的），無法確認它跟手機目前的 ROM 版本相符。修補檔必須來自手機現在裝的同一版 ROM 的 boot。": "• No source record for this patched file (it wasn't pushed with 6b), so we can't confirm it matches the ROM on the phone. The patched file must come from the boot of the exact ROM version currently installed.",
+    "• 修補用的原廠鏡像來自 ROM「{a}」，但目前 ROM 欄位是「{b}」，版本可能不一致。": "• The original image used for patching came from ROM \"{a}\", but the ROM field is now \"{b}\"; the versions may not match.",
+    "• 這個修補檔比最近一次 6b 推送還舊，可能是之前別個版本修補的。": "• This patched file is older than the latest 6b push; it may have been patched from a different version.",
+    "• 沒有找到原廠 {p} 備份或還原點，刷壞時要自己找原廠鏡像（可先用「6a」提取）。": "• No original {p} backup or restore point found; if it bootloops you'll have to find the original image yourself (extract it with 6a first).",
+    "救援": "Rescue",
+    "找不到原廠 {p} 鏡像。請先用「6a. 從 ROM 提取鏡像」取得，再用該列的「⚡ 刷入」刷入。": "Can't find the original {p} image. Get it with \"6a. Extract from ROM\" first, then flash it with that row's \"⚡ Flash\" button.",
+    "救援：刷回原廠": "Rescue: flash the original back",
+    "要把原廠 {p} 刷回去嗎？\n\n檔案：{f}\n來源：{s}\n\n刷完手機會失去 Root，但應該能正常開機。": "Flash the original {p} back?\n\nFile: {f}\nSource: {s}\n\nThe phone will lose root but should boot normally.",
+    "救援刷回原廠": "Rescue flash",
+    "❌ 等待逾時，未偵測到 Fastboot 裝置。請手動進入 Fastboot（電源鍵 + 音量減）後再按一次。": "❌ Timed out; no Fastboot device found. Enter Fastboot manually (Power + Volume Down) and press again.",
+    "\n=== 🛟 救援：刷回原廠 {p} ===": "\n=== 🛟 Rescue: flashing original {p} back ===",
+    "✅ 已刷回原廠": "✅ Original restored",
+    "🎉 已刷回原廠 {p}，正在重啟進入系統...": "🎉 Original {p} restored, rebooting...",
+    "❌ 救援失敗: {e}": "❌ Rescue failed: {e}",
+    "一直重開怎麼辦": "What to do if it bootloops",
+    "1. 手機關機後，長按「電源 + 音量減」進入 Fastboot（有的機型是兔子或 FASTBOOT 字樣），接上電腦。\n2. 按「🛟 7. 救援：刷回原廠鏡像」，或在該分割區那一列選沒修補過的鏡像，按「⚡ 刷入」。\n3. 重啟進系統，確認能開機（這時沒有 Root）。\n4. 重做 Root：用「跟手機現在同一版 ROM」的 boot 重新「6a 提取 → 6b 推送 → 手機 App 修補 → 6c 刷入」。\n5. 還是重開：試「🔓 刷入 vbmeta（關閉驗證）」，並確認「Root 目標分割區」選對（Android 13 後出廠多為 init_boot）。\n\n鏡像不要混用：修補檔一定要來自目前手機上的 ROM 版本。": "1. Power off, then hold Power + Volume Down to enter Fastboot (a bunny or FASTBOOT text on some models) and connect to the PC.\n2. Press \"🛟 7. Rescue\", or choose the unpatched image on that partition's row and press \"⚡ Flash\".\n3. Reboot to the system and confirm it boots (no root yet).\n4. Redo root with the boot from the exact ROM now on the phone: 6a extract → 6b push → patch in the phone app → 6c flash.\n5. Still looping: try \"🔓 Flash vbmeta (verification off)\" and check the \"Root target partition\" (usually init_boot on Android 13+ launches).\n\nDon't mix images: the patched file must come from the ROM version currently on the phone.",
+    "選擇 vbmeta.img（從 ROM 提取的原廠檔）": "Choose vbmeta.img (the original from the ROM)",
+    "刷入 vbmeta": "Flash vbmeta",
+    "關閉 vbmeta 驗證": "Disable vbmeta verification",
+    "即將用 --disable-verity --disable-verification 刷入 vbmeta：\n\n{f}\n\n這會關閉開機驗證，讓修改過的 boot 能開機，但系統完整性檢查（例如部分銀行、支付 App）可能受影響。\n刷完建議重新設定，確定嗎？": "About to flash vbmeta with --disable-verity --disable-verification:\n\n{f}\n\nThis turns off boot verification so a modified boot can start, but integrity checks (e.g. some banking / payment apps) may be affected.\nContinue?",
+    "\n=== 刷入 vbmeta（關閉驗證）===": "\n=== Flashing vbmeta (verification off) ===",
+    "✅ vbmeta 已刷入（驗證已關閉）。": "✅ vbmeta flashed (verification disabled).",
+    "❌ 刷入 vbmeta 失敗: {e}": "❌ Failed to flash vbmeta: {e}",
+    "⏹ 已取消刷入修補檔": "⏹ Cancelled flashing the patched image",
+    "刷入修補檔前確認": "Confirm before flashing the patched image",
+    "刷入前有幾點要注意：\n\n{w}\n\n仍要繼續刷入嗎？": "Before flashing, note:\n\n{w}\n\nFlash anyway?",
     "🧩 4b. Sideload 刷入 Magisk / KSU": "🧩 4b. Sideload Magisk / KSU",
     "🎉 5. 重啟進入系統 (Reboot System)": "🎉 5. Reboot system",
     "【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】": "[Step 4: Advanced root - extract image → patch in the phone app → flash patched image]",

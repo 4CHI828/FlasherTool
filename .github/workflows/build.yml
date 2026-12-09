@@ -8,6 +8,7 @@ on:
     paths:
       - "evo_flasher.py"
       - "helper/src/**"
+      - "tests/**"
       - ".github/workflows/build.yml"
   # 也可以在 GitHub 網頁 Actions 分頁手動執行
   workflow_dispatch:
@@ -100,6 +101,11 @@ jobs:
 
       - name: 安裝套件
         run: python -m pip install --upgrade pip pyinstaller customtkinter tkinterdnd2 qrcode brotli
+
+      - name: 自動檢查（重複函式、未定義變數、啟動自測、還原點邏輯）
+        run: |
+          python -m pip install pyflakes
+          python tests/check.py
 
       - name: 打包 FlasherTool.exe
         shell: pwsh

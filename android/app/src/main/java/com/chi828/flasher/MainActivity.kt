@@ -489,6 +489,13 @@ class MainActivity : AppCompatActivity() {
 
         col.addView(section("🕘 刷機紀錄"))
         col.addView(button("🕘 查看刷機紀錄", "#475569") { showHistory() })
+        col.addView(button("📌 主畫面捷徑設定", "#475569") {
+            val opts = arrayOf("0（不顯示最近連過的手機）", "1", "2", "3", "4")
+            AlertDialog.Builder(this).setTitle("長按 App 圖示時，列出幾支最近連過的手機？")
+                .setSingleChoiceItems(opts, prefs.getInt("shortcut_hosts", 3).coerceIn(0, 4)) { d, w ->
+                    prefs.edit().putInt("shortcut_hosts", w).apply(); refreshHistory(); d.dismiss(); toast("已設定：$w 支")
+                }.show()
+        })
 
         col.addView(section("📡 免配對重連"))
         col.addView(button("開啟 5555 埠（adb tcpip 5555）", "#0891B2") { tcpip() })
@@ -739,7 +746,7 @@ class MainActivity : AppCompatActivity() {
             historyRow.addView(smallButton(if (m.isEmpty()) h else "$m\n$h") { connect(h) })
         }
         try {
-            val list = hosts.take(3).map { h ->
+            val list = hosts.take(prefs.getInt("shortcut_hosts", 3)).map { h ->
                 val m = names.optString(h, "")
                 androidx.core.content.pm.ShortcutInfoCompat.Builder(this, "host_$h")
                     .setShortLabel(if (m.isEmpty()) h else m)
@@ -1085,10 +1092,47 @@ class MainActivity : AppCompatActivity() {
         val tv = TextView(this).apply { this.text = text; setTextIsSelectable(true); textSize = 13f * fontScale; setPadding(dp(20), dp(12), dp(20), dp(12)) }
         AlertDialog.Builder(this).setTitle("🕘 刷機紀錄（${arr.length()} 筆）").setView(ScrollView(this).apply { addView(tv) })
             .setPositiveButton("關閉", null)
+            .setNegativeButton("匯出／匯入") { _, _ ->
+                AlertDialog.Builder(this).setTitle("刷機紀錄").setItems(arrayOf("📤 匯出到「下載/FlasherTool」", "📥 從檔案匯入（合併，不會重複）")) { _, w ->
+                    if (w == 0) exportHistory() else importHistory()
+                }.show()
+            }
             .setNeutralButton("清除") { _, _ ->
                 AlertDialog.Builder(this).setTitle("清除全部紀錄？").setPositiveButton("清除") { _, _ -> prefs.edit().remove("history").apply(); toast("已清除") }
                     .setNegativeButton("取消", null).show()
             }.show()
+    }
+
+    private fun exportHistory() {
+        try {
+            val name = "history_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".json"
+            val out = newDownload("FlasherTool", name)
+            contentResolver.openOutputStream(out)!!.use { it.write((prefs.getString("history", "[]") ?: "[]").toByteArray(Charsets.UTF_8)) }
+            toast("已匯出：下載/FlasherTool/$name")
+        } catch (e: Exception) { toast("匯出失敗：${e.message}") }
+    }
+
+    private fun importHistory() {
+        pickAction = { uri ->
+            try {
+                val incoming = org.json.JSONArray(contentResolver.openInputStream(uri)!!.use { String(it.readBytes(), Charsets.UTF_8) })
+                synchronized(this) {
+                    val cur = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+                    val seen = HashSet<String>()
+                    val all = ArrayList<org.json.JSONObject>()
+                    for (arr in listOf(cur, incoming)) for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        if (seen.add(o.optLong("t").toString() + "|" + o.optString("a") + "|" + o.optString("d"))) all += o
+                    }
+                    all.sortBy { it.optLong("t") }
+                    val keep = org.json.JSONArray()
+                    all.takeLast(300).forEach { keep.put(it) }
+                    prefs.edit().putString("history", keep.toString()).apply()
+                    toast("已匯入，共 ${keep.length()} 筆")
+                }
+            } catch (e: Exception) { toast("匯入失敗：不是刷機紀錄檔（${e.message}）") }
+        }
+        picker.launch(arrayOf("application/json", "*/*"))
     }
 
     // ------------------------------------------------------------------ 電量檢查
@@ -2659,11 +2703,15 @@ class MainActivity : AppCompatActivity() {
     private var appSig = ""
 
     private fun loadIcons(list: List<AppInfo>) {
+        // 畫面上目前列出的順序優先：先載看得到的，其餘排後面
+        val order = lastShown.withIndex().associate { it.value.pkg to it.index }
         val need = list.filter { appIconCodes[it.pkg] != it.code || !appIcons.containsKey(it.pkg) }
+            .sortedBy { order[it.pkg] ?: Int.MAX_VALUE }
         if (need.isEmpty() || !appsDetailed) return
         bg.execute {
-            try {
-                val args = if (need.size <= 150) need.joinToString(" ") { it.pkg } else ""
+          // 分批（每批 40 個），每批載完就刷新畫面，不用等全部
+          for (chunk in need.chunked(40)) try {
+                val args = chunk.joinToString(" ") { it.pkg }
                 val out = String(adb.exec("CLASSPATH=$helperRemote app_process / flasher.AppIcons 96 $args"), Charsets.UTF_8)
                 var started = false
                 var n = 0
@@ -2681,7 +2729,7 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Exception) {}
                 }
                 if (n > 0) main.post { renderApps() }
-            } catch (_: Exception) {}
+            } catch (_: Exception) { return@execute }
         }
     }
 
