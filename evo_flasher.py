@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.32"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.33"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -2259,7 +2259,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             Tooltip(b, tip)
         return b
 
-    def create_file_row(self, parent, label_text, string_var, filetypes=None, row=0, extra=None):
+    def create_file_row(self, parent, label_text, string_var, filetypes=None, row=0, extra=None, flash_part=None):
         ctk.CTkLabel(parent, text=label_text, width=175, anchor="w").grid(
             row=row, column=0, padx=(12, 5), pady=3, sticky="w"
         )
@@ -2286,7 +2286,43 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkButton(
             parent, text="✕", width=28, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
             command=lambda: string_var.set(""),
-        ).grid(row=row, column=3, padx=(0, 12), pady=3)
+        ).grid(row=row, column=3, padx=(0, 12 if not flash_part else 4), pady=3)
+        if flash_part:  # 選好檔案後直接在這一列刷入（flash_part：分割區名稱，或回傳分割區名稱的函式）
+            ctk.CTkButton(
+                parent, text=T("⚡ 刷入"), width=64, fg_color="#E07A5F", hover_color="#C86448",
+                command=lambda: self.flash_one(flash_part() if callable(flash_part) else flash_part, string_var),
+            ).grid(row=row, column=4, padx=(0, 12), pady=3)
+
+    def flash_one(self, part, string_var):
+        """只刷這一列選的鏡像到指定分割區（fastboot flash），不用整批"""
+        path = string_var.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning(T("缺少檔案"), T("請先選擇要刷入 {p} 的鏡像檔！", p=part))
+            return
+        low = os.path.basename(path).lower()
+        note = T("\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，請改刷原廠、沒修補的鏡像。") if ("patched" in low or "magisk" in low) else ""
+        if not self.bootloader_ok(T("刷入鏡像")):
+            return
+        if not self.battery_ok(T("刷入鏡像")):
+            return
+        if not messagebox.askyesno(T("確認刷入"), T("即將以 fastboot 刷入以下分割區：\n\n{s}\n\n確定要繼續嗎？",
+                                                    s=f"  • {part}  ←  {os.path.basename(path)}") + note + self.device_desc()):
+            return
+        self.hist_start(T("刷入鏡像"), [path])
+
+        def task():
+            try:
+                with self.busy():
+                    self.tlog(T("\n=== 刷入 {p} ===", p=part))
+                    if self.flash_list([(part, path)], T("刷入鏡像")):
+                        self.tprogress(100, T("✅ {p} 刷入完成", p=part), self.flash_tracker)
+                        self.tlog(T("🎉 {p} 刷入成功！需要的話按「🔄 Fastboot 重啟進系統」。", p=part))
+            except FileNotFoundError:
+                self.tlog(T("❌ 找不到 fastboot，請先點擊「⬇️ ADB」按鈕下載。"))
+            except Exception as e:
+                self.tlog(T("❌ 發生例外錯誤: {e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
 
     def auto_wrap(self, label, min_w=300, pad=10):
         """標籤寬度改變時重新換行；加上延遲與門檻，避免捲動條出現 / 消失造成寬度來回震盪"""
@@ -2492,7 +2528,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         row = 1
         for part in FLASH_ORDER:
             self.create_file_row(
-                file_frame, T("{p}.img (選填):", p=part), self.img_paths[part], [("Image", "*.img")], row
+                file_frame, T("{p}.img (選填):", p=part), self.img_paths[part], [("Image", "*.img")], row,
+                flash_part=part,
             )
             row += 1
         self.create_file_row(
@@ -2509,7 +2546,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         )
         row += 1
         self.create_file_row(
-            file_frame, T("修補後鏡像 (*_patched.img):"), self.patched_boot_path, [("Patched Image", "*.img")], row
+            file_frame, T("修補後鏡像 (*_patched.img):"), self.patched_boot_path, [("Patched Image", "*.img")], row,
+            flash_part=lambda: self.root_partition.get(),
         )
         row += 1
 
@@ -9762,6 +9800,12 @@ EN = {
     "❌ 回復失敗：{e}": "❌ Rollback failed: {e}",
     "✅ 已換回更新前的版本，即將重新啟動...": "✅ Switched back to the pre-update version, restarting...",
     "非 A/B（沒有 payload.bin，提取時直接從 zip 取 .img）": "non-A/B (no payload.bin; images are taken straight from the zip)",
+    "⚡ 刷入": "⚡ Flash",
+    "請先選擇要刷入 {p} 的鏡像檔！": "Choose the image file to flash to {p} first!",
+    "\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，請改刷原廠、沒修補的鏡像。": "\n\n⚠️ This is a patched (root) image. If the phone bootloops afterwards, flash the original unpatched image instead.",
+    "\n=== 刷入 {p} ===": "\n=== Flashing {p} ===",
+    "✅ {p} 刷入完成": "✅ {p} flashed",
+    "🎉 {p} 刷入成功！需要的話按「🔄 Fastboot 重啟進系統」。": "🎉 {p} flashed! Use the Fastboot reboot-to-system button when ready.",
     "🧩 4b. Sideload 刷入 Magisk / KSU": "🧩 4b. Sideload Magisk / KSU",
     "🎉 5. 重啟進入系統 (Reboot System)": "🎉 5. Reboot system",
     "【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】": "[Step 4: Advanced root - extract image → patch in the phone app → flash patched image]",
