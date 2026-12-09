@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.28"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.29"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -5586,6 +5586,29 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         def extract_task():
             try:
+                # 非 A/B 機型（例如 K20 Pro）的 ROM 沒有 payload.bin，鏡像直接放在 zip 裡
+                direct = None
+                if zipfile.is_zipfile(rom):
+                    with zipfile.ZipFile(rom) as zf:
+                        names = zf.namelist()
+                        if "payload.bin" not in names:
+                            direct = next((n for n in names if n.lower() in (f"{part}.img", f"images/{part}.img")), None)
+                            if direct is None:
+                                imgs = [n for n in names if n.lower().endswith(".img")]
+                                self.tlog(T("❌ 這個 ROM 沒有 payload.bin，也沒有 {p}.img。zip 裡的 .img：{l}", p=part, l=", ".join(imgs[:12]) or T("（沒有）")))
+                                return
+                if direct:
+                    self.tlog(T("\n📦 這個 ROM 沒有 payload.bin（非 A/B 機型），直接從 zip 取出 {n}...", n=direct))
+                    final = os.path.join(get_exe_dir(), f"{part}_extracted.img")
+                    with zipfile.ZipFile(rom) as zf, zf.open(direct) as src, open(final, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
+                    self.ui(self.img_paths[part].set, final)
+                    self.tprogress(100, T("✅ {p}.img 提取完成", p=part))
+                    self.tlog(
+                        T("🎉 成功提取 {p}.img！已自動填入欄位: {f}", p=part, f=final) + "\n"
+                        + T("👉 下一步：點擊「6b. 推送鏡像至手機修補」，在手機 Magisk / KSU / APatch App 修補後再點「6c」！")
+                    )
+                    return
                 pd_exe = self.ensure_payload_dumper()
                 self.tlog(T("\n📦 正在從 {r} 提取 {p}.img...", r=os.path.basename(rom), p=part))
                 self.tprogress(50, T("正在從 payload.bin 抽取 {p}.img", p=part))
@@ -9903,6 +9926,9 @@ EN = {
     "⚠️ 無法建立暫存 .zip，將直接嘗試刷入原檔: {e}": "⚠️ Couldn't create a temporary .zip, flashing the original file: {e}",
     "❌ 找不到 adb，請先點擊「⬇️ ADB」按鈕下載。": "❌ adb not found. Click \"⬇️ ADB\" to download.",
     "✅ {p}.img 提取完成": "✅ {p}.img extracted",
+    "❌ 這個 ROM 沒有 payload.bin，也沒有 {p}.img。zip 裡的 .img：{l}": "❌ This ROM has no payload.bin and no {p}.img. .img files in the zip: {l}",
+    "（沒有）": "(none)",
+    "\n📦 這個 ROM 沒有 payload.bin（非 A/B 機型），直接從 zip 取出 {n}...": "\n📦 This ROM has no payload.bin (non-A/B device); taking {n} straight from the zip...",
     "❌ 提取結束但未找到 {p}.img。請確認 ROM 內含 payload.bin，且此機型確實有 {p} 分割區 (可切換「Root 目標分割區」)。": "❌ Extraction finished but {p}.img wasn't found. Check that the ROM has payload.bin and the device has a {p} partition (try another \"Root target partition\").",
     "❌ 提取鏡像發生錯誤: {e}": "❌ Extraction error: {e}",
     "\n=== 準備拉回並刷入修補檔 → {p} ===": "\n=== Pulling and flashing patched image → {p} ===",
