@@ -38,7 +38,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.30"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.32"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1335,6 +1335,24 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         sw, sh, _ = self.screen_area()
         return min(1000, sw - 24), sh - 90
 
+    def _build_rest_tabs(self):
+        if getattr(self, "_rest_built", True):
+            return
+        self._rest_built = True
+        try:
+            self.build_tools_tab(self.tab_tools)
+            self.build_apps_tab(self.tab_apps)
+            if self.dnd_ok:
+                self.register_drop_targets(self.tab_tools)
+                self.register_drop_targets(self.tab_apps)
+        finally:
+            for cb in getattr(self, "_ready_cbs", []):
+                try:
+                    cb()
+                except Exception:
+                    pass
+            self._ready_cbs = []
+
     def on_tab_change(self):
         """切換分頁：記住目前分頁；切到 App 管理時，這支手機還沒載入過清單就自動載入"""
         try:
@@ -1952,8 +1970,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             t.grid_rowconfigure(0, weight=1)
         self.tabs.configure(command=self.on_tab_change)
         self.build_flash_tab(self.tab_flash)
-        self.build_tools_tab(self.tab_tools)
-        self.build_apps_tab(self.tab_apps)
+        # 「裝置工具」「App 管理」兩頁元件很多（約佔啟動時間一半），等主視窗畫出來之後再建，啟動變快
+        self._rest_built = False
+        self.after(1, self._build_rest_tabs)
 
         # 進度
         progress_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -3215,6 +3234,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.restart_app()
 
     def restart_app(self):
+        # 注意：這個類別裡只能有一個 restart_app。曾經後面又定義了一個沒清環境變數的，
+        # 蓋掉這個，導致「檢查更新」換檔重啟後，新程序借用舊程序的暫存目錄，
+        # 舊程序一結束暫存目錄被刪，就出現 No module named '_socket'。
         env = os.environ.copy()
         env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # 讓新程序使用自己的暫存目錄
         for k in list(env):
@@ -3846,6 +3868,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             extra.append(T("修補 {p}", p=ri["patch"]))
         if ri.get("kind"):
             extra.append(ri["kind"])
+        try:
+            with zipfile.ZipFile(rom) as _z:
+                if "payload.bin" not in _z.namelist():
+                    extra.append(T("非 A/B（沒有 payload.bin，提取時直接從 zip 取 .img）"))
+        except Exception:
+            pass
         extra = ("　·　" + " · ".join(extra)) if extra else ""
         targets = rom_target_devices(rom)
         codename = (self.device_info.get("codename") or "").lower()
@@ -5468,18 +5496,6 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.log(T("📥 已匯入 {n} 個設定檔", n=len(names)))
         if messagebox.askyesno(T("匯入設定"), T("設定已匯入，要現在重新啟動程式嗎？")):
             self.restart_app()
-
-    def restart_app(self):
-        try:
-            self._closing = True
-            for p in list(self.running_procs):
-                self.kill_proc(p)
-            args = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(sys.argv[0])])
-            subprocess.Popen(args, cwd=get_exe_dir(), creationflags=no_window_flag())
-        except Exception as e:
-            self.log(T("❌ 重新啟動失敗，請手動重開：{e}", e=e))
-            return
-        self.destroy()
 
     def install_mobile_app(self):
         """下載 GitHub 上最新的手機版（標籤 android-v*）並 adb install 到目前的手機"""
@@ -7161,6 +7177,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if name == "update":
             self.check_for_update(silent=False)
             return
+        if name == "rollback":
+            self.rollback_update()
+            return
         if name in ("savelog", "export"):
             self.export_log()
             return
@@ -7373,6 +7392,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             return
         self.download_and_apply_update(tag, asset)
 
+    def _clean_env(self):
+        env = os.environ.copy()
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        for k in list(env):
+            if k.startswith("_PYI") or k == "_MEIPASS2":
+                env.pop(k, None)
+        return env
+
     def download_and_apply_update(self, tag, asset):
         cur_exe = sys.executable
         new_exe = cur_exe + ".new"
@@ -7383,9 +7410,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.update_progress_ui(0, T("下載更新 {t}", t=tag))
 
         def task():
+            stage = T("下載")
             try:
                 self.tlog(T("⬇️ 正在下載 {n} ({s:.1f} MB)...", n=asset["name"], s=asset.get("size", 0) / 1024**2))
                 urllib.request.urlretrieve(url, new_exe, reporthook=self._make_reporthook(T("下載更新 {t}", t=tag)))
+                stage = T("校驗")
                 if expected:
                     h = hashlib.sha256()
                     with open(new_exe, "rb") as f:
@@ -7395,6 +7424,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         os.remove(new_exe)
                         raise RuntimeError(T("SHA-256 校驗不符，檔案可能損毀，已取消更新"))
                     self.tlog(T("🔒 SHA-256 校驗通過"))
+                stage = T("啟動自測")
+                self.tlog(T("🧪 試跑新版確認能正常啟動..."))
+                try:
+                    r = subprocess.run([new_exe, "--selftest"], env=self._clean_env(), cwd=get_exe_dir(), timeout=90,
+                                       capture_output=True, **self.popen_kwargs())
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(T("新版 90 秒內沒有啟動完成（可能被防毒軟體攔截），已保留目前版本"))
+                if r.returncode != 0:
+                    tail = ((r.stderr or b"").decode("utf-8", "replace").strip() or f"exit {r.returncode}")[-300:]
+                    os.remove(new_exe)
+                    raise RuntimeError(T("新版無法啟動（{e}），已保留目前版本，沒有換檔", e=tail))
+                self.tlog(T("✅ 新版啟動自測通過"))
+                stage = T("換檔")
                 # Windows 允許改名執行中的 exe：舊檔改成 .old，新檔放到原位置
                 if os.path.exists(old_exe):
                     os.remove(old_exe)
@@ -7406,9 +7448,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     raise
                 self.tprogress(100, T("✅ 已更新至 {t}", t=tag))
                 self.tlog(T("🎉 已更新至 {t}，即將重新啟動...", t=tag))
+                self.tlog(T("💡 如果新版有問題，在下方命令列輸入 rollback 可以回到更新前的版本"))
                 self.ui(self.restart_after_update, tag)
             except Exception as e:
-                self.tlog(T("❌ 更新失敗: {e}", e=e))
+                self.tlog(T("❌ 更新失敗（{s}階段）: {e}", s=stage, e=e))
                 try:
                     if os.path.exists(new_exe):
                         os.remove(new_exe)
@@ -7417,6 +7460,30 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.ui(lambda: self.btn_update.configure(state="normal", text=T("🔄 檢查更新")))
 
         threading.Thread(target=task, daemon=True).start()
+
+    def rollback_update(self):
+        """回到更新前的版本：把 .old 換回來"""
+        cur_exe = sys.executable
+        old_exe = cur_exe + ".old"
+        if not getattr(sys, "frozen", False):
+            self.log(T("ℹ️ 以原始碼執行，沒有可回復的 EXE 版本"))
+            return
+        if not os.path.isfile(old_exe):
+            self.log(T("ℹ️ 找不到更新前的版本（{p}）", p=old_exe))
+            return
+        if not messagebox.askyesno(T("回到上一版"), T("要換回更新前的版本，並重新啟動嗎？")):
+            return
+        try:
+            bad = cur_exe + ".bad"
+            if os.path.exists(bad):
+                os.remove(bad)
+            os.replace(cur_exe, bad)
+            os.replace(old_exe, cur_exe)
+        except Exception as e:
+            self.log(T("❌ 回復失敗：{e}", e=e))
+            return
+        self.log(T("✅ 已換回更新前的版本，即將重新啟動..."))
+        self.restart_app()
 
     def restart_after_update(self, tag):
         messagebox.showinfo(T("更新完成"), T("已更新至 {t}！\n按確定後會自動重新啟動。", t=tag))
@@ -8941,6 +9008,7 @@ HELP_TEXT = """
   savelog                     匯出日誌成 txt
   stop                        中斷所有執行中的程序 (也可按「停止」或 Ctrl+C)
   version / update            顯示目前版本 / 檢查 GitHub 上的新版
+  rollback                    回到「檢查更新」之前的版本
 
 小技巧：
   ↑ / ↓ 翻歷史指令 (會保存在 .flasher_history)，Esc 清空輸入框
@@ -8951,6 +9019,11 @@ HELP_TEXT = """
 
 def main():
     global LANG
+    if "--selftest" in sys.argv:
+        # 自動更新換檔前，先用新檔跑這個確認它能正常啟動（缺模組會在 import 時就失敗、傳回非 0）
+        import socket, ssl, tkinter, zipfile, json, hashlib, sqlite3  # noqa: F401
+        import customtkinter  # noqa: F401
+        sys.exit(0)
     settings = load_settings()
     LANG = "en" if settings.get("lang") == "en" else "zh"
     theme = settings.get("theme", "dark")
@@ -8960,7 +9033,10 @@ def main():
     app = FlasherApp(settings)
     try:  # 打包成 EXE 時的啟動畫面（PyInstaller --splash），主視窗建好就關掉
         import pyi_splash  # type: ignore
-        app.after(200, pyi_splash.close)
+        if getattr(app, "_rest_built", True):
+            app.after(200, pyi_splash.close)
+        else:  # 其他分頁建好、視窗完整了才關掉啟動畫面
+            app._ready_cbs = getattr(app, "_ready_cbs", []) + [pyi_splash.close]
     except Exception:
         pass
     app.mainloop()
@@ -8986,6 +9062,7 @@ Built-in commands:
   savelog                     Export the log to a txt file
   stop                        Stop all running processes (or press Stop / Ctrl+C)
   version / update            Show the version / check GitHub for a new release
+  rollback                    Go back to the version from before "Check for updates"
 
 Tips:
   Up / Down browse history (saved in .flasher_history), Esc clears the input
@@ -9668,6 +9745,23 @@ EN = {
     "【步驟 3：Recovery Sideload 選刷 Magisk / KernelSU 與重啟控制】": "[Step 3: Optional Magisk / KernelSU sideload and reboot]",
     "🔄 4a. 重啟至 Recovery (切換槽位)": "🔄 4a. Reboot to Recovery (switch slot)",
     "💡 這裡只有 Magisk 能在 Recovery 直接 Sideload 刷入。KernelSU／KernelSU Next／APatch 沒有 Recovery 刷入包：請按上方狀態列的「⬇️ Root」把 Manager 裝到手機，再用「6a–6c」修補 boot 後刷入。": "💡 Only Magisk can be sideloaded straight from Recovery here. KernelSU / KernelSU Next / APatch have no Recovery-flashable zip: press \"⬇️ Root\" in the status bar to install the Manager on the phone, then patch boot with \"6a–6c\" and flash it.",
+    "啟動自測": "startup self-test",
+    "校驗": "verification",
+    "換檔": "file swap",
+    "下載": "download",
+    "🧪 試跑新版確認能正常啟動...": "🧪 Test-running the new version to make sure it starts...",
+    "新版 90 秒內沒有啟動完成（可能被防毒軟體攔截），已保留目前版本": "The new version didn't finish starting within 90 s (possibly blocked by antivirus); keeping the current version",
+    "新版無法啟動（{e}），已保留目前版本，沒有換檔": "The new version can't start ({e}); kept the current version, nothing was swapped",
+    "✅ 新版啟動自測通過": "✅ New version passed the startup self-test",
+    "💡 如果新版有問題，在下方命令列輸入 rollback 可以回到更新前的版本": "💡 If the new version misbehaves, type rollback in the command line below to go back",
+    "❌ 更新失敗（{s}階段）: {e}": "❌ Update failed (during {s}): {e}",
+    "ℹ️ 以原始碼執行，沒有可回復的 EXE 版本": "ℹ️ Running from source; there's no EXE version to roll back to",
+    "ℹ️ 找不到更新前的版本（{p}）": "ℹ️ Can't find the pre-update version ({p})",
+    "回到上一版": "Roll back",
+    "要換回更新前的版本，並重新啟動嗎？": "Switch back to the pre-update version and restart?",
+    "❌ 回復失敗：{e}": "❌ Rollback failed: {e}",
+    "✅ 已換回更新前的版本，即將重新啟動...": "✅ Switched back to the pre-update version, restarting...",
+    "非 A/B（沒有 payload.bin，提取時直接從 zip 取 .img）": "non-A/B (no payload.bin; images are taken straight from the zip)",
     "🧩 4b. Sideload 刷入 Magisk / KSU": "🧩 4b. Sideload Magisk / KSU",
     "🎉 5. 重啟進入系統 (Reboot System)": "🎉 5. Reboot system",
     "【步驟 4：進階 Root - 從 ROM 提取鏡像 → 手機 App 修補 → 刷入修補檔】": "[Step 4: Advanced root - extract image → patch in the phone app → flash patched image]",

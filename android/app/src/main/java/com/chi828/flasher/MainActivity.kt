@@ -359,9 +359,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private var pendingUpdate: AppRelease? = null
+
     private fun downloadUpdate(rel: AppRelease) {
         if (!packageManager.canRequestPackageInstalls()) {
-            toast("請允許「刷機小幫手」安裝應用程式，回來後再按一次「檢查更新」")
+            toast("請允許「刷機小幫手」安裝應用程式，允許後回來會自動繼續下載")
+            pendingUpdate = rel
             startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 android.net.Uri.parse("package:$packageName")))
             return
@@ -1284,7 +1287,14 @@ class MainActivity : AppCompatActivity() {
     private var busy = false
     private var resumed = false
 
-    override fun onResume() { super.onResume(); resumed = true }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        // 剛去設定頁允許「安裝未知應用程式」回來：自動接著下載更新，不用再按一次
+        val rel = pendingUpdate ?: return
+        pendingUpdate = null
+        if (packageManager.canRequestPackageInstalls()) downloadUpdate(rel)
+    }
     override fun onPause() { super.onPause(); resumed = false }
 
     private fun busyStart() {
