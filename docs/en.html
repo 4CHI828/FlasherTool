@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlasherTool (Kiki828) - Guide</title>
+<style>
+:root{--bg:#0f1420;--card:#171e30;--line:#26324f;--text:#e6ebf5;--mute:#9aa7c2;--blue:#3b82f6;--green:#10b981}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.7 system-ui,"Noto Sans TC",sans-serif}
+a{color:#7cb2ff;text-decoration:none}
+header{padding:56px 20px 36px;text-align:center;background:linear-gradient(180deg,#1b2540,var(--bg))}
+h1{margin:0 0 8px;font-size:clamp(28px,5vw,42px)}
+.btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:18px}
+.btn{padding:12px 22px;border-radius:10px;font-weight:700;color:#fff}
+main{max-width:960px;margin:0 auto;padding:0 20px 80px}
+h2{margin:40px 0 8px;font-size:26px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin:12px 0}
+.card h4{margin:0 0 4px;font-size:17px}.card p{margin:4px 0;color:#c4cde0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+img.shot{width:100%;max-width:520px;border-radius:12px;display:block;margin:12px auto}
+.note{border-left:4px solid #f59e0b;background:#2a2314;padding:10px 14px;border-radius:0 10px 10px 0;color:#f5deb3}
+.bar{text-align:center;padding:10px;border-bottom:1px solid var(--line)}
+details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 16px;margin:8px 0}
+</style></head><body>
+<div class="bar"><a href="index.html">繁體中文</a> · English</div>
+<header><h1>FlasherTool (Kiki828)</h1>
+<p style="color:var(--mute);max-width:720px;margin:0 auto">A universal Android flashing and root tool: a Windows app plus an Android app that lets one phone flash another.</p>
+<div class="btns"><a class="btn" style="background:var(--blue)" href="https://github.com/4CHI828/FlasherTool/releases/latest">Download for Windows</a>
+<a class="btn" style="background:var(--green)" href="https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true">Download Android app</a></div></header>
+<main>
+<h2>Easy start: three steps</h2>
+<img class="shot" src="screenshot-easy.png" alt="Easy tab">
+<div class="grid">
+<div class="card"><h4>1. Connect</h4><p>Plug in the phone with USB and allow USB debugging. The step bar ticks off automatically.</p></div>
+<div class="card"><h4>2. Get &amp; patch boot</h4><p>Pick the ROM currently on the phone, extract boot and push it to the phone, then patch it with Magisk / KernelSU / APatch there.</p></div>
+<div class="card"><h4>3. Flash</h4><p>Flash the patched boot. You get a summary (partition, file, target phone) to confirm first.</p></div></div>
+<p>Colors show risk: <b>blue</b> = safe (read-only), <b>red</b> = writes to the phone, <b>orange</b> = rescue, <b>gray</b> = help/advanced.</p>
+<div class="note">Flashing is risky. Back up your data, make sure the ROM matches your model, and keep the battery charged. The tool checks the model, ROM integrity and battery, but the final call is yours.</div>
+<h2>Windows app</h2>
+<div class="grid">
+<div class="card"><h4>Flash</h4><p>One-click full flow, any partition, many images at once, Sideload ROM / Magisk, A/B slot switching, bootloader unlock.</p></div>
+<div class="card"><h4>Device tools</h4><p>Reboot to any mode, screenshot / screen recording, Logcat, wireless ADB, partition backup and restore.</p></div>
+<div class="card"><h4>App manager</h4><p>Icons, names, versions; batch install APK / XAPK (with OBB), backup, disable, remove.</p></div>
+<div class="card"><h4>Safety</h4><p>Restore point for the original boot, rescue button, vbmeta option, update self-test with rollback.</p></div></div>
+<h2>Android app</h2>
+<p>Use one phone to operate another over an OTG cable (system, Recovery, Bootloader) or Wi-Fi. Flash images, sideload ROMs, switch slots, manage apps, back up and verify partitions.</p>
+<img class="shot" style="max-width:260px" src="mobile/02-connected.png" alt="Android app">
+<h2>Bootloop? Rescue</h2>
+<ol><li>Boot the phone into Fastboot (power + volume down).</li><li>In the Windows app press <b>Bootloop? Rescue</b>; it flashes the original (unpatched) boot recorded in step 2.</li><li>Reboot. You lose root but the phone boots.</li></ol>
+<h2>FAQ</h2>
+<details><summary>The phone is not detected</summary>Allow USB debugging, use a data cable, avoid USB hubs, and press "Can't connect?" for the checklist.</details>
+<details><summary>Which ROM should I pick?</summary>The same version that is installed on the phone now; a mismatched boot can cause a bootloop.</details>
+<p style="color:var(--mute)">Full documentation is in Traditional Chinese: <a href="index.html">open the full guide</a>.</p>
+</main></body></html>
