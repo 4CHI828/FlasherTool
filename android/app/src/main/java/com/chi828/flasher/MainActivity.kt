@@ -141,6 +141,9 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 主題（跟隨系統／淺色／深色）
     private var currentTab = 0
     private var tabsView: TabLayout? = null
+    private var easySteps: TextView? = null
+    private var easyHint: TextView? = null
+    private var easyBtn: MaterialButton? = null
     private lateinit var themeBtn: MaterialButton
 
     /** 標題列的小按鈕：不要預設的最小寬度，讓標題有空間 */
@@ -423,31 +426,51 @@ class MainActivity : AppCompatActivity() {
                 button("⛔ 中斷連線", "#6B7280") { disconnect() },
             ))
         })
+        // 新手區：三步驟＋一顆大按鈕；無線連線等進階項目收進下面的「進階連線」
+        col.addView(card {
+            easySteps = TextView(this@MainActivity).apply { setTextColor(fg); textSize = 16f; setTypeface(typeface, Typeface.BOLD) }
+            easyHint = TextView(this@MainActivity).apply { setTextColor(muted); textSize = 14f; setPadding(0, dp(4), 0, dp(6)) }
+            addView(easySteps); addView(easyHint)
+            easyBtn = button("🔌 ① 用 USB 線連接", "#2563EB") { easyAction() }.apply { textSize = 17f; minHeight = dp(56); minimumHeight = dp(56) }
+            addView(easyBtn)
+            addView(hint("顏色：藍＝安全（只讀取）　紅＝會寫入對方手機　橘＝救援"))
+        })
         col.addView(section("🔌 用 USB 線連接（OTG）"))
         col.addView(hint("用 OTG 轉接頭／雙頭 Type-C 線把兩支手機接起來：這支當主控，對方可以在系統、Recovery、Bootloader（Fastboot）任何模式。"))
         col.addView(button("🔌 用 USB 線連接", "#2563EB") { connectUsb() })
+        val adv = column(padding = 0)
+        adv.visibility = View.GONE
+        lateinit var advBtn: MaterialButton
+        advBtn = button("▶ 進階連線（無線 IP、配對、QR、搜尋）", "#475569") {
+            val open = adv.visibility != View.VISIBLE
+            adv.visibility = if (open) View.VISIBLE else View.GONE
+            advBtn.text = if (open) "▼ 進階連線（無線 IP、配對、QR、搜尋）" else "▶ 進階連線（無線 IP、配對、QR、搜尋）"
+        }
+        col.addView(advBtn)
+        col.addView(adv)
 
-        col.addView(section("🔗 用 IP 連線"))
+        adv.addView(section("🔗 用 IP 連線"))
         hostEdit = edit("對方手機 IP:埠號，例如 192.168.1.23:5555", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
-        col.addView(hostEdit)
-        col.addView(button("🔗 連線", "#0EA5E9") { connect(hostEdit.text.toString()) })
+        adv.addView(hostEdit)
+        adv.addView(button("🔗 連線", "#0EA5E9") { connect(hostEdit.text.toString()) })
         historyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        col.addView(HorizontalScrollView(this).apply { addView(historyRow); isHorizontalScrollBarEnabled = false })
+        adv.addView(HorizontalScrollView(this).apply { addView(historyRow); isHorizontalScrollBarEnabled = false })
 
-        col.addView(section("🔐 配對碼配對（Android 11+，第一次連線用）"))
-        col.addView(hint("在對方手機：開發人員選項 → 無線偵錯 → 使用配對碼配對裝置，輸入畫面上的 IP:埠號與 6 位數配對碼。"))
+        adv.addView(section("🔐 配對碼配對（Android 11+，第一次連線用）"))
+        adv.addView(hint("在對方手機：開發人員選項 → 無線偵錯 → 使用配對碼配對裝置，輸入畫面上的 IP:埠號與 6 位數配對碼。"))
         pairHostEdit = edit("配對用的 IP:埠號（例如 192.168.1.23:37155）", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         pairCodeEdit = edit("6 位數配對碼", InputType.TYPE_CLASS_NUMBER)
-        col.addView(pairHostEdit)
-        col.addView(pairCodeEdit)
-        col.addView(button("🔐 配對", "#6366F1") { pair() })
-        col.addView(button("📷 用 QR Code 配對（不用輸入配對碼）", "#4F46E5") { qrPair() })
+        adv.addView(pairHostEdit)
+        adv.addView(pairCodeEdit)
+        adv.addView(button("🔐 配對", "#6366F1") { pair() })
+        adv.addView(button("📷 用 QR Code 配對（不用輸入配對碼）", "#4F46E5") { qrPair() })
 
-        col.addView(section("🔍 搜尋區網內的手機"))
+        adv.addView(section("🔍 搜尋區網內的手機"))
         btnSearch = button("🔍 自動搜尋", "#0F766E") { search() }
-        col.addView(btnSearch)
+        adv.addView(btnSearch)
         foundBox = column(padding = 0)
-        col.addView(foundBox)
+        adv.addView(foundBox)
+        updateStatus()
         return scroll(col)
     }
 
@@ -778,7 +801,24 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    private fun easyAction() {
+        if (connectedHost == null) connectUsb() else tabsView?.getTabAt(1)?.select()
+    }
+
+    private fun updateEasy() {
+        val ok = connectedHost != null
+        val steps = if (ok) "✅ ① 連接　👉 ② 選檔　③ 刷入" else "👉 ① 連接　② 選檔　③ 刷入"
+        easySteps?.text = steps
+        easyHint?.text = if (ok) "已連線。下一步：到「刷機」選要刷的檔案（img、ROM zip 或 payload.bin）。"
+            else "先用 OTG 線接上對方手機，並在對方手機允許 USB 偵錯。"
+        easyBtn?.let {
+            it.text = if (ok) "⚡ ② 前往刷機（刷入會再確認）" else "🔌 ① 用 USB 線連接"
+            it.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(if (ok) "#DC2626" else "#2563EB"))
+        }
+    }
+
     private fun updateStatus() {
+        updateEasy()
         val h = connectedHost
         if (h != null) {
             val m = if (fastboot != null) "" else when (adb.mode) {

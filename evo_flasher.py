@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.35"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.36"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1358,7 +1358,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         """切換分頁：記住目前分頁；切到 App 管理時，這支手機還沒載入過清單就自動載入"""
         try:
             names = list(self.tabs._tab_dict.keys())
-            self.settings["last_tab"] = names.index(self.tabs.get())
+            self.settings["last_tab2"] = names.index(self.tabs.get())
             self.save_settings()
         except Exception:
             pass
@@ -1378,7 +1378,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         """還原上次的分頁、「只看錯誤」與日誌最大化狀態"""
         try:
             names = list(self.tabs._tab_dict.keys())
-            i = self.settings.get("last_tab")
+            i = self.settings.get("last_tab2", 0)
             if isinstance(i, int) and 0 <= i < len(names):
                 self.tabs.set(names[i])
         except Exception:
@@ -1731,7 +1731,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                                 c.configure(state="disabled")
                                 self._locked_btns.append(c)
                         walk(c)
-                for tab in (self.tab_flash, self.tab_tools, self.tab_apps):
+                for tab in (self.tab_easy, self.tab_flash, self.tab_tools, self.tab_apps):
                     walk(tab)
             elif not busy and self._locked_btns:
                 for c in self._locked_btns:
@@ -1957,6 +1957,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         self.tabs = ctk.CTkTabview(self, height=280 if self.compact else 420)
         self.tabs.grid(row=2, column=0, padx=16, pady=(0, 4), sticky="nsew")
+        self.tab_easy = self.tabs.add(T("🚀 新手"))
         self.tab_flash = self.tabs.add(T("⚡ 刷機"))
         self.tab_tools = self.tabs.add(T("🧰 裝置工具"))
         self.tab_apps = self.tabs.add(T("📦 App 管理"))
@@ -1966,10 +1967,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             seg.grid_configure(sticky="ew")
         except Exception:
             pass
-        for t in (self.tab_flash, self.tab_tools, self.tab_apps):
+        for t in (self.tab_easy, self.tab_flash, self.tab_tools, self.tab_apps):
             t.grid_columnconfigure(0, weight=1)
             t.grid_rowconfigure(0, weight=1)
         self.tabs.configure(command=self.on_tab_change)
+        self.build_easy_tab(self.tab_easy)
         self.build_flash_tab(self.tab_flash)
         # 「裝置工具」「App 管理」兩頁元件很多（約佔啟動時間一半），等主視窗畫出來之後再建，啟動變快
         self._rest_built = False
@@ -3677,12 +3679,87 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             if lvl < LOW_BATTERY:
                 text += T("（電量偏低）")
                 color = ("#B91C1C", "#F87171")
+        self._update_easy_steps()
         try:
             self.status_label.configure(text=text, **({"text_color": color} if color else {}))
             if color is None:
                 self.status_label.configure(text_color=self._status_color_default)
         except Exception:
             pass
+
+    def _update_easy_steps(self):
+        """新手首頁的步驟列：①連接 ②取得並修補 boot ③刷入，標出目前做到哪一步"""
+        try:
+            ok = self.dev_mode is not None and self.dev_mode not in ("unauthorized", "offline")
+            have = bool(self.patched_boot_path.get().strip())
+            cur = 1 if not ok else (3 if have else 2)
+            for i, (lab, name) in enumerate(self._easy_steps, 1):
+                if i < cur:
+                    lab.configure(text=f"✅ {name}", fg_color=("#16A34A", "#166534"), text_color="white")
+                elif i == cur:
+                    lab.configure(text=f"👉 {name}", fg_color=("#2563EB", "#1D4ED8"), text_color="white")
+                else:
+                    lab.configure(text=f"{i}. {name}", fg_color=("#D1D5DB", "#374151"), text_color=("#374151", "#D1D5DB"))
+            hint = {1: T("先用 USB 線接上手機，並在手機上允許 USB 偵錯。"),
+                    2: T("手機已連線。下一步：選 ROM 取出 boot，推到手機用 Magisk 修補。"),
+                    3: T("修補完成。最後一步：把修補好的 boot 刷回手機。")}[cur]
+            self._easy_hint.configure(text=hint)
+        except Exception:
+            pass
+
+    def goto_tab(self, name):
+        try:
+            self.tabs.set(T(name))
+            self.on_tab_change()
+        except Exception:
+            pass
+
+    def build_easy_tab(self, tab):
+        """新手首頁：3 步驟＋大按鈕；進階功能都在其他分頁"""
+        top = ctk.CTkScrollableFrame(tab, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="nsew")
+        top.grid_columnconfigure((0, 1, 2), weight=1, uniform="e")
+        bar = ctk.CTkFrame(top, fg_color="transparent")
+        bar.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=(6, 2))
+        bar.grid_columnconfigure((0, 1, 2), weight=1, uniform="s")
+        self._easy_steps = []
+        for i, name in enumerate((T("連接手機"), T("取得並修補 boot"), T("刷入")), 0):
+            lab = ctk.CTkLabel(bar, text="", height=34, corner_radius=8, font=ctk.CTkFont(size=15, weight="bold"))
+            lab.grid(row=0, column=i, padx=4, sticky="ew")
+            self._easy_steps.append((lab, name))
+        self._easy_hint = ctk.CTkLabel(top, text="", font=ctk.CTkFont(size=14), anchor="w", justify="left", wraplength=800)
+        self._easy_hint.grid(row=1, column=0, columnspan=3, padx=12, pady=(4, 8), sticky="ew")
+        big = ctk.CTkFont(size=17, weight="bold")
+
+        def card(col, color, hover, title, desc, cmd, tip=None):
+            f = ctk.CTkFrame(top)
+            f.grid(row=2, column=col, padx=6, pady=4, sticky="nsew")
+            b = ctk.CTkButton(f, text=title, command=cmd, height=64, font=big, fg_color=color, hover_color=hover)
+            b.pack(fill="x", padx=10, pady=(10, 4))
+            ctk.CTkLabel(f, text=desc, justify="left", anchor="w", wraplength=230, text_color=C_MUTED).pack(
+                fill="x", padx=12, pady=(0, 10))
+            if tip:
+                Tooltip(b, tip)
+            return b
+
+        card(0, "#2563EB", "#1D4ED8", T("① 連接手機"), T("偵測手機並讀取資訊。安全，不會改動手機。"), self.refresh_device_info)
+        card(1, "#2563EB", "#1D4ED8", T("② 取出 boot 並修補"), T("從 ROM 取出 boot，推到手機用 Magisk 修補。安全，還沒有刷入。"),
+             lambda: self.goto_tab("⚡ 刷機"))
+        card(2, "#DC2626", "#B91C1C", T("③ 刷入修補檔"), T("⚠ 會寫入手機。刷入前會再確認。"), self.pull_and_flash_patched_boot)
+        f = ctk.CTkFrame(top, fg_color="transparent")
+        f.grid(row=3, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
+        f.grid_columnconfigure((0, 1, 2), weight=1, uniform="x")
+        ctk.CTkButton(f, text=T("🛟 一直重開？救援"), height=44, fg_color="#B45309", hover_color="#92400E",
+                      font=ctk.CTkFont(size=15, weight="bold"), command=self.rescue_boot).grid(row=0, column=0, padx=4, sticky="ew")
+        ctk.CTkButton(f, text=T("❓ 連不上？"), height=44, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      font=ctk.CTkFont(size=15), command=self.show_connect_help).grid(row=0, column=1, padx=4, sticky="ew")
+        ctk.CTkButton(f, text=T("🧰 進階功能（完整刷機、工具、App）"), height=44, fg_color=C_GRAY_BTN,
+                      hover_color=C_GRAY_HOVER, font=ctk.CTkFont(size=15),
+                      command=lambda: self.goto_tab("⚡ 刷機")).grid(row=0, column=2, padx=4, sticky="ew")
+        ctk.CTkLabel(top, text=T("顏色說明：藍＝安全（只讀取、不改手機）　紅＝會寫入手機　橘＝救援　灰＝說明或進階"),
+                     font=ctk.CTkFont(size=13), text_color=C_MUTED, anchor="w").grid(
+            row=4, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
+        self._update_easy_steps()
 
     def show_connect_help(self):
         """偵測不到手機時的檢查清單，附上常用的修復按鈕"""
@@ -9894,6 +9971,22 @@ EN = {
     "輸入指令，例如 adb devices、fastboot getvar all（help 查看說明，↑↓ 翻歷史）": "Type a command, e.g. adb devices, fastboot getvar all (help for help, ↑↓ history)",
     "系統 (ADB)": "System (ADB)",
     "這個功能需要手機在「{need}」模式。\n目前狀態：{now}": "This needs the phone in \"{need}\" mode.\nCurrent state: {now}",
+    "🚀 新手": "🚀 Easy",
+    "① 連接手機": "① Connect phone",
+    "偵測手機並讀取資訊。安全，不會改動手機。": "Detects the phone and reads its info. Safe, changes nothing.",
+    "② 取出 boot 並修補": "② Extract & patch boot",
+    "從 ROM 取出 boot，推到手機用 Magisk 修補。安全，還沒有刷入。": "Extract boot from the ROM and patch it with Magisk on the phone. Safe, nothing is flashed yet.",
+    "③ 刷入修補檔": "③ Flash patched boot",
+    "⚠ 會寫入手機。刷入前會再確認。": "⚠ Writes to the phone. You will be asked to confirm first.",
+    "連接手機": "Connect phone",
+    "取得並修補 boot": "Get & patch boot",
+    "刷入": "Flash",
+    "先用 USB 線接上手機，並在手機上允許 USB 偵錯。": "Connect the phone with a USB cable and allow USB debugging on it.",
+    "手機已連線。下一步：選 ROM 取出 boot，推到手機用 Magisk 修補。": "Phone connected. Next: pick the ROM, extract boot and patch it with Magisk on the phone.",
+    "修補完成。最後一步：把修補好的 boot 刷回手機。": "Patched. Last step: flash the patched boot back to the phone.",
+    "🛟 一直重開？救援": "🛟 Bootloop? Rescue",
+    "🧰 進階功能（完整刷機、工具、App）": "🧰 Advanced (full flash, tools, apps)",
+    "顏色說明：藍＝安全（只讀取、不改手機）\u3000紅＝會寫入手機\u3000橘＝救援\u3000灰＝說明或進階": "Colors: blue = safe (read-only)  red = writes to the phone  orange = rescue  gray = help/advanced",
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
