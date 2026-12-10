@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.36"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.37"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -3707,6 +3707,56 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception:
             pass
 
+    def easy_first_run(self):
+        """第一次開啟：簡短導覽"""
+        try:
+            self.settings["easy_seen"] = True
+            self.save_settings()
+            messagebox.showinfo(T("歡迎使用"), T(
+                "第一次使用？照「🚀 新手」首頁三步驟走就好：\n\n"
+                "① 連接手機：USB 線接上，手機允許 USB 偵錯\n"
+                "② 選 ROM → 取出 boot 並推到手機，用 Magisk 修補\n"
+                "③ 刷入修補檔（刷入前會再讓你確認）\n\n"
+                "顏色：藍＝安全、紅＝會寫入手機、橘＝救援。\n"
+                "一直重開？按「🛟 一直重開？救援」。"))
+        except Exception:
+            pass
+
+    def easy_pick_rom(self):
+        f = filedialog.askopenfilename(title=T("選擇 ROM"), initialdir=self.last_dir("rom"),
+                                       filetypes=[(T("ROM / payload"), "*.zip *.bin"), (T("所有檔案"), "*.*")])
+        if f:
+            self.rom_path.set(f)
+            try:
+                self.remember_dir("rom", f)
+            except Exception:
+                pass
+            try:
+                self.confirm_rom_matches(f)  # 機型不符或檔案損毀會直接警告
+            except Exception:
+                pass
+
+    def easy_extract_push(self):
+        """② 一次做完：（沒選 ROM 先選）→ 取出 boot → 推到手機"""
+        if not os.path.isfile(self.rom_path.get().strip()):
+            self.easy_pick_rom()
+            if not os.path.isfile(self.rom_path.get().strip()):
+                return
+        part = self.root_partition.get()
+        self.extract_boot_from_rom()
+
+        def poll(n=0):
+            try:
+                busy = str(self.btn_extract_boot.cget("state")) == "disabled"
+            except Exception:
+                return
+            if busy and n < 600:
+                self.after(1000, lambda: poll(n + 1))
+                return
+            if os.path.isfile(self.img_paths[part].get().strip()) and self.dev_mode == "adb":
+                self.push_boot_to_phone()
+        self.after(1500, poll)
+
     def goto_tab(self, name):
         try:
             self.tabs.set(T(name))
@@ -3733,7 +3783,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         def card(col, color, hover, title, desc, cmd, tip=None):
             f = ctk.CTkFrame(top)
-            f.grid(row=2, column=col, padx=6, pady=4, sticky="nsew")
+            f.grid(row=3, column=col, padx=6, pady=4, sticky="nsew")
             b = ctk.CTkButton(f, text=title, command=cmd, height=64, font=big, fg_color=color, hover_color=hover)
             b.pack(fill="x", padx=10, pady=(10, 4))
             ctk.CTkLabel(f, text=desc, justify="left", anchor="w", wraplength=230, text_color=C_MUTED).pack(
@@ -3742,12 +3792,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 Tooltip(b, tip)
             return b
 
+        rr = ctk.CTkFrame(top)
+        rr.grid(row=2, column=0, columnspan=3, padx=6, pady=(0, 6), sticky="ew")
+        rr.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(rr, text=T("ROM 檔案："), font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, padx=(12, 6), pady=8)
+        ctk.CTkEntry(rr, textvariable=self.rom_path, placeholder_text=T("選擇手機目前裝的那版 ROM（.zip 或 payload.bin）")).grid(
+            row=0, column=1, padx=4, pady=8, sticky="ew")
+        ctk.CTkButton(rr, text=T("瀏覽..."), width=90, command=self.easy_pick_rom).grid(row=0, column=2, padx=(4, 12), pady=8)
         card(0, "#2563EB", "#1D4ED8", T("① 連接手機"), T("偵測手機並讀取資訊。安全，不會改動手機。"), self.refresh_device_info)
-        card(1, "#2563EB", "#1D4ED8", T("② 取出 boot 並修補"), T("從 ROM 取出 boot，推到手機用 Magisk 修補。安全，還沒有刷入。"),
-             lambda: self.goto_tab("⚡ 刷機"))
+        card(1, "#2563EB", "#1D4ED8", T("② 取出 boot 並推到手機"), T("從 ROM 取出 boot 推到手機，再用手機上的 Magisk 修補。安全，還沒有刷入。"),
+             self.easy_extract_push)
         card(2, "#DC2626", "#B91C1C", T("③ 刷入修補檔"), T("⚠ 會寫入手機。刷入前會再確認。"), self.pull_and_flash_patched_boot)
         f = ctk.CTkFrame(top, fg_color="transparent")
-        f.grid(row=3, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
+        f.grid(row=4, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
         f.grid_columnconfigure((0, 1, 2), weight=1, uniform="x")
         ctk.CTkButton(f, text=T("🛟 一直重開？救援"), height=44, fg_color="#B45309", hover_color="#92400E",
                       font=ctk.CTkFont(size=15, weight="bold"), command=self.rescue_boot).grid(row=0, column=0, padx=4, sticky="ew")
@@ -3758,8 +3815,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                       command=lambda: self.goto_tab("⚡ 刷機")).grid(row=0, column=2, padx=4, sticky="ew")
         ctk.CTkLabel(top, text=T("顏色說明：藍＝安全（只讀取、不改手機）　紅＝會寫入手機　橘＝救援　灰＝說明或進階"),
                      font=ctk.CTkFont(size=13), text_color=C_MUTED, anchor="w").grid(
-            row=4, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
+            row=5, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
         self._update_easy_steps()
+        if not self.settings.get("easy_seen"):
+            self.after(1200, self.easy_first_run)
 
     def show_connect_help(self):
         """偵測不到手機時的檢查清單，附上常用的修復按鈕"""
@@ -5934,8 +5993,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         self.tlog(T("❌ 找不到修補後的 .img 檔案！請確認手機已開啟 USB 偵錯且完成修補，或在「修補後鏡像」欄位手動選擇檔案。"))
                         return
                     warn = self.patch_warning(part, patched_local)
-                    if warn and not self.ask_main(messagebox.askyesno, T("刷入修補檔前確認"),
-                                                  T("刷入前有幾點要注意：\n\n{w}\n\n仍要繼續刷入嗎？", w=warn)):
+                    try:
+                        size_mb = os.path.getsize(patched_local) / 1048576
+                    except OSError:
+                        size_mb = 0
+                    summary = T("即將刷入：\n分割區：{p}\n檔案：{f}（{m:.1f} MB）", p=part, f=os.path.basename(patched_local), m=size_mb) + self.device_desc()
+                    body = summary + ("\n\n" + T("⚠ 有幾點要注意：\n{w}", w=warn) if warn else "") + "\n\n" + T("確定要刷入嗎？刷壞可用「🛟 救援」刷回原廠。")
+                    if not self.ask_main(messagebox.askyesno, T("刷入修補檔前確認"), body):
                         self.tlog(T("⏹ 已取消刷入修補檔"))
                         return
                     if self.dev_mode != "fastboot":
@@ -9987,6 +10051,16 @@ EN = {
     "🛟 一直重開？救援": "🛟 Bootloop? Rescue",
     "🧰 進階功能（完整刷機、工具、App）": "🧰 Advanced (full flash, tools, apps)",
     "顏色說明：藍＝安全（只讀取、不改手機）\u3000紅＝會寫入手機\u3000橘＝救援\u3000灰＝說明或進階": "Colors: blue = safe (read-only)  red = writes to the phone  orange = rescue  gray = help/advanced",
+    '② 取出 boot 並推到手機': '② Extract boot & push to phone',
+    '從 ROM 取出 boot 推到手機，再用手機上的 Magisk 修補。安全，還沒有刷入。': 'Extract boot from the ROM, push it to the phone, then patch it with Magisk there. Safe, nothing is flashed yet.',
+    '歡迎使用': 'Welcome',
+    '第一次使用？照「🚀 新手」首頁三步驟走就好：\n\n① 連接手機：USB 線接上，手機允許 USB 偵錯\n② 選 ROM → 取出 boot 並推到手機，用 Magisk 修補\n③ 刷入修補檔（刷入前會再讓你確認）\n\n顏色：藍＝安全、紅＝會寫入手機、橘＝救援。\n一直重開？按「🛟 一直重開？救援」。': 'First time? Just follow the three steps on the 🚀 Easy tab:\n\n① Connect: plug in USB and allow USB debugging on the phone\n② Pick the ROM → extract boot and push it to the phone, patch it with Magisk\n③ Flash the patched file (you\'ll be asked to confirm first)\n\nColors: blue = safe, red = writes to the phone, orange = rescue.\nBootloop? Press "🛟 Bootloop? Rescue".',
+    '選擇 ROM': 'Choose ROM',
+    'ROM 檔案：': 'ROM file:',
+    '選擇手機目前裝的那版 ROM（.zip 或 payload.bin）': 'Pick the ROM version currently on the phone (.zip or payload.bin)',
+    '即將刷入：\n分割區：{p}\n檔案：{f}（{m:.1f} MB）': 'About to flash:\nPartition: {p}\nFile: {f} ({m:.1f} MB)',
+    '確定要刷入嗎？刷壞可用「🛟 救援」刷回原廠。': 'Flash now? If it goes wrong, "🛟 Rescue" flashes the original back.',
+    '⚠ 有幾點要注意：\n{w}': '⚠ Things to note:\n{w}',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
