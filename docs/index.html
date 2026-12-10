@@ -238,12 +238,20 @@ footer{border-top:1px solid var(--line);padding:26px 20px;text-align:center;colo
 <!-- ============ 電腦版 ============ -->
 <section id="pc">
   <h2>🖥️ 電腦版功能詳解</h2>
-  <p class="lead">三個分頁：⚡ 刷機、🧰 裝置工具、📦 App 管理。最上方的狀態列顯示目前模式、型號、代號、槽位與 Bootloader 狀態。</p>
+  <p class="lead">四個分頁：🚀 新手（預設）、⚡ 刷機、🧰 裝置工具、📦 App 管理。新手首頁只要照三步驟走：連接手機 → 取得並修補 boot → 刷入；顏色＝風險（藍＝安全、紅＝會寫入手機、橘＝救援）。最上方的狀態列顯示目前模式、型號、代號、槽位與 Bootloader 狀態。</p>
   <div class="shots pcs">
+    <img src="screenshot-easy.png" alt="電腦版：新手首頁" loading="lazy">
     <img src="screenshot.png" alt="電腦版：刷機頁" loading="lazy">
     <img src="screenshot-tools.png" alt="電腦版：裝置工具" loading="lazy">
     <img src="screenshot-apps.png" alt="電腦版：App 管理" loading="lazy">
     <img src="screenshot-sideload.png" alt="電腦版：Sideload" loading="lazy">
+  </div>
+
+  <h3>🚀 新手首頁</h3>
+  <div class="grid">
+    <div class="card"><h4>三步驟列</h4><p>連接手機 → 取得並修補 boot → 刷入。偵測到手機就自動打勾，並用一句話告訴你下一步。</p></div>
+    <div class="card"><h4>三顆大按鈕</h4><p>連接手機、取出 boot 並修補、刷入修補檔。另有「一直重開？救援」「連不上？」「進階功能」。</p></div>
+    <div class="card"><h4>顏色代表風險</h4><p>藍＝安全（只讀取）、紅＝會寫入手機、橘＝救援、灰＝說明或進階。</p></div>
   </div>
 
   <h3>⚡ 刷機</h3>
@@ -384,11 +392,12 @@ footer{border-top:1px solid var(--line);padding:26px 20px;text-align:center;colo
 <script>
 (function(){
   var S=[
+   {i:"screenshot-easy.png",t:"電腦版：新手首頁",d:"預設首頁。頂端三步驟列自動標出做到哪一步；三顆大按鈕：連接手機、取出 boot 並修補、刷入修補檔。藍＝安全、紅＝會寫入手機、橘＝救援。"},
    {i:"screenshot.png",t:"電腦版：刷機",d:"上方狀態列顯示目前模式與機型；中間是鏡像欄位（每列有「⚡ 刷入」）與一鍵流程、Root 步驟；下方是日誌與命令列。"},
    {i:"screenshot-tools.png",t:"電腦版：裝置工具",d:"重啟到各模式、截圖錄影、Logcat、無線 ADB，以及進階工具（驗證分割區、增量 OTA、App 資料備份、多機同時操作）。"},
    {i:"screenshot-apps.png",t:"電腦版：App 管理",d:"清單有圖示、名稱、版本、大小與安裝日期；批次安裝 APK／XAPK、備份、分類、停用與移除。"},
    {i:"screenshot-sideload.png",t:"電腦版：Sideload",d:"Recovery 下 Sideload ROM／Magisk，顯示進度、速度與剩餘時間。"},
-   {i:"mobile/02-connected.png",t:"手機版：連線",d:"OTG 或 Wi-Fi 連上對方手機後，顯示型號、Android 版本、槽位、Bootloader 狀態與電量。"},
+   {i:"mobile/02-connected.png",t:"手機版：連線",d:"最上方有三步驟（① 連接 ② 選檔 ③ 刷入）和一顆大按鈕：未連線是藍色「用 USB 線連接」，連線後變紅色「前往刷機」。連上後顯示型號、Android 版本、槽位、Bootloader 狀態與電量。"},
    {i:"mobile/06-flash.png",t:"手機版：刷機",d:"一鍵流程、刷入任一分割區、快速按鈕、Sideload ROM、備份還原、切換槽位。"},
    {i:"mobile/03-tools.png",t:"手機版：工具",d:"重啟模式、截圖、備份分割區、驗證分割區、Logcat、錄影與刷機紀錄。"},
    {i:"mobile/04-apps.png",t:"手機版：App 管理",d:"圖示與分類、搜尋與排序、安裝 APK／XAPK、備份、App 資料備份還原。"},
