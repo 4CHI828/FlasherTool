@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>刷機小幫手-奇奇828 使用說明</title>
+<meta name="description" content="刷機小幫手（FlasherTool）電腦版與手機版的功能詳解、圖解流程與常見問題。">
+<style>
+:root{--bg:#0f1420;--card:#171e2e;--card2:#1e2740;--line:#2a3555;--text:#e6ebf5;--mute:#93a0bd;--blue:#3b82f6;--green:#10b981;--orange:#f59e0b;--red:#ef4444;--purple:#8b5cf6;--teal:#14b8a6}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 "Noto Sans TC","Microsoft JhengHei","PingFang TC",system-ui,sans-serif}
+a{color:#7cb2ff;text-decoration:none}a:hover{text-decoration:underline}
+header.hero{padding:56px 20px 40px;text-align:center;background:linear-gradient(180deg,#1b2540,var(--bg))}
+.hero h1{margin:0 0 8px;font-size:clamp(28px,5vw,44px)}
+.hero p{margin:0 auto 22px;max-width:720px;color:var(--mute)}
+.btns{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.btn{display:inline-block;padding:12px 22px;border-radius:10px;font-weight:700;color:#fff}
+.btn.pc{background:var(--blue)}.btn.mb{background:var(--green)}.btn.gh{background:#334155}
+.btn:hover{filter:brightness(1.12);text-decoration:none}
+nav.top{position:sticky;top:0;z-index:20;background:rgba(15,20,32,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);overflow-x:auto;white-space:nowrap}
+nav.top a{display:inline-block;padding:12px 16px;color:var(--mute);font-size:14px}
+nav.top a:hover{color:#fff;text-decoration:none}
+main{max-width:1060px;margin:0 auto;padding:0 20px 80px}
+section{padding-top:56px}
+h2{font-size:28px;margin:0 0 6px}
+h2 small{font-size:14px;color:var(--mute);font-weight:400;margin-left:8px}
+h3{font-size:20px;margin:30px 0 8px}
+.lead{color:var(--mute);margin:0 0 22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px 22px;margin:14px 0}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+.card h4{margin:0 0 6px;font-size:17px}
+.card p{margin:4px 0;color:#c4cde0;font-size:15px}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:99px;background:#26324f;color:#9db4e8;margin-right:6px}
+.tag.new{background:#14532d;color:#86efac}
+.diagram{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:16px 0;overflow-x:auto}
+.diagram svg{display:block;margin:0 auto;max-width:100%;height:auto}
+.diagram figcaption,.cap{color:var(--mute);font-size:14px;text-align:center;margin-top:8px}
+figure{margin:0}
+.shots{display:flex;gap:12px;overflow-x:auto;padding:6px 0 12px}
+.shots img{height:420px;border-radius:12px;border:1px solid var(--line);flex:none}
+.shots.pcs img{height:auto;width:min(86vw,520px)}
+details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 18px;margin:10px 0}
+summary{cursor:pointer;font-weight:700}
+details p,details ol,details ul{color:#c4cde0;font-size:15px;margin:8px 0}
+code,kbd{background:#0b101b;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:.9em}
+pre{background:#0b101b;border:1px solid var(--line);border-radius:10px;padding:12px 14px;overflow-x:auto}
+ol.steps{counter-reset:s;list-style:none;padding:0}
+ol.steps li{counter-increment:s;position:relative;padding:8px 0 8px 46px;margin:6px 0}
+ol.steps li:before{content:counter(s);position:absolute;left:0;top:6px;width:32px;height:32px;border-radius:50%;background:var(--blue);display:grid;place-items:center;font-weight:700}
+.note{border-left:4px solid var(--orange);background:#2a2314;padding:10px 14px;border-radius:0 10px 10px 0;margin:14px 0;color:#f5deb3;font-size:15px}
+.ok{border-left-color:var(--green);background:#0f2a22;color:#b7ecd8}
+/* 導覽動畫 */
+.tour{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px;margin:16px 0}
+.tour .stage{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:center}
+.tour .stage img{width:100%;border-radius:12px;border:1px solid var(--line);max-height:560px;object-fit:contain;background:#0b101b}
+.tour h4{margin:0 0 6px;font-size:20px}
+.tour p{color:#c4cde0}
+.tour .ctl{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+.tour button{background:#26324f;border:0;color:#fff;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:14px}
+.tour button:hover{background:#34457a}
+.dots{display:flex;gap:6px;flex:1;justify-content:center}
+.dots i{width:9px;height:9px;border-radius:50%;background:#3a4a73;cursor:pointer}
+.dots i.on{background:var(--blue)}
+.bar{height:3px;background:#26324f;border-radius:3px;margin-top:10px;overflow:hidden}
+.bar b{display:block;height:100%;width:0;background:var(--blue)}
+@media(max-width:720px){.tour .stage{grid-template-columns:1fr}.shots img{height:340px}}
+footer{border-top:1px solid var(--line);padding:26px 20px;text-align:center;color:var(--mute);font-size:14px}
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <h1>📱 刷機小幫手-奇奇828</h1>
+  <p>通用 Android 刷機與 Root 圖形化工具：電腦版（Windows）＋手機版（用一支手機刷另一支）。這裡有每個功能的詳細說明、圖解流程與常見問題。</p>
+  <div class="btns">
+    <a class="btn pc" href="https://github.com/4CHI828/FlasherTool/releases/latest">⬇️ 下載電腦版 FlasherTool.exe</a>
+    <a class="btn mb" href="https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true">⬇️ 下載手機版 APK</a>
+    <a class="btn gh" href="https://github.com/4CHI828/FlasherTool">GitHub 專案</a>
+  </div>
+</header>
+
+<nav class="top">
+  <a href="#overview">總覽</a><a href="#tour">畫面導覽</a><a href="#flows">圖解流程</a><a href="#pc">電腦版功能</a><a href="#mobile">手機版功能</a><a href="#root">Root 教學</a><a href="#rescue">一直重開／救機</a><a href="#faq">常見問題</a>
+</nav>
+
+<main>
+
+<!-- ============ 總覽 ============ -->
+<section id="overview">
+  <h2>總覽 <small>先選你要用哪一版</small></h2>
+  <p class="lead">兩個版本互補：電腦版功能最完整；手機版適合手邊沒有電腦時，用另一支手機（OTG 線或 Wi-Fi）幫忙救機、刷機。</p>
+  <div class="grid">
+    <div class="card"><h4>🖥️ 電腦版（Windows）</h4>
+      <p>一鍵完整刷機、Bootloader 解鎖、分割區備份還原、Root（Magisk／KSU／APatch）、App 管理與圖示、多支手機同時操作。</p>
+      <p>下載後直接開啟 <code>FlasherTool.exe</code>，不用安裝；第一次使用會引導下載 ADB／Fastboot 與 USB 驅動。</p></div>
+    <div class="card"><h4>📲 手機版（Android 10+）</h4>
+      <p>用 OTG 線把「主控手機」接到「被刷手機」，可在系統、Recovery、Bootloader 任何模式操作；也能用 Wi-Fi 無線偵錯。</p>
+      <p>可刷鏡像、Sideload ROM、切槽位、管理 App、備份還原、從 ROM 提取 boot 並修補。</p></div>
+  </div>
+  <div class="note">⚠️ 刷機有風險：請先確認手機型號與 ROM 相符、電量充足、重要資料已備份。工具已內建機型檢查、電量檢查與刷入前確認，但最後的決定仍然在你。</div>
+</section>
+
+<!-- ============ 導覽 ============ -->
+<section id="tour">
+  <h2>畫面導覽 <small>自動播放，可暫停或手動切換</small></h2>
+  <p class="lead">不用安裝就能先看一圈：電腦版與手機版的主要畫面。</p>
+  <div class="tour" id="tourBox">
+    <div class="stage">
+      <img id="tImg" alt="畫面">
+      <div><h4 id="tTitle"></h4><p id="tText"></p></div>
+    </div>
+    <div class="bar"><b id="tBar"></b></div>
+    <div class="ctl">
+      <button id="tPrev">◀ 上一張</button><button id="tPlay">⏸ 暫停</button><button id="tNext">下一張 ▶</button>
+      <div class="dots" id="tDots"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 圖解 ============ -->
+<section id="flows">
+  <h2>圖解流程</h2>
+  <p class="lead">四張圖看懂：怎麼連線、一鍵刷機的流程、Root 怎麼做、出事怎麼救。</p>
+
+  <h3>① 手機有哪幾種模式？連線方式與能做的事</h3>
+  <figure class="diagram">
+    <svg id="d1" viewBox="0 0 900 300" role="img" aria-label="手機模式與可做的事">
+      <defs><style>
+        #d1 .b{fill:#1e2740;stroke:#3b82f6;stroke-width:2;rx:12}
+        #d1 .t{fill:#e6ebf5;font:600 16px "Noto Sans TC",sans-serif}
+        #d1 .s{fill:#93a0bd;font:13px "Noto Sans TC",sans-serif}
+      </style></defs>
+      <rect class="b" x="20" y="40" width="200" height="220" rx="12"/>
+      <text class="t" x="120" y="72" text-anchor="middle">🟢 系統（開機）</text>
+      <text class="s" x="34" y="104">需開「USB 偵錯」</text>
+      <text class="s" x="34" y="130">• 截圖／錄影／Logcat</text>
+      <text class="s" x="34" y="152">• App 管理、安裝 APK</text>
+      <text class="s" x="34" y="174">• 備份分割區（需 Root）</text>
+      <text class="s" x="34" y="196">• 推 boot 去修補</text>
+      <text class="s" x="34" y="218">• 無線偵錯（Wi-Fi）</text>
+      <rect class="b" x="250" y="40" width="200" height="220" rx="12" style="stroke:#f59e0b"/>
+      <text class="t" x="350" y="72" text-anchor="middle">🟠 Recovery</text>
+      <text class="s" x="264" y="104">電源鍵＋音量鍵進入</text>
+      <text class="s" x="264" y="130">• Sideload ROM／Magisk</text>
+      <text class="s" x="264" y="152">• 備份分割區（多數有 root）</text>
+      <text class="s" x="264" y="174">• 重啟到各模式</text>
+      <text class="s" x="264" y="196">• Logcat</text>
+      <rect class="b" x="480" y="40" width="200" height="220" rx="12" style="stroke:#ef4444"/>
+      <text class="t" x="580" y="72" text-anchor="middle">🔴 Bootloader</text>
+      <text class="s" x="494" y="104">Fastboot（兔子畫面）</text>
+      <text class="s" x="494" y="130">• 刷 boot／recovery 等鏡像</text>
+      <text class="s" x="494" y="152">• 解鎖 Bootloader</text>
+      <text class="s" x="494" y="174">• 切換 A／B 槽位</text>
+      <text class="s" x="494" y="196">• 救援：刷回原廠鏡像</text>
+      <rect class="b" x="710" y="40" width="170" height="220" rx="12" style="stroke:#8b5cf6"/>
+      <text class="t" x="795" y="72" text-anchor="middle">🟣 Fastbootd</text>
+      <text class="s" x="722" y="104">使用者空間 Fastboot</text>
+      <text class="s" x="722" y="130">• 刷 system／vendor</text>
+      <text class="s" x="722" y="152">• 動態分割區（super）</text>
+      <text class="s" x="722" y="174">• 手機版自動調整大小</text>
+    </svg>
+    <figcaption>工具會自動偵測目前模式，不能做的事會提示你先切換模式。</figcaption>
+  </figure>
+
+  <h3>② 一鍵完整刷機流程</h3>
+  <figure class="diagram">
+    <svg id="d2" viewBox="0 0 900 200" role="img" aria-label="一鍵完整刷機">
+      <defs><style>#d2 .n{fill:#1e2740;stroke:#3b82f6;stroke-width:2}#d2 .t{fill:#e6ebf5;font:600 14px "Noto Sans TC",sans-serif}#d2 .s{fill:#93a0bd;font:12px "Noto Sans TC",sans-serif}#d2 .a{stroke:#93a0bd;stroke-width:2;fill:none}</style>
+      <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#93a0bd"/></marker></defs>
+      <g>
+        <rect class="n" x="10" y="50" width="130" height="90" rx="12"/><text class="t" x="75" y="84" text-anchor="middle">① 備份</text><text class="s" x="75" y="106" text-anchor="middle">boot／vbmeta…</text><text class="s" x="75" y="124" text-anchor="middle">（有 Root 才做）</text>
+        <rect class="n" x="190" y="50" width="130" height="90" rx="12"/><text class="t" x="255" y="84" text-anchor="middle">② 前置鏡像</text><text class="s" x="255" y="106" text-anchor="middle">Fastboot 刷入</text><text class="s" x="255" y="124" text-anchor="middle">有選的才刷</text>
+        <rect class="n" x="370" y="50" width="130" height="90" rx="12"/><text class="t" x="435" y="84" text-anchor="middle">③ 進 Recovery</text><text class="s" x="435" y="106" text-anchor="middle">自動重啟</text><text class="s" x="435" y="124" text-anchor="middle">必要時提示操作</text>
+        <rect class="n" x="550" y="50" width="130" height="90" rx="12"/><text class="t" x="615" y="84" text-anchor="middle">④ Sideload ROM</text><text class="s" x="615" y="106" text-anchor="middle">顯示進度與速度</text><text class="s" x="615" y="124" text-anchor="middle">中斷可重傳</text>
+        <rect class="n" x="730" y="50" width="130" height="90" rx="12" style="stroke:#10b981"/><text class="t" x="795" y="84" text-anchor="middle">⑤ Root＋開機</text><text class="s" x="795" y="106" text-anchor="middle">Magisk／KSU zip</text><text class="s" x="795" y="124" text-anchor="middle">重啟進系統</text>
+      </g>
+      <path class="a" d="M140,95 L186,95" marker-end="url(#ar)"/><path class="a" d="M320,95 L366,95" marker-end="url(#ar)"/>
+      <path class="a" d="M500,95 L546,95" marker-end="url(#ar)"/><path class="a" d="M680,95 L726,95" marker-end="url(#ar)"/>
+      <text class="s" x="450" y="180" text-anchor="middle">ROM 先檢查：機型不符警告、損壞或下載不完整直接擋下；電量不足也會提醒</text>
+    </svg>
+    <figcaption>只有「需要你動手」的地方才會跳提示，其餘自動進行。</figcaption>
+  </figure>
+
+  <h3>③ Root 流程（從 ROM 提取 → 修補 → 刷入）</h3>
+  <figure class="diagram">
+    <svg id="d3" viewBox="0 0 900 290" role="img" aria-label="Root 流程">
+      <defs><style>#d3 .n{fill:#1e2740;stroke:#3b82f6;stroke-width:2}#d3 .g{stroke:#10b981}#d3 .o{stroke:#f59e0b}#d3 .t{fill:#e6ebf5;font:600 14px "Noto Sans TC",sans-serif}#d3 .s{fill:#93a0bd;font:12px "Noto Sans TC",sans-serif}#d3 .a{stroke:#93a0bd;stroke-width:2;fill:none}</style>
+      <marker id="ar2" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#93a0bd"/></marker></defs>
+      <rect class="n" x="10" y="20" width="200" height="92" rx="12"/><text class="t" x="110" y="52" text-anchor="middle">6a 從 ROM 提取</text><text class="s" x="110" y="74" text-anchor="middle">有 payload.bin：解出 boot</text><text class="s" x="110" y="92" text-anchor="middle">沒有（非 A/B）：直接取 .img</text>
+      <rect class="n o" x="250" y="20" width="200" height="92" rx="12"/><text class="t" x="350" y="52" text-anchor="middle">6b 推送到手機</text><text class="s" x="350" y="74" text-anchor="middle">同時記下「原廠鏡像」</text><text class="s" x="350" y="92" text-anchor="middle">與來源 ROM（救援用）</text>
+      <rect class="n" x="490" y="20" width="200" height="92" rx="12"/><text class="t" x="590" y="52" text-anchor="middle">手機上的 Root App 修補</text><text class="s" x="590" y="74" text-anchor="middle">Magisk／KernelSU／APatch</text><text class="s" x="590" y="92" text-anchor="middle">「安裝 → 選擇並修補檔案」</text>
+      <rect class="n g" x="730" y="20" width="160" height="92" rx="12"/><text class="t" x="810" y="52" text-anchor="middle">6c 拉回並刷入</text><text class="s" x="810" y="74" text-anchor="middle">自動拉回修補檔</text><text class="s" x="810" y="92" text-anchor="middle">進 Fastboot 刷入、重啟</text>
+      <path class="a" d="M210,66 L246,66" marker-end="url(#ar2)"/><path class="a" d="M450,66 L486,66" marker-end="url(#ar2)"/><path class="a" d="M690,66 L726,66" marker-end="url(#ar2)"/>
+      <rect x="250" y="150" width="440" height="110" rx="12" fill="#2a2314" stroke="#f59e0b" stroke-width="2"/>
+      <text class="t" x="470" y="180" text-anchor="middle" style="fill:#fcd34d">刷入前自動檢查（6c／⚡ 刷入）</text>
+      <text class="s" x="270" y="206" style="fill:#f5deb3">• 修補用的原廠鏡像來自哪個 ROM，跟目前 ROM 欄位一致嗎？</text>
+      <text class="s" x="270" y="226" style="fill:#f5deb3">• 修補檔是不是比最近一次 6b 還舊？</text>
+      <text class="s" x="270" y="246" style="fill:#f5deb3">• 有沒有原廠備份可以救援？有疑慮會先請你確認</text>
+      <path class="a" d="M810,112 L810,205 L694,205" marker-end="url(#ar2)" stroke-dasharray="5 4"/>
+    </svg>
+    <figcaption>最重要的一條規則：修補檔必須來自「手機現在裝的那一版 ROM」的 boot。</figcaption>
+  </figure>
+
+  <h3>④ 一直重開了怎麼救？</h3>
+  <figure class="diagram">
+    <svg id="d4" viewBox="0 0 900 190" role="img" aria-label="救機流程">
+      <defs><style>#d4 .n{fill:#1e2740;stroke:#ef4444;stroke-width:2}#d4 .g{stroke:#10b981}#d4 .t{fill:#e6ebf5;font:600 14px "Noto Sans TC",sans-serif}#d4 .s{fill:#93a0bd;font:12px "Noto Sans TC",sans-serif}#d4 .a{stroke:#93a0bd;stroke-width:2;fill:none}</style>
+      <marker id="ar3" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#93a0bd"/></marker></defs>
+      <rect class="n" x="10" y="40" width="160" height="90" rx="12"/><text class="t" x="90" y="74" text-anchor="middle">手機一直重開</text><text class="s" x="90" y="96" text-anchor="middle">長按 電源＋音量減</text><text class="s" x="90" y="114" text-anchor="middle">進入 Fastboot</text>
+      <rect class="n" x="215" y="40" width="190" height="90" rx="12"/><text class="t" x="310" y="74" text-anchor="middle">🛟 7. 救援</text><text class="s" x="310" y="96" text-anchor="middle">刷回原廠（沒修補）鏡像</text><text class="s" x="310" y="114" text-anchor="middle">或最近一次備份</text>
+      <rect class="n g" x="450" y="40" width="160" height="90" rx="12"/><text class="t" x="530" y="74" text-anchor="middle">能開機了</text><text class="s" x="530" y="96" text-anchor="middle">暫時沒有 Root</text><text class="s" x="530" y="114" text-anchor="middle">資料都還在</text>
+      <rect class="n" x="655" y="40" width="235" height="90" rx="12" style="stroke:#f59e0b"/><text class="t" x="772" y="68" text-anchor="middle">重做 Root</text><text class="s" x="772" y="90" text-anchor="middle">用「同一版 ROM」的 boot 重新修補</text><text class="s" x="772" y="108" text-anchor="middle">還是重開 → 試 🔓 vbmeta 關閉驗證</text>
+      <path class="a" d="M170,85 L211,85" marker-end="url(#ar3)"/><path class="a" d="M405,85 L446,85" marker-end="url(#ar3)"/><path class="a" d="M610,85 L651,85" marker-end="url(#ar3)"/>
+      <text class="s" x="450" y="170" text-anchor="middle">按「📖 一直重開怎麼辦」可隨時看到這份說明</text>
+    </svg>
+  </figure>
+
+  <h3>⑤ 手機版：兩支手機怎麼接？</h3>
+  <figure class="diagram">
+    <svg id="d5" viewBox="0 0 900 220" role="img" aria-label="手機版連線方式">
+      <defs><style>#d5 .p{fill:#1e2740;stroke:#10b981;stroke-width:2}#d5 .q{fill:#1e2740;stroke:#f59e0b;stroke-width:2}#d5 .t{fill:#e6ebf5;font:600 14px "Noto Sans TC",sans-serif}#d5 .s{fill:#93a0bd;font:12px "Noto Sans TC",sans-serif}#d5 .a{stroke:#93a0bd;stroke-width:3;fill:none}</style></defs>
+      <rect class="p" x="30" y="30" width="120" height="160" rx="16"/><text class="t" x="90" y="100" text-anchor="middle">主控手機</text><text class="s" x="90" y="122" text-anchor="middle">裝刷機小幫手</text>
+      <rect class="q" x="330" y="30" width="120" height="160" rx="16"/><text class="t" x="390" y="100" text-anchor="middle">被刷手機</text><text class="s" x="390" y="122" text-anchor="middle">任何模式</text>
+      <path class="a" d="M150,80 L330,80"/><text class="t" x="240" y="68" text-anchor="middle">🔌 OTG 線</text><text class="s" x="240" y="104" text-anchor="middle">雙頭 Type-C 或 OTG 轉接頭</text>
+      <path class="a" d="M150,150 L330,150" stroke-dasharray="8 6"/><text class="t" x="240" y="138" text-anchor="middle">📶 Wi-Fi 無線偵錯</text><text class="s" x="240" y="172" text-anchor="middle">同一個 Wi-Fi，IP 或 QR 配對</text>
+      <rect x="500" y="40" width="380" height="140" rx="12" fill="#171e2e" stroke="#2a3555"/>
+      <text class="t" x="520" y="68">OTG：Bootloader／Recovery 都能刷</text>
+      <text class="s" x="520" y="92">• 主控手機要是「主動供電的一方」，接上後若被反向充電</text>
+      <text class="s" x="520" y="110">  請重新啟用 OTG 或換方向／換線</text>
+      <text class="t" x="520" y="140">Wi-Fi：只能在系統裡用（Android 11+ 配對碼）</text>
+      <text class="s" x="520" y="162">• 適合截圖、管理 App、裝 APK，不能在 Bootloader 使用</text>
+    </svg>
+  </figure>
+</section>
+
+<!-- ============ 電腦版 ============ -->
+<section id="pc">
+  <h2>🖥️ 電腦版功能詳解</h2>
+  <p class="lead">三個分頁：⚡ 刷機、🧰 裝置工具、📦 App 管理。最上方的狀態列顯示目前模式、型號、代號、槽位與 Bootloader 狀態。</p>
+  <div class="shots pcs">
+    <img src="screenshot.png" alt="電腦版：刷機頁" loading="lazy">
+    <img src="screenshot-tools.png" alt="電腦版：裝置工具" loading="lazy">
+    <img src="screenshot-apps.png" alt="電腦版：App 管理" loading="lazy">
+    <img src="screenshot-sideload.png" alt="電腦版：Sideload" loading="lazy">
+  </div>
+
+  <h3>⚡ 刷機</h3>
+  <div class="grid">
+    <div class="card"><h4>一鍵完整刷機</h4><p>前置鏡像 → Recovery → Sideload ROM → Magisk／KSU → 開機。刷前自動備份、ROM 先檢查、電量檢查。</p></div>
+    <div class="card"><h4>鏡像拖放區</h4><p>把 img／zip／apk 或整個資料夾拖進視窗，依檔名與內容自動歸類（boot、init_boot、vendor_boot、dtbo、recovery、ROM、Magisk）。</p></div>
+    <div class="card"><h4>每個鏡像列的「⚡ 刷入」 <span class="tag new">新</span></h4><p>選好檔案後，直接在該列按「⚡ 刷入」，只刷這一個分割區，不用整批。刷修補過的鏡像會先比對來源 ROM。</p></div>
+    <div class="card"><h4>機型防呆</h4><p>從 ROM 讀出適用機型，跟手機代號不符就警告。選到沒有 payload.bin 的 ROM（非 A/B）會提示改為直接取 .img。</p></div>
+    <div class="card"><h4>Bootloader 解鎖</h4><p>一般機型一鍵 <code>fastboot flashing unlock</code>；小米／Redmi／POCO 提供解鎖助手，帶你走完 Mi Unlock。</p></div>
+    <div class="card"><h4>分割區備份／還原</h4><p>備份 boot、init_boot、vendor_boot、dtbo、vbmeta、recovery（需 Root 或 Recovery），附 SHA-256，可一鍵刷回。</p></div>
+    <div class="card"><h4>Root：6a／6b／6c</h4><p>提取 → 推送 → 手機修補 → 拉回刷入。詳見「<a href="#root">Root 教學</a>」。</p></div>
+    <div class="card"><h4>🛟 救援／🔓 vbmeta／📖 說明 <span class="tag new">新</span></h4><p>一直重開時刷回原廠鏡像；需要時關閉 vbmeta 驗證；內建步驟說明。</p></div>
+    <div class="card"><h4>槽位管理與重啟</h4><p>切換 A／B 槽，重新啟動到系統、Bootloader、Recovery、Fastbootd。</p></div>
+  </div>
+
+  <h3>🧰 裝置工具</h3>
+  <div class="grid">
+    <div class="card"><h4>📸 截圖／錄影／Logcat</h4><p>手機截圖、螢幕錄影，Logcat 檢視器可依等級與關鍵字篩選、暫停、存檔。</p></div>
+    <div class="card"><h4>📶 無線 ADB</h4><p>配對、連線、QR Code 配對；可一鍵把手機版 App 安裝到手機。</p></div>
+    <div class="card"><h4>🧪 進階工具 <span class="tag new">新</span></h4><p>驗證分割區（SHA-256 逐位元比對）、從增量 OTA 提取鏡像、App 資料備份／還原（需 Root）、多支手機同時操作。</p></div>
+    <div class="card"><h4>USB 驅動（Windows）</h4><p>偵測不到手機時自動判斷是否缺驅動，一鍵下載 Google USB 驅動並安裝；非 Google 名單的品牌引導到原廠頁面。</p></div>
+  </div>
+
+  <h3>📦 App 管理</h3>
+  <div class="grid">
+    <div class="card"><h4>清單與圖示 <span class="tag new">新</span></h4><p>顯示圖示、名稱、套件名稱、版本、APK 大小、安裝日期、類型；可排序與搜尋。名稱與圖示由 <code>flasher_helper.jar</code> 在手機端讀取，不需要 Root。</p></div>
+    <div class="card"><h4>批次安裝 APK／XAPK <span class="tag new">新</span></h4><p>支援 .apk、.apks、.xapk、.apkm，可多選、整個資料夾或拖進視窗。安裝前顯示版本並跟手機上的比較，失敗項目可「重試失敗」；XAPK 內的 OBB 會自動放入。</p></div>
+    <div class="card"><h4>備份 APK、自訂分類</h4><p>右鍵或「🏷 分類」設定分類並備份到手機，可把選取 App 的桌面圖示合併成資料夾。</p></div>
+    <div class="card"><h4>停用／啟用／移除</h4><p>移除僅針對目前使用者，可用指令恢復。</p></div>
+  </div>
+
+  <h3>其他</h3>
+  <div class="grid">
+    <div class="card"><h4>🔄 自動更新</h4><p>檢查 GitHub 新版，下載、校驗 SHA-256，先試跑確認能啟動才換檔；更新後有問題，命令列輸入 <code>rollback</code> 回到上一版。</p></div>
+    <div class="card"><h4>⌨️ 內建命令列</h4><p>可直接輸入 adb／fastboot／系統指令，輸入 <code>help</code> 查看說明，↑↓ 翻歷史指令。</p></div>
+    <div class="card"><h4>🌐 介面</h4><p>繁體中文／English、淺色／深色主題、字體 小／中／大。設定可匯出、匯入。</p></div>
+  </div>
+</section>
+
+<!-- ============ 手機版 ============ -->
+<section id="mobile">
+  <h2>📲 手機版功能詳解</h2>
+  <p class="lead">五個分頁：連線、刷機、工具、App、指令。需要 Android 10 以上；Wi-Fi 配對碼需要對方 Android 11 以上。</p>
+  <div class="shots">
+    <img src="mobile/01-start.png" alt="啟動" loading="lazy">
+    <img src="mobile/02-connected.png" alt="連線" loading="lazy">
+    <img src="mobile/06-flash.png" alt="刷機" loading="lazy">
+    <img src="mobile/03-tools.png" alt="工具" loading="lazy">
+    <img src="mobile/04-apps.png" alt="App 管理" loading="lazy">
+    <img src="mobile/05-command.png" alt="指令" loading="lazy">
+  </div>
+
+  <h3>📶 連線</h3>
+  <div class="grid">
+    <div class="card"><h4>🔌 OTG 線連接</h4><p>對方在系統、Recovery、Bootloader 任何模式都可以，插線時自動開啟。顯示型號、Android 版本、槽位、Bootloader 狀態、電量。</p></div>
+    <div class="card"><h4>Wi-Fi 與 QR 配對</h4><p>輸入 IP 連線、配對碼配對、自動搜尋區網內的手機，或讓對方掃 QR Code。連線歷史會顯示手機型號。</p></div>
+    <div class="card"><h4>📌 主畫面捷徑 <span class="tag new">新</span></h4><p>長按 App 圖示可直接「用 USB 連接」、「自動搜尋」，並列出最近連過的手機（數量可設定）。</p></div>
+  </div>
+
+  <h3>⚡ 刷機（OTG）</h3>
+  <div class="grid">
+    <div class="card"><h4>🚀 一鍵完整流程</h4><p>前置鏡像 → Recovery → Sideload ROM → Root；刷前自動備份、Sideload 中斷可重傳。</p></div>
+    <div class="card"><h4>刷入任一分割區</h4><p>含 system／vendor／super 等大檔，自動分段，動態分割區自動調整大小；一次刷多個鏡像（依檔名對應）。boot、init_boot、vendor_boot、dtbo、recovery 有快速按鈕 <span class="tag new">新</span>。</p></div>
+    <div class="card"><h4>♻️ 從備份還原</h4><p>依檔名刷回原分割區，刷壞時可救回。</p></div>
+    <div class="card"><h4>🔎 ROM 檢查</h4><p>機型不符警告、損壞或下載不完整直接擋下。</p></div>
+    <div class="card"><h4>🩹 Root 不用電腦</h4><p>從 ROM 提取 boot／init_boot（payload.bin 或非 A/B 的 .img），推到對方用 Magisk 修補，自動拉回並刷入。增量 OTA 可搭配舊版鏡像還原 <span class="tag new">新</span>。</p></div>
+    <div class="card"><h4>🔍 驗證分割區 <span class="tag new">新</span></h4><p>刷完開機進系統（需 Root）後，選剛刷的 .img 與對方分割區做 SHA-256 比對。</p></div>
+  </div>
+
+  <h3>🧰 工具／📦 App／⌨️ 指令</h3>
+  <div class="grid">
+    <div class="card"><h4>🧰 工具</h4><p>重啟到各模式、擷取對方畫面、備份分割區（需 Root）、開啟 5555 埠、Logcat、錄影、刷機紀錄（可匯出匯入 <span class="tag new">新</span>）。</p></div>
+    <div class="card"><h4>📦 App 管理</h4><p>圖示、名稱、版本、大小；分類、排序、搜尋，分批載入更順；安裝 APK（.apk／.apks／.xapk）並自動推 OBB <span class="tag new">新</span>；備份 APK；停用、啟用、移除；App 資料備份／還原（需 Root）<span class="tag new">新</span>。</p></div>
+    <div class="card"><h4>⌨️ 指令</h4><p>在對方手機執行 shell 指令，內建常用指令，彩色日誌可複製、匯出。</p></div>
+    <div class="card"><h4>💡 錯誤中文說明</h4><p>Bootloader 鎖定、沒有分割區、配對、USB 傳輸、APK 安裝失敗等，自動補上說明與解法。</p></div>
+    <div class="card"><h4>🛡️ 刷機安全</h4><p>螢幕常亮、通知列顯示進度、檢查兩支手機電量。</p></div>
+    <div class="card"><h4>🔄 自動升級</h4><p>啟動時檢查 GitHub 新版，按「下載並安裝」升級（驗證 SHA-256）；第一次需允許「安裝未知應用程式」，允許後會自動接著下載。</p></div>
+  </div>
+</section>
+
+<!-- ============ Root 教學 ============ -->
+<section id="root">
+  <h2>Root 教學 <small>以電腦版為例</small></h2>
+  <ol class="steps">
+    <li><b>準備</b>：解鎖 Bootloader；手機開「USB 偵錯」並接上電腦；在手機裝好 Magisk／KernelSU／APatch App（狀態列「⬇️ Root」可下載並推送安裝）。</li>
+    <li><b>選 ROM</b>：在「ROM 刷機包」選手機<b>現在裝的那一版</b>的 zip。</li>
+    <li><b>6a 提取</b>：按「📦 6a. 從 ROM 提取鏡像」。A/B 機型會從 payload.bin 解出；非 A/B（例如 Redmi K20 Pro）會直接從 zip 取出 .img。</li>
+    <li><b>6b 推送</b>：按「📲 6b. 推送鏡像至手機修補」。這一步也會記下原廠鏡像，之後救援用。</li>
+    <li><b>手機上修補</b>：打開 Root App →「安裝 → 選擇並修補一個檔案」，選剛推過去的檔案。</li>
+    <li><b>6c 拉回並刷入</b>：按「🔥 6c」，自動拉回修補檔、進 Fastboot 刷入並重啟。刷之前會先比對來源 ROM。</li>
+    <li><b>確認</b>：開機後打開 Root App，首頁應顯示已安裝；如果提示「需要額外設置」，完成並重啟一次。</li>
+  </ol>
+  <div class="note">Android 13 之後出廠的機型，Root 目標多半是 <code>init_boot</code>，不是 <code>boot</code>；請在「Root 目標分割區」選對。</div>
+  <div class="note">4b「Sideload 刷入 Magisk」的下載選單只有 Magisk，因為只有 Magisk 能在 Recovery 直接 Sideload。KernelSU／KernelSU Next／APatch 請用上面的 6a–6c 流程。</div>
+</section>
+
+<!-- ============ 救機 ============ -->
+<section id="rescue">
+  <h2>一直重開／救機</h2>
+  <ol class="steps">
+    <li>手機關機，長按「電源＋音量減」進入 Fastboot，接上電腦。</li>
+    <li>電腦版按「🛟 7. 救援：刷回原廠鏡像」；沒有記錄時，在該分割區那一列選沒修補過的鏡像，按「⚡ 刷入」。手機版用「刷入鏡像」選 boot。</li>
+    <li>重啟進系統，確認能開機（這時沒有 Root，資料都還在）。</li>
+    <li>用「跟手機現在同一版 ROM」的 boot 重做 6a→6b→修補→6c。</li>
+    <li>仍然重開：試「🔓 刷入 vbmeta（關閉驗證）」，並確認 Root 目標分割區（boot 或 init_boot）選對。</li>
+  </ol>
+  <div class="note ok">刷機前在系統裡先做「分割區備份」（需 Root），之後就不用到處找原廠檔。</div>
+</section>
+
+<!-- ============ FAQ ============ -->
+<section id="faq">
+  <h2>常見問題</h2>
+  <details><summary>電腦版出現「Failed to extract payload.bin」</summary>
+    <p>非 A/B 機型（例如 Redmi K20 Pro）的 ROM 沒有 payload.bin。v1.3.29 起會自動改成直接從 zip 取出 boot.img。</p></details>
+  <details><summary>更新後出現 <code>No module named '_socket'</code></summary>
+    <p>舊版的「檢查更新」重新啟動時沒清掉環境變數，已在 v1.3.35 修正。從舊版更新時再手動開一次 <code>FlasherTool.exe</code> 即可；之後的更新會先試跑確認能啟動才換檔，也能用 <code>rollback</code> 回上一版。</p></details>
+  <details><summary>「unknown encoding: idna」下載 Magisk 失敗</summary><p>v1.3.28 起已修正，請更新。</p></details>
+  <details><summary>手機版「Stream open actively rejected by remote peer」</summary>
+    <p>多半是對方停在 Sideload 模式或 USB 資料過期。手機版會自動偵測模式、清除殘留資料並重試；仍然發生請拔線重插，或讓對方重新進 Recovery／重開機。</p></details>
+  <details><summary>手機版連不上（OTG）</summary>
+    <ol><li>確認用的是能傳資料的線，不是只能充電的線。</li><li>主控手機被反向充電時，重新啟用 OTG 或換方向。</li><li>系統模式要在對方手機按「允許 USB 偵錯」。</li></ol></details>
+  <details><summary>安裝手機版時出現 Google Play 安全防護的掃描提示</summary>
+    <p>這是未上架 Play 的自簽 APK 都會遇到的提示，選「仍要安裝」即可；用電腦版的「📶 無線 ADB → 安裝手機版 App」透過 ADB 安裝則不會跳出。</p></details>
+  <details><summary>防毒軟體攔截 FlasherTool.exe</summary>
+    <p>單檔 EXE 啟動時會解壓縮到暫存資料夾，少數防毒軟體會誤刪裡面的檔案。請把程式資料夾加入排除，並從 GitHub Releases 下載、用 SHA-256 核對。</p></details>
+  <details><summary>刷了 Root 後一直重開</summary><p>看上面的「<a href="#rescue">一直重開／救機</a>」。</p></details>
+  <details><summary>哪裡回報問題？</summary>
+    <p>到 <a href="https://github.com/4CHI828/FlasherTool/issues">GitHub Issues</a> 貼上畫面與日誌（可用「匯出日誌」）。</p></details>
+</section>
+
+</main>
+
+<footer>
+  刷機小幫手-奇奇828（FlasherTool）　·　<a href="https://github.com/4CHI828/FlasherTool">GitHub</a>　·　<a href="https://github.com/4CHI828/FlasherTool/releases/latest">最新版</a>
+  <div style="margin-top:6px">刷機有風險，請自行評估並備份資料。</div>
+</footer>
+
+<script>
+(function(){
+  var S=[
+   {i:"screenshot.png",t:"電腦版：刷機",d:"上方狀態列顯示目前模式與機型；中間是鏡像欄位（每列有「⚡ 刷入」）與一鍵流程、Root 步驟；下方是日誌與命令列。"},
+   {i:"screenshot-tools.png",t:"電腦版：裝置工具",d:"重啟到各模式、截圖錄影、Logcat、無線 ADB，以及進階工具（驗證分割區、增量 OTA、App 資料備份、多機同時操作）。"},
+   {i:"screenshot-apps.png",t:"電腦版：App 管理",d:"清單有圖示、名稱、版本、大小與安裝日期；批次安裝 APK／XAPK、備份、分類、停用與移除。"},
+   {i:"screenshot-sideload.png",t:"電腦版：Sideload",d:"Recovery 下 Sideload ROM／Magisk，顯示進度、速度與剩餘時間。"},
+   {i:"mobile/02-connected.png",t:"手機版：連線",d:"OTG 或 Wi-Fi 連上對方手機後，顯示型號、Android 版本、槽位、Bootloader 狀態與電量。"},
+   {i:"mobile/06-flash.png",t:"手機版：刷機",d:"一鍵流程、刷入任一分割區、快速按鈕、Sideload ROM、備份還原、切換槽位。"},
+   {i:"mobile/03-tools.png",t:"手機版：工具",d:"重啟模式、截圖、備份分割區、驗證分割區、Logcat、錄影與刷機紀錄。"},
+   {i:"mobile/04-apps.png",t:"手機版：App 管理",d:"圖示與分類、搜尋與排序、安裝 APK／XAPK、備份、App 資料備份還原。"},
+   {i:"mobile/05-command.png",t:"手機版：指令",d:"在對方手機執行 shell 指令，內建常用指令，日誌可複製。"}
+  ];
+  var cur=0,playing=true,ms=5000,t0=Date.now(),timer;
+  var img=document.getElementById("tImg"),ti=document.getElementById("tTitle"),tx=document.getElementById("tText"),
+      bar=document.getElementById("tBar"),dots=document.getElementById("tDots"),pl=document.getElementById("tPlay");
+  S.forEach(function(_,k){var d=document.createElement("i");d.onclick=function(){go(k)};dots.appendChild(d)});
+  function show(){var s=S[cur];img.src=s.i;img.alt=s.t;ti.textContent=s.t;tx.textContent=s.d;
+    [].forEach.call(dots.children,function(d,k){d.className=k===cur?"on":""});t0=Date.now();}
+  function go(k){cur=(k+S.length)%S.length;show()}
+  document.getElementById("tPrev").onclick=function(){go(cur-1)};
+  document.getElementById("tNext").onclick=function(){go(cur+1)};
+  pl.onclick=function(){playing=!playing;pl.textContent=playing?"⏸ 暫停":"▶ 播放";t0=Date.now()};
+  setInterval(function(){
+    if(!playing){return}
+    var p=(Date.now()-t0)/ms; bar.style.width=Math.min(100,p*100)+"%";
+    if(p>=1)go(cur+1);
+  },60);
+  show();
+})();
+</script>
+</body>
+</html>
