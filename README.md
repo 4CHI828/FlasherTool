@@ -1,5 +1,7 @@
 # 刷機小幫手-奇奇828（FlasherTool）
 
+**繁體中文** · [English](README.en.md)
+
 通用 Android 刷機與 Root 圖形化工具（Python + customtkinter），適用 A/B 分區機型。
 
 **[⬇️ 下載最新版 FlasherTool.exe](https://github.com/4CHI828/FlasherTool/releases/latest)**　·　**[📖 使用說明網頁（圖解流程、功能詳解、常見問題）](https://4chi828.github.io/FlasherTool/)**
