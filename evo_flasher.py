@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.37"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.38"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -3798,7 +3798,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkLabel(rr, text=T("ROM 檔案："), font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, padx=(12, 6), pady=8)
         ctk.CTkEntry(rr, textvariable=self.rom_path, placeholder_text=T("選擇手機目前裝的那版 ROM（.zip 或 payload.bin）")).grid(
             row=0, column=1, padx=4, pady=8, sticky="ew")
-        ctk.CTkButton(rr, text=T("瀏覽..."), width=90, command=self.easy_pick_rom).grid(row=0, column=2, padx=(4, 12), pady=8)
+        ctk.CTkButton(rr, text=T("瀏覽..."), width=90, command=self.easy_pick_rom).grid(row=0, column=2, padx=4, pady=8)
+        ctk.CTkButton(rr, text=T("📥 從手機提取目前 boot"), width=170, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=self.extract_current_boot).grid(row=0, column=3, padx=(4, 12), pady=8)
         card(0, "#2563EB", "#1D4ED8", T("① 連接手機"), T("偵測手機並讀取資訊。安全，不會改動手機。"), self.refresh_device_info)
         card(1, "#2563EB", "#1D4ED8", T("② 取出 boot 並推到手機"), T("從 ROM 取出 boot 推到手機，再用手機上的 Magisk 修補。安全，還沒有刷入。"),
              self.easy_extract_push)
@@ -6048,6 +6050,35 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         threading.Thread(target=task, daemon=True).start()
 
+    def extract_current_boot(self):
+        """從手機提取目前的 boot（或 init_boot）.img；需要 Root（系統或 Recovery）"""
+        part = self.root_partition.get()
+        if self.dev_mode == "fastboot":
+            messagebox.showinfo(T("從手機提取 boot"), T("Fastboot 模式讀不出分割區內容。\n\n請開機進系統（手機需已 Root）或進 Recovery 再試；沒有 Root 的話，請用「② 取出 boot 並推到手機」從 ROM 取得原廠 boot。"))
+            return
+        if not self.require_mode(("adb", "recovery"), T("從手機提取 boot")):
+            return
+
+        def task():
+            try:
+                with self.busy():
+                    self._last_backup_folder = None
+                    self._do_backup([part], open_folder=False)
+                    folder = self._last_backup_folder
+                    img = os.path.join(folder, f"{part}.img") if folder else ""
+                    if not os.path.isfile(img):
+                        return
+                    self.ui(lambda: self.img_paths[part].set(img))
+                    self.tlog(T("📥 已提取目前的 {p}：{f}", p=part, f=img))
+                    self.ui(lambda: messagebox.showinfo(
+                        T("提取完成"),
+                        T("已從手機提取目前的 {p}.img：\n{f}\n\n注意：這是手機「現在」的 {p}。如果手機已經 Root，這份就是修補過的，不能當原廠救援檔；原廠檔請從 ROM 取出。", p=part, f=img)))
+                    open_path(folder)
+            except Exception as e:
+                self.tlog(T("❌ 提取發生錯誤：{e}", e=e))
+
+        threading.Thread(target=task, daemon=True).start()
+
     def pre_flash_backup(self, parts):
         """刷入前自動備份即將被覆蓋的分割區（手機在系統且有 Root，或在 Recovery 時才做得到）"""
         parts = [p for p in parts if p in BACKUP_PARTS]
@@ -6086,6 +6117,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         codename = self.device_info.get("codename") or "device"
         folder = os.path.join(get_exe_dir(), "backups", f"{codename}_{suffix.lstrip('_') or 'noslot'}_{timestamp()}")
         os.makedirs(folder, exist_ok=True)
+        self._last_backup_folder = folder
 
         # 先估算勾選分割區的總大小，電腦空間不夠就先警告，免得備份到一半失敗
         need = 0
@@ -10061,6 +10093,13 @@ EN = {
     '即將刷入：\n分割區：{p}\n檔案：{f}（{m:.1f} MB）': 'About to flash:\nPartition: {p}\nFile: {f} ({m:.1f} MB)',
     '確定要刷入嗎？刷壞可用「🛟 救援」刷回原廠。': 'Flash now? If it goes wrong, "🛟 Rescue" flashes the original back.',
     '⚠ 有幾點要注意：\n{w}': '⚠ Things to note:\n{w}',
+    '📥 從手機提取目前 boot': '📥 Extract current boot from phone',
+    '從手機提取 boot': 'Extract boot from phone',
+    'Fastboot 模式讀不出分割區內容。\n\n請開機進系統（手機需已 Root）或進 Recovery 再試；沒有 Root 的話，請用「② 取出 boot 並推到手機」從 ROM 取得原廠 boot。': 'Fastboot mode cannot read partitions.\n\nBoot into the system (rooted phone) or Recovery and try again. Without root, use "② Extract boot & push to phone" to get the stock boot from the ROM.',
+    '📥 已提取目前的 {p}：{f}': '📥 Extracted the current {p}: {f}',
+    '提取完成': 'Extraction done',
+    '已從手機提取目前的 {p}.img：\n{f}\n\n注意：這是手機「現在」的 {p}。如果手機已經 Root，這份就是修補過的，不能當原廠救援檔；原廠檔請從 ROM 取出。': "Extracted the phone's current {p}.img:\n{f}\n\nNote: this is the {p} on the phone right now. If the phone is already rooted it is the patched one and cannot serve as the stock rescue file; get the stock file from the ROM.",
+    '❌ 提取發生錯誤：{e}': '❌ Extraction error: {e}',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",

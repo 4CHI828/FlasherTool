@@ -801,6 +801,16 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    private fun extractCurrentBoot() {
+        if (!requireConn()) return
+        val opts = arrayOf("boot", "init_boot（Android 13+ 新機）")
+        AlertDialog.Builder(this).setTitle("提取哪一個？")
+            .setItems(opts) { _, i ->
+                io.execute { doBackup(listOf(if (i == 0) "boot" else "init_boot")) }
+            }
+            .setNegativeButton("取消", null).show()
+    }
+
     private fun showRescueHelp() {
         android.app.AlertDialog.Builder(this).setTitle("一直重開怎麼辦")
             .setMessage("1. 讓對方手機進 Fastboot（關機後按住 電源鍵＋音量減）\n2. 這支手機用 OTG 線連上，到「刷機」頁\n3. 用「💾 刷入鏡像」把沒修補的原廠 boot 刷回去\n4. 重開機，應該就能正常開機（會失去 Root）\n\n原廠 boot 可以從該版 ROM 的 payload.bin 取出。")
@@ -1249,6 +1259,7 @@ class MainActivity : AppCompatActivity() {
         col.addView(card {
             addView(TextView(this@MainActivity).apply { text = "👉 ② 選檔　③ 刷入"; setTextColor(fg); textSize = 16f; setTypeface(typeface, Typeface.BOLD) })
             addView(hint("只刷一個檔：用下面紅色「💾 刷入鏡像」，選分割區和檔案，刷入前會再確認。整包換 ROM：用紫色「🚀 一鍵流程」。\n顏色：紅＝會寫入對方手機、藍／灰＝安全。"))
+            addView(button("📥 從手機提取目前 boot.img（需 Root）", "#475569") { extractCurrentBoot() })
             addView(button("🛟 一直重開？看救援方法", "#B45309") { showRescueHelp() })
         })
         col.addView(hint("刷機要用 OTG 線連接（Bootloader／Recovery 模式沒有 Wi-Fi）。先在「連線」頁按「🔌 用 USB 線連接」。"))
