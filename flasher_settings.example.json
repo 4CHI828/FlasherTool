@@ -1,0 +1,26 @@
+{
+  "_說明": "設定檔範例。程式第一次執行會在 FlasherTool.exe（或 evo_flasher.py）旁邊自動建立 flasher_settings.json，不需要手動複製這個檔。flasher_settings.json 含個人路徑，已列在 .gitignore，不會被提交。",
+  "platform_tools_dir": "",
+  "paths": {
+    "boot": "",
+    "init_boot": "",
+    "vendor_boot": "",
+    "dtbo": "",
+    "recovery": "",
+    "rom": "",
+    "addon": "",
+    "patched": ""
+  },
+  "root_partition": "boot",
+  "backup_parts": {
+    "boot": true,
+    "init_boot": true,
+    "vendor_boot": false,
+    "dtbo": false,
+    "vbmeta": true,
+    "recovery": false
+  },
+  "theme": "dark",
+  "lang": "zh",
+  "font_size": "m"
+}

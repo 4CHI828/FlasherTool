@@ -13,3 +13,12 @@ extracted_images/
 .flasher_history
 drivers/
 app_icons_cache.json
+# 個人設定與紀錄（含電腦使用者名稱、路徑），不要提交；範例見 flasher_settings.example.json
+flasher_settings.json
+flasher_settings.json.bak
+flash_history.jsonl
+restore_points.json
+# 小米驅動放在 GitHub Release（標籤 drivers）的附件，不放在原始碼裡
+xiaomi_usb_driver.rar
+xiaomi_usb_driver.zip
+xiaomi_usb_driver.7z

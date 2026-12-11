@@ -109,6 +109,11 @@ jobs:
           python -m pip install pyflakes
           python tests/check.py
 
+      - name: 單元測試（鏡像判斷、ROM、payload 解包、bsdiff、設定檔、驅動下載核對）
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -v
+
       - name: 打包 FlasherTool.exe
         shell: pwsh
         run: |

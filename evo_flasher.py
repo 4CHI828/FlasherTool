@@ -39,10 +39,15 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.39"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.40"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
+# 小米 USB 驅動不放在原始碼裡，放在固定標籤 drivers 的 Release 附件；下載後核對 SHA-256，內容不符就不安裝
+XIAOMI_DRIVER_NAME = "xiaomi_usb_driver.rar"
+XIAOMI_DRIVER_URL = f"https://github.com/{GITHUB_REPO}/releases/download/drivers/{XIAOMI_DRIVER_NAME}"
+XIAOMI_DRIVER_SHA256 = "2d826ddf740164a66313055e0332ffb9a80ce21d6184dd1bcd7b61a837790c97"
+XIAOMI_DRIVER_SIZE = 8672261
 
 IS_WIN = os.name == "nt"
 EXE_SUFFIX = ".exe" if IS_WIN else ""
@@ -267,6 +272,33 @@ def rom_target_devices(path):
         if t and t not in seen:
             seen.append(t)
     return seen
+
+
+def find_rom_image_member(names, part):
+    """非 A/B 機型的 ROM（沒有 payload.bin）：在 zip 檔名清單裡找 {part}.img 或 images/{part}.img（不分大小寫）"""
+    for n in names:
+        if n.lower() in (f"{part}.img", f"images/{part}.img"):
+            return n
+    return None
+
+
+def download_verified(url, dest, sha256, reporthook=None):
+    """下載到 dest，SHA-256 相符才保留；不符或下載失敗會刪掉暫存檔並拋出例外"""
+    tmp = dest + ".part"
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    try:
+        urllib.request.urlretrieve(url, tmp, reporthook=reporthook)
+        got = file_sha256(tmp)
+        if got.lower() != sha256.lower():
+            raise ValueError(T("下載的檔案內容不符（SHA-256 {g}），已刪除", g=got[:16] + "…"))
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return dest
 
 
 def classify_image(filename):
@@ -4932,7 +4964,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         "小米手機的驅動提示：\n"
         "• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n"
         "• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n"
-        "• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），或把 xiaomi_usb_driver.rar 放在程式資料夾，再按「📦 安裝小米驅動」"
+        "• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），或直接按「📦 安裝小米驅動」（會從刷機小幫手的 GitHub 下載 xiaomi_usb_driver.rar）"
     )
 
     def run_elevated(self, command, name="elevated"):
@@ -4968,12 +5000,39 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     XIAOMI_DRIVER_ARCHIVES = ("xiaomi_usb_driver.rar", "xiaomi_usb_driver.zip", "xiaomi_usb_driver.7z")
 
     def find_xiaomi_archive(self):
-        """程式資料夾裡有沒有放小米驅動壓縮檔 (xiaomi_usb_driver.rar)"""
-        for name in self.XIAOMI_DRIVER_ARCHIVES:
-            path = os.path.join(get_exe_dir(), name)
-            if os.path.isfile(path):
-                return path
+        """程式資料夾（或 drivers 子資料夾，下載的放這裡）裡有沒有小米驅動壓縮檔 (xiaomi_usb_driver.rar)"""
+        for folder in (get_exe_dir(), os.path.join(get_exe_dir(), "drivers")):
+            for name in self.XIAOMI_DRIVER_ARCHIVES:
+                path = os.path.join(folder, name)
+                if os.path.isfile(path):
+                    return path
         return ""
+
+    def _install_xiaomi_archive_task(self, archive=None):
+        """背景執行：沒有 archive 就先從 GitHub Release 下載（核對 SHA-256），再解壓縮並安裝"""
+        with self.busy():
+            self.tlog(T("\n=== 安裝小米 USB 驅動 ==="))
+            if not archive:
+                dest = os.path.join(get_exe_dir(), "drivers", XIAOMI_DRIVER_NAME)
+                self.tlog(T("🌐 正在從刷機小幫手的 GitHub 下載小米驅動：{u}", u=XIAOMI_DRIVER_URL))
+                self.tprogress(0, T("下載小米驅動"))
+                try:
+                    archive = download_verified(XIAOMI_DRIVER_URL, dest, XIAOMI_DRIVER_SHA256,
+                                                self._make_reporthook(T("下載小米驅動")))
+                except Exception as e:
+                    self.tlog(T("❌ 下載小米驅動失敗：{e}", e=e))
+                    self.tlog(T("   可以改用 Mi Flash 的驅動資料夾，或把 xiaomi_usb_driver.rar 放在程式資料夾後再按一次。"))
+                    return
+                self.tlog(T("✅ 下載完成，SHA-256 核對正確：{p}", p=archive))
+            dest = os.path.join(get_exe_dir(), "drivers", "xiaomi_usb_driver")
+            self.tlog(T("📦 解壓縮 {a}", a=archive))
+            ok, info = self.extract_archive(archive, dest)
+            if not ok:
+                self.tlog(T("❌ 解壓縮失敗：{e}", e=info))
+                self.tlog(T("   rar 需要安裝 7-Zip 或 WinRAR（Windows 內建的 tar 有時也能解）。也可以自己解壓縮後，再按這顆按鈕選那個資料夾。"))
+                return
+            self.tlog(T("✅ 已解壓縮到 {d}（使用 {t}）", d=dest, t=info))
+            self._install_folder_task(dest)
 
     def extract_archive(self, archive, dest):
         """解壓縮 zip / rar / 7z 到 dest；回傳 (是否成功, 說明)。rar 需要 7-Zip、WinRAR 或 Windows 內建 tar"""
@@ -5028,19 +5087,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             return
         archive = self.find_xiaomi_archive()
         if archive:
-            def task_archive():
-                with self.busy():
-                    self.tlog(T("\n=== 安裝小米 USB 驅動 ==="))
-                    dest = os.path.join(get_exe_dir(), "drivers", "xiaomi_usb_driver")
-                    self.tlog(T("📦 解壓縮 {a}", a=archive))
-                    ok, info = self.extract_archive(archive, dest)
-                    if not ok:
-                        self.tlog(T("❌ 解壓縮失敗：{e}", e=info))
-                        self.tlog(T("   rar 需要安裝 7-Zip 或 WinRAR（Windows 內建的 tar 有時也能解）。也可以自己解壓縮後，再按這顆按鈕選那個資料夾。"))
-                        return
-                    self.tlog(T("✅ 已解壓縮到 {d}（使用 {t}）", d=dest, t=info))
-                    self._install_folder_task(dest)
-            threading.Thread(target=task_archive, daemon=True).start()
+            threading.Thread(target=lambda: self._install_xiaomi_archive_task(archive), daemon=True).start()
+            return
+        if messagebox.askyesno(
+                T("安裝小米驅動"),
+                T("程式資料夾裡沒有 xiaomi_usb_driver.rar。\n\n要從刷機小幫手的 GitHub 下載小米驅動嗎？（約 {s}，下載後會核對 SHA-256，內容不符就不安裝）\n\n選「否」可改用 Mi Flash 的驅動資料夾，或自己選資料夾。",
+                  s=human_size(XIAOMI_DRIVER_SIZE))):
+            threading.Thread(target=self._install_xiaomi_archive_task, daemon=True).start()
             return
         folder = next((d for d in self.MIFLASH_DRIVER_DIRS if os.path.isdir(d)), "")
         if folder:
@@ -5049,7 +5102,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if not folder:
             if not messagebox.askokcancel(
                 T("選擇驅動資料夾"),
-                T("找不到 xiaomi_usb_driver.rar。\n\n你可以：\n• 把 xiaomi_usb_driver.rar 放在程式（FlasherTool）的同一個資料夾，再按一次這顆按鈕\n• 或現在選擇放有原廠驅動 (.inf) 的資料夾（小米 Mi Flash 的 Driver 資料夾也可以）\n\n程式只會安裝你提供的驅動，不會自己從網路下載來路不明的驅動。")):
+                T("請選擇放有原廠驅動 (.inf) 的資料夾（小米 Mi Flash 的 Driver 資料夾也可以）。\n\n也可以把 xiaomi_usb_driver.rar 放在程式（FlasherTool）的同一個資料夾，再按一次這顆按鈕。")):
                 return
             folder = filedialog.askdirectory(title=T("選擇驅動資料夾"))
             if not folder:
@@ -5796,7 +5849,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     with zipfile.ZipFile(rom) as zf:
                         names = zf.namelist()
                         if "payload.bin" not in names:
-                            direct = next((n for n in names if n.lower() in (f"{part}.img", f"images/{part}.img")), None)
+                            direct = find_rom_image_member(names, part)
                             if direct is None:
                                 imgs = [n for n in names if n.lower().endswith(".img")]
                                 self.tlog(T("❌ 這個 ROM 沒有 payload.bin，也沒有 {p}.img。zip 裡的 .img：{l}", p=part, l=", ".join(imgs[:12]) or T("（沒有）")))
@@ -9975,7 +10028,15 @@ EN = {
     "❌ 解壓縮失敗：{e}": "❌ Extraction failed: {e}",
     "   rar 需要安裝 7-Zip 或 WinRAR（Windows 內建的 tar 有時也能解）。也可以自己解壓縮後，再按這顆按鈕選那個資料夾。": "   A .rar needs 7-Zip or WinRAR (Windows' built-in tar can sometimes do it). You can also extract it yourself and press this button to pick the folder.",
     "✅ 已解壓縮到 {d}（使用 {t}）": "✅ Extracted to {d} (using {t})",
-    "找不到 xiaomi_usb_driver.rar。\n\n你可以：\n• 把 xiaomi_usb_driver.rar 放在程式（FlasherTool）的同一個資料夾，再按一次這顆按鈕\n• 或現在選擇放有原廠驅動 (.inf) 的資料夾（小米 Mi Flash 的 Driver 資料夾也可以）\n\n程式只會安裝你提供的驅動，不會自己從網路下載來路不明的驅動。": "xiaomi_usb_driver.rar not found.\n\nYou can:\n• Put xiaomi_usb_driver.rar in the same folder as the program (FlasherTool) and press this button again\n• Or choose a folder with vendor driver (.inf) files now (Mi Flash's Driver folder works too)\n\nThe tool only installs drivers you provide; it never downloads unknown drivers by itself.",
+    "請選擇放有原廠驅動 (.inf) 的資料夾（小米 Mi Flash 的 Driver 資料夾也可以）。\n\n也可以把 xiaomi_usb_driver.rar 放在程式（FlasherTool）的同一個資料夾，再按一次這顆按鈕。": "Choose a folder with vendor driver (.inf) files (Mi Flash's Driver folder works too).\n\nYou can also put xiaomi_usb_driver.rar in the same folder as the program (FlasherTool) and press this button again.",
+    "安裝小米驅動": "Install Xiaomi driver",
+    "程式資料夾裡沒有 xiaomi_usb_driver.rar。\n\n要從刷機小幫手的 GitHub 下載小米驅動嗎？（約 {s}，下載後會核對 SHA-256，內容不符就不安裝）\n\n選「否」可改用 Mi Flash 的驅動資料夾，或自己選資料夾。": "xiaomi_usb_driver.rar is not in the program folder.\n\nDownload the Xiaomi driver from FlasherTool's GitHub? (about {s}; its SHA-256 is checked and it is not installed if it doesn't match)\n\nChoose \"No\" to use Mi Flash's driver folder or pick a folder yourself.",
+    "🌐 正在從刷機小幫手的 GitHub 下載小米驅動：{u}": "🌐 Downloading the Xiaomi driver from FlasherTool's GitHub: {u}",
+    "下載小米驅動": "Downloading Xiaomi driver",
+    "❌ 下載小米驅動失敗：{e}": "❌ Xiaomi driver download failed: {e}",
+    "   可以改用 Mi Flash 的驅動資料夾，或把 xiaomi_usb_driver.rar 放在程式資料夾後再按一次。": "   You can use Mi Flash's driver folder instead, or put xiaomi_usb_driver.rar in the program folder and press the button again.",
+    "✅ 下載完成，SHA-256 核對正確：{p}": "✅ Download complete, SHA-256 verified: {p}",
+    "下載的檔案內容不符（SHA-256 {g}），已刪除": "The downloaded file does not match (SHA-256 {g}); it was deleted",
     "手機目前的模式": "Phone's current mode",
     "手機現在是停在 Fastboot (Bootloader) 畫面嗎？\n\n是：綁定 Android Bootloader Interface\n否：綁定 Android ADB Interface（系統或 Recovery）": "Is the phone on the Fastboot (Bootloader) screen right now?\n\nYes: bind Android Bootloader Interface\nNo: bind Android ADB Interface (system or Recovery)",
     "❌ 找不到 android_winusb.inf，請先按「🔌 檢查 / 安裝 USB 驅動」下載驅動。": "❌ android_winusb.inf not found; press \"🔌 Check / install USB driver\" to download it first.",
@@ -9999,7 +10060,7 @@ EN = {
     "⚠️ 驅動已裝進系統，但手機還沒綁上：{d}": "⚠️ The drivers are in the system, but the phone isn't bound yet: {d}",
     "   請重新插拔手機；還是不行，按「🔄 重新掃描裝置」，或在裝置管理員對「Android」→ 更新驅動程式 →「讓我從清單中挑選」手動選這個品牌的驅動。": "   Replug the phone; if that fails, press \"🔄 Rescan devices\", or in Device Manager right-click \"Android\" → Update driver → \"Let me pick\" and choose this vendor's driver.",
     "🔄 重新掃描裝置 / 從 Windows Update 找驅動": "🔄 Rescan devices / find driver via Windows Update",
-    "小米手機的驅動提示：\n• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），或把 xiaomi_usb_driver.rar 放在程式資料夾，再按「📦 安裝小米驅動」": "Xiaomi driver tips:\n• In Fastboot it can usually be bound to Google's \"Android Bootloader Interface\" (see manual binding above)\n• Some Xiaomi drivers come from Windows Update: press \"🔄 Rescan devices / find driver via Windows Update\" and make sure Windows may download device drivers\n• Still no luck: install the official Mi Flash tool (it bundles Xiaomi's ADB / Fastboot drivers), or put xiaomi_usb_driver.rar next to the program and press \"📦 Install Xiaomi driver\"",
+    "小米手機的驅動提示：\n• Fastboot 畫面通常可用 Google 驅動的「Android Bootloader Interface」綁定（見上方手動綁定）\n• 小米有些驅動由 Windows Update 提供：按「🔄 重新掃描裝置 / 從 Windows Update 找驅動」，並確認 Windows 允許下載裝置驅動\n• 還是不行：安裝官方 Mi Flash 工具（附小米的 ADB / Fastboot 驅動），或直接按「📦 安裝小米驅動」（會從刷機小幫手的 GitHub 下載 xiaomi_usb_driver.rar）": "Xiaomi driver tips:\n• In Fastboot it can usually be bound to Google's \"Android Bootloader Interface\" (see manual binding above)\n• Some Xiaomi drivers come from Windows Update: press \"🔄 Rescan devices / find driver via Windows Update\" and make sure Windows may download device drivers\n• Still no luck: install the official Mi Flash tool (it bundles Xiaomi's ADB / Fastboot drivers), or just press \"📦 Install Xiaomi driver\" (it downloads xiaomi_usb_driver.rar from FlasherTool's GitHub)",
     "\n=== 重新掃描裝置並讓 Windows 找驅動 ===": "\n=== Rescanning devices and letting Windows find drivers ===",
     "🔐 即將請 Windows 重新掃描硬體，請在跳出的視窗按「是」...": "🔐 Asking Windows to rescan hardware; press Yes in the window that appears...",
     "❌ 重新掃描失敗: {e}": "❌ Rescan failed: {e}",
