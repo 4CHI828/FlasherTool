@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.38"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.39"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -6050,11 +6050,42 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
         threading.Thread(target=task, daemon=True).start()
 
+    def fetch_boot_fastboot(self, part):
+        """Fastboot 模式：用 `fastboot fetch`（Android 11+ 的 fastbootd 才可能支援）不需 Root 讀出分割區"""
+        def task():
+            try:
+                with self.busy():
+                    slot = ""
+                    r = self.run_capture(self.fastboot("getvar", "current-slot"), timeout=20)
+                    m = re.search(r"current-slot:\s*([ab])", (r.stdout or "") + (r.stderr or ""))
+                    if m:
+                        slot = "_" + m.group(1)
+                    folder = os.path.join(get_exe_dir(), "backups", f"fetch_{timestamp()}")
+                    os.makedirs(folder, exist_ok=True)
+                    out = os.path.join(folder, f"{part}.img")
+                    self.tlog(T("📥 嘗試用 fastboot fetch 讀出 {p}{s}（不需 Root，只有部分機型支援）", p=part, s=slot))
+                    r = self.run_capture(self.fastboot("fetch", part + slot, out), timeout=300)
+                    if os.path.isfile(out) and os.path.getsize(out) > 0:
+                        self.ui(lambda: self.img_paths[part].set(out))
+                        self.tlog(T("✅ 已提取：{f}（{s:.1f} MB）", f=out, s=os.path.getsize(out) / 1048576))
+                        open_path(folder)
+                    else:
+                        try:
+                            os.rmdir(folder)
+                        except Exception:
+                            pass
+                        err = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()[-1:] or [""]
+                        self.tlog(T("❌ 這支手機的 Fastboot 不支援讀出分割區：{e}", e=err[0]))
+                        self.ui(lambda: messagebox.showinfo(T("從手機提取 boot"), T("這支手機的 Fastboot 不支援 fetch（多數機型只能寫入）。\n\n請改用：\n• 開機進系統（手機需已 Root）或進 Recovery 再提取\n• 沒有 Root：用「② 取出 boot 並推到手機」從 ROM 取得 boot")))
+            except Exception as e:
+                self.tlog(T("❌ 提取發生錯誤：{e}", e=e))
+        threading.Thread(target=task, daemon=True).start()
+
     def extract_current_boot(self):
         """從手機提取目前的 boot（或 init_boot）.img；需要 Root（系統或 Recovery）"""
         part = self.root_partition.get()
         if self.dev_mode == "fastboot":
-            messagebox.showinfo(T("從手機提取 boot"), T("Fastboot 模式讀不出分割區內容。\n\n請開機進系統（手機需已 Root）或進 Recovery 再試；沒有 Root 的話，請用「② 取出 boot 並推到手機」從 ROM 取得原廠 boot。"))
+            self.fetch_boot_fastboot(part)
             return
         if not self.require_mode(("adb", "recovery"), T("從手機提取 boot")):
             return
@@ -10100,6 +10131,10 @@ EN = {
     '提取完成': 'Extraction done',
     '已從手機提取目前的 {p}.img：\n{f}\n\n注意：這是手機「現在」的 {p}。如果手機已經 Root，這份就是修補過的，不能當原廠救援檔；原廠檔請從 ROM 取出。': "Extracted the phone's current {p}.img:\n{f}\n\nNote: this is the {p} on the phone right now. If the phone is already rooted it is the patched one and cannot serve as the stock rescue file; get the stock file from the ROM.",
     '❌ 提取發生錯誤：{e}': '❌ Extraction error: {e}',
+    '📥 嘗試用 fastboot fetch 讀出 {p}{s}（不需 Root，只有部分機型支援）': '📥 Trying fastboot fetch for {p}{s} (no root needed, only some devices support it)',
+    '✅ 已提取：{f}（{s:.1f} MB）': '✅ Extracted: {f} ({s:.1f} MB)',
+    '❌ 這支手機的 Fastboot 不支援讀出分割區：{e}': "❌ This phone's Fastboot cannot read partitions: {e}",
+    '這支手機的 Fastboot 不支援 fetch（多數機型只能寫入）。\n\n請改用：\n• 開機進系統（手機需已 Root）或進 Recovery 再提取\n• 沒有 Root：用「② 取出 boot 並推到手機」從 ROM 取得 boot': 'This phone\'s Fastboot does not support fetch (most devices are write-only).\n\nInstead:\n• Boot into the system (rooted) or Recovery and extract there\n• No root: use "② Extract boot & push to phone" to get boot from the ROM',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
