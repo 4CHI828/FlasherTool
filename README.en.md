@@ -10,7 +10,12 @@ Latest: **Windows v1.3.42** · **Android v0.7.9**
 
 ![Easy tab](docs/screenshot-easy.png)
 
-Just follow the three steps on the Easy tab: **① Connect → ② Extract boot and push to phone → ③ Flash patched boot**. The root partition (boot or init_boot) is picked for you; after ② the phone opens Magisk / KernelSU / APatch and the patched file is pulled back automatically. Blue = safe, red = writes to the phone, orange = rescue; advanced features live in the other tabs.
+At the top of the Easy tab, first choose what you want:
+
+- **🔓 I want Root (keep system)**: ① Connect → ② Extract boot and push to phone → ③ Flash patched boot. Only boot is patched; system and data stay.
+- **📦 I want to flash a ROM (new system)**: ① Connect → ② Pick the ROM, reboot to Recovery → ③ Sideload it. Existing root is lost.
+
+In Root mode, the root partition (boot or init_boot) is picked for you; after ② the phone opens Magisk / KernelSU / APatch and the patched file is pulled back automatically. Blue = safe, red = writes to the phone, orange = rescue; advanced features live in the other tabs.
 
 ## 🆕 New in v1.3.42 / Android v0.7.9
 

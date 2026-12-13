@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.43"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.44"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1323,6 +1323,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._root_part_manual = False
         self._root_part_rom = (None, None)  # (ROM 路徑, 從 ROM 判斷出的分割區)
         self.rom_path.trace_add("write", lambda *_: self.after(400, self.detect_rom_root_partition))
+        self.rom_path.trace_add("write", lambda *_: self.after(450, self._update_easy_steps))
         self.after(800, self.detect_rom_root_partition)
         self.patched_boot_path.trace_add("write", lambda *_: self._on_patched_set())
 
@@ -3960,12 +3961,31 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             log_exc()
 
     def _update_easy_steps(self):
-        """新手首頁的步驟列：①連接 ②取得並修補 boot ③刷入，標出目前做到哪一步"""
+        """新手首頁的步驟列：標出目前做到哪一步（Root 與刷 ROM 各自判斷）"""
         try:
             ok = self.dev_mode is not None and self.dev_mode not in ("unauthorized", "offline")
-            # 只看這次開程式之後拿到的修補檔（設定檔記住的舊路徑不算），不然一打開就跳到第 ③ 步
-            have = getattr(self, "_easy_patched", False) and bool(self.patched_boot_path.get().strip())
-            cur = 1 if not ok else (3 if have else 2)
+            if self._easy_is_rom():
+                rom = self.rom_path.get().strip()
+                zip_ok = os.path.isfile(rom) and rom.lower().endswith(".zip")
+                cur = 1 if not ok else (3 if zip_ok and self.dev_mode == "sideload" else 2)
+                if cur == 1:
+                    hint = T("先用 USB 線接上手機，並在手機上允許 USB 偵錯。")
+                elif not zip_ok:
+                    hint = T("手機已連線。下一步：選要刷入的 ROM 刷機包（.zip）。")
+                elif cur == 2:
+                    hint = T("ROM 已選好。下一步：按「② 重啟到 Recovery」，在手機選「Apply update → Apply from ADB」。")
+                else:
+                    hint = T("手機已在 Sideload 畫面。最後一步：按「③ Sideload 刷入 ROM」。")
+            else:
+                # 只看這次開程式之後拿到的修補檔（設定檔記住的舊路徑不算），不然一打開就跳到第 ③ 步
+                have = getattr(self, "_easy_patched", False) and bool(self.patched_boot_path.get().strip())
+                cur = 1 if not ok else (3 if have else 2)
+                hint = {1: T("先用 USB 線接上手機，並在手機上允許 USB 偵錯。"),
+                        2: T("手機已連線。下一步：選 ROM 取出 boot，推到手機用 Magisk 修補。"),
+                        3: T("修補完成。最後一步：把修補好的 boot 刷回手機。")}[cur]
+                if cur == 2 and getattr(self, "_patch_waiting", False):
+                    hint = T("已推送到手機。請在手機的 Magisk / KernelSU / APatch 修補 Download 裡的 {p}.img，修補好會自動拉回。",
+                             p=self.root_partition.get())
             for i, (lab, name) in enumerate(self._easy_steps, 1):
                 if i < cur:
                     lab.configure(text=f"✅ {name}", fg_color=("#16A34A", "#166534"), text_color="white")
@@ -3973,12 +3993,6 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     lab.configure(text=f"👉 {name}", fg_color=("#2563EB", "#1D4ED8"), text_color="white")
                 else:
                     lab.configure(text=f"{i}. {name}", fg_color=("#D1D5DB", "#374151"), text_color=("#374151", "#D1D5DB"))
-            hint = {1: T("先用 USB 線接上手機，並在手機上允許 USB 偵錯。"),
-                    2: T("手機已連線。下一步：選 ROM 取出 boot，推到手機用 Magisk 修補。"),
-                    3: T("修補完成。最後一步：把修補好的 boot 刷回手機。")}[cur]
-            if cur == 2 and getattr(self, "_patch_waiting", False):
-                hint = T("已推送到手機。請在手機的 Magisk / KernelSU / APatch 修補 Download 裡的 {p}.img，修補好會自動拉回。",
-                         p=self.root_partition.get())
             self._easy_hint.configure(text=hint)
         except Exception:
             log_exc()
@@ -3993,10 +4007,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.settings["easy_seen"] = True
             self.save_settings()
             messagebox.showinfo(T("歡迎使用"), T(
-                "第一次使用？照「🚀 新手」首頁三步驟走就好：\n\n"
-                "① 連接手機：USB 線接上，手機允許 USB 偵錯\n"
-                "② 選 ROM → 取出 boot 並推到手機，用 Magisk 修補\n"
-                "③ 刷入修補檔（刷入前會再讓你確認）\n\n"
+                "第一次使用？在「🚀 新手」首頁最上面先選要做什麼：\n\n"
+                "🔓 我要 Root（系統不變）：① 連接手機 → ② 取出 boot 推到手機用 Magisk 修補 → ③ 刷入修補檔\n\n"
+                "📦 我要刷 ROM（換系統）：① 連接手機 → ② 選 ROM、重啟到 Recovery → ③ Sideload 刷入\n\n"
                 "顏色：藍＝安全、紅＝會寫入手機、橘＝救援。\n"
                 "一直重開？按「🛟 一直重開？救援」。"))
         except Exception:
@@ -4060,25 +4073,41 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             log_exc()
 
     def build_easy_tab(self, tab):
-        """新手首頁：3 步驟＋大按鈕；進階功能都在其他分頁"""
+        """新手首頁：先選「我要 Root」或「我要刷 ROM」，各自 3 步驟＋大按鈕；進階功能都在其他分頁"""
         top = ctk.CTkScrollableFrame(tab, fg_color="transparent")
         top.grid(row=0, column=0, sticky="nsew")
         top.grid_columnconfigure((0, 1, 2), weight=1, uniform="e")
+        self._easy_modes = {"root": T("🔓 我要 Root（系統不變）"), "rom": T("📦 我要刷 ROM（換系統）")}
+        cur_mode = self.settings.get("easy_mode", "root")
+        self.easy_mode = ctk.StringVar(value=self._easy_modes.get(cur_mode, self._easy_modes["root"]))
+        ctk.CTkSegmentedButton(top, values=list(self._easy_modes.values()), variable=self.easy_mode, height=40,
+                               font=ctk.CTkFont(size=16, weight="bold"),
+                               command=lambda _v=None: self._switch_easy_mode()).grid(
+            row=0, column=0, columnspan=3, padx=8, pady=(8, 4), sticky="ew")
+        self._easy_title = ctk.CTkLabel(top, text="", font=ctk.CTkFont(size=14), anchor="w", justify="left",
+                                        wraplength=820, text_color=C_MUTED)
+        self._easy_title.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 4), sticky="ew")
         bar = ctk.CTkFrame(top, fg_color="transparent")
-        bar.grid(row=0, column=0, columnspan=3, sticky="ew", padx=8, pady=(6, 2))
+        bar.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=(6, 2))
         bar.grid_columnconfigure((0, 1, 2), weight=1, uniform="s")
         self._easy_steps = []
-        for i, name in enumerate((T("連接手機"), T("取得並修補 boot"), T("刷入")), 0):
+        for i in range(3):
             lab = ctk.CTkLabel(bar, text="", height=34, corner_radius=8, font=ctk.CTkFont(size=15, weight="bold"))
             lab.grid(row=0, column=i, padx=4, sticky="ew")
-            self._easy_steps.append((lab, name))
+            self._easy_steps.append([lab, ""])
         self._easy_hint = ctk.CTkLabel(top, text="", font=ctk.CTkFont(size=14), anchor="w", justify="left", wraplength=800)
-        self._easy_hint.grid(row=1, column=0, columnspan=3, padx=12, pady=(4, 8), sticky="ew")
+        self._easy_hint.grid(row=3, column=0, columnspan=3, padx=12, pady=(4, 8), sticky="ew")
         big = ctk.CTkFont(size=17, weight="bold")
 
-        def card(col, color, hover, title, desc, cmd, tip=None):
-            f = ctk.CTkFrame(top)
-            f.grid(row=3, column=col, padx=6, pady=4, sticky="nsew")
+        def body():
+            f = ctk.CTkFrame(top, fg_color="transparent")
+            f.grid(row=4, column=0, columnspan=3, sticky="ew")
+            f.grid_columnconfigure((0, 1, 2), weight=1, uniform="b")
+            return f
+
+        def card(parent, col, color, hover, title, desc, cmd, tip=None):
+            f = ctk.CTkFrame(parent)
+            f.grid(row=1, column=col, padx=6, pady=4, sticky="nsew")
             b = ctk.CTkButton(f, text=title, command=cmd, height=64, font=big, fg_color=color, hover_color=hover)
             b.pack(fill="x", padx=10, pady=(10, 4))
             ctk.CTkLabel(f, text=desc, justify="left", anchor="w", wraplength=230, text_color=C_MUTED).pack(
@@ -4087,13 +4116,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 Tooltip(b, tip)
             return b
 
-        rr = ctk.CTkFrame(top)
-        rr.grid(row=2, column=0, columnspan=3, padx=6, pady=(0, 6), sticky="ew")
-        rr.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(rr, text=T("ROM 檔案："), font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, padx=(12, 6), pady=8)
-        ctk.CTkEntry(rr, textvariable=self.rom_path, placeholder_text=T("選擇手機目前裝的那版 ROM（.zip 或 payload.bin）")).grid(
-            row=0, column=1, padx=4, pady=8, sticky="ew")
-        ctk.CTkButton(rr, text=T("瀏覽..."), width=90, command=self.easy_pick_rom).grid(row=0, column=2, padx=4, pady=8)
+        def rom_row(parent, placeholder):
+            rr = ctk.CTkFrame(parent)
+            rr.grid(row=0, column=0, columnspan=3, padx=6, pady=(0, 6), sticky="ew")
+            rr.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(rr, text=T("ROM 檔案："), font=ctk.CTkFont(size=14, weight="bold")).grid(row=0, column=0, padx=(12, 6), pady=8)
+            ctk.CTkEntry(rr, textvariable=self.rom_path, placeholder_text=placeholder).grid(
+                row=0, column=1, padx=4, pady=8, sticky="ew")
+            ctk.CTkButton(rr, text=T("瀏覽..."), width=90, command=self.easy_pick_rom).grid(row=0, column=2, padx=4, pady=8)
+            return rr
+
+        # ---- 我要 Root：手機系統不變，只修補並刷入 boot
+        self._easy_root_f = rf = body()
+        rr = rom_row(rf, T("選擇手機目前裝的那版 ROM（.zip 或 payload.bin）"))
         ctk.CTkButton(rr, text=T("📥 從手機提取目前 boot"), width=170, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
                       command=self.extract_current_boot).grid(row=0, column=3, padx=(4, 12), pady=8)
         ctk.CTkLabel(rr, text=T("Root 分割區："), font=ctk.CTkFont(size=14, weight="bold")).grid(
@@ -4105,12 +4140,22 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self._easy_part_hint = ctk.CTkLabel(pf, text="", text_color=C_MUTED, anchor="w")
         self._easy_part_hint.pack(side="left", padx=10)
         Tooltip(self._easy_part_hint, T("Android 13 以後出廠的機型（例如 Pixel 7 之後）多半要修補 init_boot，選錯會沒有 Root 或一直重開"))
-        card(0, "#2563EB", "#1D4ED8", T("① 連接手機"), T("偵測手機並讀取資訊。安全，不會改動手機。"), self.refresh_device_info)
-        card(1, "#2563EB", "#1D4ED8", T("② 取出 boot 並推到手機"), T("從 ROM 取出 boot 推到手機，再用手機上的 Magisk 修補。安全，還沒有刷入。"),
+        card(rf, 0, "#2563EB", "#1D4ED8", T("① 連接手機"), T("偵測手機並讀取資訊。安全，不會改動手機。"), self.refresh_device_info)
+        card(rf, 1, "#2563EB", "#1D4ED8", T("② 取出 boot 並推到手機"), T("從 ROM 取出 boot 推到手機，再用手機上的 Magisk 修補。安全，還沒有刷入。"),
              self.easy_extract_push)
-        card(2, "#DC2626", "#B91C1C", T("③ 刷入修補檔"), T("⚠ 會寫入手機。刷入前會再確認。"), self.pull_and_flash_patched_boot)
+        card(rf, 2, "#DC2626", "#B91C1C", T("③ 刷入修補檔"), T("⚠ 會寫入手機。刷入前會再確認。"), self.pull_and_flash_patched_boot)
+
+        # ---- 我要刷 ROM：整包換系統（Recovery 的 ADB Sideload）
+        self._easy_rom_f = mf = body()
+        rom_row(mf, T("選擇要刷入的 ROM 刷機包（.zip）"))
+        card(mf, 0, "#2563EB", "#1D4ED8", T("① 連接手機"), T("偵測手機並讀取資訊。安全，不會改動手機。"), self.refresh_device_info)
+        card(mf, 1, "#2563EB", "#1D4ED8", T("② 重啟到 Recovery"), T("讓手機進 Recovery，再選「Apply update → Apply from ADB」停在 Sideload 畫面。不會改動資料。"),
+             self.easy_rom_to_recovery)
+        card(mf, 2, "#DC2626", "#B91C1C", T("③ Sideload 刷入 ROM"), T("⚠ 整包換系統，原本的 Root 會消失。刷入前會檢查機型與電量。"),
+             self.sideload_rom)
+
         f = ctk.CTkFrame(top, fg_color="transparent")
-        f.grid(row=4, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
+        f.grid(row=5, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
         f.grid_columnconfigure((0, 1, 2), weight=1, uniform="x")
         ctk.CTkButton(f, text=T("🛟 一直重開？救援"), height=44, fg_color="#B45309", hover_color="#92400E",
                       font=ctk.CTkFont(size=15, weight="bold"), command=self.rescue_boot).grid(row=0, column=0, padx=4, sticky="ew")
@@ -4121,10 +4166,45 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                       command=lambda: self.goto_tab("⚡ 刷機")).grid(row=0, column=2, padx=4, sticky="ew")
         ctk.CTkLabel(top, text=T("顏色說明：藍＝安全（只讀取、不改手機）　紅＝會寫入手機　橘＝救援　灰＝說明或進階"),
                      font=ctk.CTkFont(size=13), text_color=C_MUTED, anchor="w").grid(
-            row=5, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
-        self._update_easy_steps()
+            row=6, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
+        self._switch_easy_mode(save=False)
         if not self.settings.get("easy_seen"):
             self.after(1200, self.easy_first_run)
+
+    def _easy_is_rom(self):
+        try:
+            return self.easy_mode.get() == self._easy_modes["rom"]
+        except Exception:
+            return False
+
+    def _switch_easy_mode(self, save=True):
+        rom = self._easy_is_rom()
+        (self._easy_rom_f if rom else self._easy_root_f).grid()
+        (self._easy_root_f if rom else self._easy_rom_f).grid_remove()
+        names = (T("連接手機"), T("選 ROM、進 Recovery"), T("Sideload 刷入")) if rom else \
+                (T("連接手機"), T("取得並修補 boot"), T("刷入修補檔"))
+        for item, name in zip(self._easy_steps, names):
+            item[1] = name
+        self._easy_title.configure(text=T(
+            "📦 刷 ROM：整包換系統（升級、降級或換成其他 ROM），原本的 Root 會消失，有些 ROM 需要清除資料。"
+            "要連 Recovery、Root 一起刷，請用「⚡ 刷機」分頁的一鍵流程。") if rom else T(
+            "🔓 刷 Root：取得 Root 權限，手機系統與資料都不變，只修補並刷入 boot。要換系統請切到「📦 我要刷 ROM」。"))
+        if save:
+            self.settings["easy_mode"] = "rom" if rom else "root"
+            self.save_settings()
+        self._update_easy_steps()
+
+    def easy_rom_to_recovery(self):
+        """刷 ROM 的 ②：重啟到 Recovery 並說明怎麼進 Sideload 畫面"""
+        if self.dev_mode == "sideload":
+            messagebox.showinfo(T("重啟到 Recovery"), T("手機已經在 Sideload 畫面，可以直接按「③ Sideload 刷入 ROM」。"))
+            return
+        if self.dev_mode in ("adb", "recovery", "fastboot"):
+            if self.dev_mode != "recovery":
+                self.reboot_to("recovery")
+            self.show_sideload_guide()
+        else:
+            messagebox.showwarning(T("重啟到 Recovery"), T("未偵測到裝置，請先連接手機。"))
 
     def show_connect_help(self):
         """偵測不到手機時的檢查清單，附上常用的修復按鈕"""
@@ -10964,6 +11044,24 @@ EN = {
     '✅ 已提取：{f}（{s:.1f} MB）': '✅ Extracted: {f} ({s:.1f} MB)',
     '❌ 這支手機的 Fastboot 不支援讀出分割區：{e}': "❌ This phone's Fastboot cannot read partitions: {e}",
     '這支手機的 Fastboot 不支援 fetch（多數機型只能寫入）。\n\n請改用：\n• 開機進系統（手機需已 Root）或進 Recovery 再提取\n• 沒有 Root：用「② 取出 boot 並推到手機」從 ROM 取得 boot': 'This phone\'s Fastboot does not support fetch (most devices are write-only).\n\nInstead:\n• Boot into the system (rooted) or Recovery and extract there\n• No root: use "② Extract boot & push to phone" to get boot from the ROM',
+    '🔓 我要 Root（系統不變）': '🔓 I want Root (keep system)',
+    '📦 我要刷 ROM（換系統）': '📦 I want to flash a ROM (new system)',
+    '選擇要刷入的 ROM 刷機包（.zip）': 'Choose the ROM package to flash (.zip)',
+    '② 重啟到 Recovery': '② Reboot to Recovery',
+    '讓手機進 Recovery，再選「Apply update → Apply from ADB」停在 Sideload 畫面。不會改動資料。': 'Boots the phone into Recovery; then choose "Apply update → Apply from ADB" to reach the Sideload screen. Changes no data.',
+    '③ Sideload 刷入 ROM': '③ Sideload the ROM',
+    '⚠ 整包換系統，原本的 Root 會消失。刷入前會檢查機型與電量。': '⚠ Replaces the whole system; existing root is lost. Model and battery are checked first.',
+    '第一次使用？在「🚀 新手」首頁最上面先選要做什麼：\n\n🔓 我要 Root（系統不變）：① 連接手機 → ② 取出 boot 推到手機用 Magisk 修補 → ③ 刷入修補檔\n\n📦 我要刷 ROM（換系統）：① 連接手機 → ② 選 ROM、重啟到 Recovery → ③ Sideload 刷入\n\n顏色：藍＝安全、紅＝會寫入手機、橘＝救援。\n一直重開？按「🛟 一直重開？救援」。': 'First time? At the top of the 🚀 Easy tab, choose what you want to do:\n\n🔓 I want Root (keep system): ① Connect → ② Extract boot, push it to the phone and patch with Magisk → ③ Flash the patched file\n\n📦 I want to flash a ROM (new system): ① Connect → ② Pick the ROM, reboot to Recovery → ③ Sideload it\n\nColors: blue = safe, red = writes to the phone, orange = rescue.\nBootloop? Press "🛟 Bootloop? Rescue".',
+    '選 ROM、進 Recovery': 'Pick ROM, enter Recovery',
+    'Sideload 刷入': 'Sideload',
+    '刷入修補檔': 'Flash patched file',
+    '重啟到 Recovery': 'Reboot to Recovery',
+    '手機已經在 Sideload 畫面，可以直接按「③ Sideload 刷入 ROM」。': 'The phone is already on the Sideload screen; press "③ Sideload the ROM".',
+    '📦 刷 ROM：整包換系統（升級、降級或換成其他 ROM），原本的 Root 會消失，有些 ROM 需要清除資料。要連 Recovery、Root 一起刷，請用「⚡ 刷機」分頁的一鍵流程。': '📦 Flash ROM: replace the whole system (upgrade, downgrade or switch ROM). Existing root is lost and some ROMs need a data wipe. To flash Recovery and root together, use the one-click flow on the ⚡ Flash tab.',
+    '🔓 刷 Root：取得 Root 權限，手機系統與資料都不變，只修補並刷入 boot。要換系統請切到「📦 我要刷 ROM」。': '🔓 Root: gain root access while keeping the system and data; only boot is patched and flashed. To change the system, switch to "📦 I want to flash a ROM".',
+    '手機已連線。下一步：選要刷入的 ROM 刷機包（.zip）。': 'Phone connected. Next: choose the ROM package (.zip) to flash.',
+    'ROM 已選好。下一步：按「② 重啟到 Recovery」，在手機選「Apply update → Apply from ADB」。': 'ROM chosen. Next: press "② Reboot to Recovery" and choose "Apply update → Apply from ADB" on the phone.',
+    '手機已在 Sideload 畫面。最後一步：按「③ Sideload 刷入 ROM」。': 'The phone is on the Sideload screen. Last step: press "③ Sideload the ROM".',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",

@@ -26,12 +26,20 @@ details{background:var(--card);border:1px solid var(--line);border-radius:12px;p
 <a class="btn" style="background:var(--green)" href="https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.8/FlasherTool-Mobile-v0.7.8.apk">Download Android app (v0.7.8)</a></div>
 <p style="color:var(--mute);font-size:14px;margin:16px 0 0">Latest: Windows <b>v1.3.42</b> · Android <b>v0.7.8</b> · <a href="https://github.com/4CHI828/FlasherTool/releases?q=android&amp;expanded=true">all Android versions</a></p></header>
 <main>
-<h2>Easy start: three steps</h2>
-<img class="shot" src="screenshot-easy.png" alt="Easy tab">
+<h2>Easy start: Root or flash a ROM</h2>
+<p>At the top of the Easy tab, first choose what you want: <b>🔓 I want Root (keep system)</b> patches and flashes only boot, so the system and data stay; <b>📦 I want to flash a ROM (new system)</b> replaces the whole system and existing root is lost.</p>
+<h3>🔓 Root: three steps</h3>
+<img class="shot" src="screenshot-easy.png" alt="Easy tab: Root">
 <div class="grid">
 <div class="card"><h4>1. Connect</h4><p>Plug in the phone with USB and allow USB debugging. The step bar ticks off automatically. If nothing is found, the app checks again every 30 seconds and offers to install a missing driver.</p></div>
 <div class="card"><h4>2. Get &amp; patch boot</h4><p>Pick the ROM currently on the phone. The root partition (boot or init_boot) is chosen for you. Press ② to extract and push it; the phone opens Magisk / KernelSU / APatch, and the patched file is pulled back automatically (up to 10 minutes).</p></div>
 <div class="card"><h4>3. Flash</h4><p>Flash the patched boot. You get a summary (partition, file, target phone) to confirm first. If you cancelled the wait, press ③ later and it pulls the file back itself.</p></div></div>
+<h3>📦 Flash a ROM: three steps</h3>
+<img class="shot" src="screenshot-easy-rom.png" alt="Easy tab: flash ROM">
+<div class="grid">
+<div class="card"><h4>1. Connect</h4><p>Plug in the phone and allow USB debugging.</p></div>
+<div class="card"><h4>2. Pick ROM, enter Recovery</h4><p>Choose the ROM package (.zip), press ② to reboot to Recovery, then choose "Apply update → Apply from ADB" on the phone.</p></div>
+<div class="card"><h4>3. Sideload</h4><p>Press ③ to sideload the ROM. The model and battery are checked first. For Recovery + root in one go, use the one-click flow on the Flash tab.</p></div></div>
 <p>Colors show risk: <b>blue</b> = safe (read-only), <b>red</b> = writes to the phone, <b>orange</b> = rescue, <b>gray</b> = help/advanced.</p>
 <div class="note">Flashing is risky. Back up your data, make sure the ROM matches your model, and keep the battery charged. The tool checks the model, ROM integrity and battery, but the final call is yours.</div>
 <h2>What's new (Windows v1.3.42 · Android v0.7.8)</h2>
