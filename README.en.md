@@ -4,7 +4,7 @@
 
 A universal Android flashing and root tool: a **Windows app** (Python + customtkinter) plus an **Android app** that lets one phone flash another. Works with A/B and non-A/B devices.
 
-Latest: **Windows v1.3.42** · **Android v0.7.8**
+Latest: **Windows v1.3.42** · **Android v0.7.9**
 
 **[⬇️ Download FlasherTool.exe (v1.3.42)](https://github.com/4CHI828/FlasherTool/releases/latest)** · **[📖 Guide website](https://4chi828.github.io/FlasherTool/en.html)**
 
@@ -12,7 +12,7 @@ Latest: **Windows v1.3.42** · **Android v0.7.8**
 
 Just follow the three steps on the Easy tab: **① Connect → ② Extract boot and push to phone → ③ Flash patched boot**. The root partition (boot or init_boot) is picked for you; after ② the phone opens Magisk / KernelSU / APatch and the patched file is pulled back automatically. Blue = safe, red = writes to the phone, orange = rescue; advanced features live in the other tabs.
 
-## 🆕 New in v1.3.42 / Android v0.7.8
+## 🆕 New in v1.3.42 / Android v0.7.9
 
 - **🧾 Error log**: Windows writes `logs/flasher_error.log` next to the program (Device tools → 🔍 Connection check → 📂 Open error log) and adds it to the diagnostic report; Android: Tools → Flash history → 🧾 View error log (view, share, clear)
 - **🩹 Fewer clicks to root**: after pushing boot, the root app opens on the phone and the patched file is pulled back as soon as it appears, then you are asked whether to flash it (waits up to 10 minutes)
@@ -33,7 +33,7 @@ Just follow the three steps on the Easy tab: **① Connect → ② Extract boot 
 
 ## 📱 Android app
 
-**[⬇️ Download the Android APK (v0.7.8)](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.8/FlasherTool-Mobile-v0.7.8.apk)** · [all Android versions](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
+**[⬇️ Download the Android APK (v0.7.9)](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.9/FlasherTool-Mobile-v0.7.9.apk)** · [all Android versions](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
 
 Use one phone to operate another: over **Wi-Fi** you can view device info, take screenshots and manage apps; over an **OTG cable** you can also flash images in Bootloader / Recovery mode, switch slots, sideload ROMs and restore the stock boot after a bootloop, so you can rescue a phone without a PC. App errors and crashes are recorded in an error log you can share.
 

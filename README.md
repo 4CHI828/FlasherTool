@@ -4,7 +4,7 @@
 
 通用 Android 刷機與 Root 圖形化工具（Python + customtkinter），A/B 與非 A/B 機型都能用。
 
-最新版本：**電腦版 v1.3.42**　·　**手機版 v0.7.8**
+最新版本：**電腦版 v1.3.42**　·　**手機版 v0.7.9**
 
 **[⬇️ 下載最新版 FlasherTool.exe（v1.3.42）](https://github.com/4CHI828/FlasherTool/releases/latest)**　·　**[📖 使用說明網頁（圖解流程、功能詳解、常見問題）](https://4chi828.github.io/FlasherTool/)**
 
@@ -12,7 +12,7 @@
 
 新手只要照首頁三步驟走：**① 連接手機 → ② 取出 boot 並推到手機 → ③ 刷入修補檔**。Root 分割區會自動選 boot 或 init_boot；按 ② 後手機會自動打開 Magisk／KernelSU／APatch，修補好就自動拉回並問你要不要刷入。藍色＝安全、紅色＝會寫入手機、橘色＝救援；進階功能都在其他分頁。
 
-## 🆕 v1.3.42／手機版 v0.7.8 新功能
+## 🆕 v1.3.42／手機版 v0.7.9 新功能
 
 - **🧾 錯誤日誌**：電腦版記在程式資料夾的 `logs/flasher_error.log`（「🧰 裝置工具 → 🔍 連線檢查 → 📂 開啟錯誤日誌」），匯出診斷報告會一起附上；手機版在「🧰 工具 → 🕘 刷機紀錄 → 🧾 查看錯誤日誌」，可查看、分享、清除
 - **🩹 Root 少按好幾次**：推送鏡像後自動打開手機上的 Root App，修補檔一出現就拉回電腦並詢問是否刷入（最多等 10 分鐘，可取消）
@@ -23,7 +23,7 @@
 - **📊 取出 boot 顯示進度**：百分比和剩餘時間；內建方式不支援的 ROM 改用 payload-dumper，顯示已經過的時間
 - **📲 手機版**：修補前自動留一份原廠 boot／init_boot，一直重開時「🛟 刷回原廠」一鍵救回（需要 OTG 線）；刷入確認顯示對方機型與 Bootloader 解鎖狀態；「連線」頁拿掉重複的 USB 按鈕
 
-完整版本說明：[電腦版 v1.3.42](release-notes/v1.3.42.md)、[v1.3.41](release-notes/v1.3.41.md)、[手機版 v0.7.8](android/release-notes/v0.7.8.md)、[v0.7.7](android/release-notes/v0.7.7.md)
+完整版本說明：[電腦版 v1.3.42](release-notes/v1.3.42.md)、[v1.3.41](release-notes/v1.3.41.md)、[手機版 v0.7.9](android/release-notes/v0.7.9.md)、[v0.7.7](android/release-notes/v0.7.7.md)
 
 <details><summary>更多截圖：刷機 / 裝置工具 / App 管理</summary>
 
@@ -35,7 +35,7 @@
 
 ## 📱 手機版（APK）
 
-**[⬇️ 下載手機版 APK（v0.7.8）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.8/FlasherTool-Mobile-v0.7.8.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
+**[⬇️ 下載手機版 APK（v0.7.9）](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.9/FlasherTool-Mobile-v0.7.9.apk)**　·　[所有手機版版本](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
 
 用一支手機操作另一支手機：**Wi-Fi** 連線可以查看裝置、截圖、管理 App；接上 **OTG 線**還能在 Bootloader／Recovery 模式刷鏡像、切槽位、Sideload ROM，手邊沒有電腦也能救機。
 
