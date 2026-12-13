@@ -36,6 +36,7 @@ Use one phone to operate another: over **Wi-Fi** you can view device info, take 
 - **📦 App manager**: icons, names, versions; batch install APK / XAPK with OBB; backup, disable, remove
 - **🛡️ Safety**: restore point for the original boot, "🛟 Bootloop? Rescue" button, vbmeta option, battery and model checks, auto-update with self-test and rollback
 - **Built-in command line**: type adb / fastboot / system commands directly
+- **Error log**: internal errors are recorded in `logs/flasher_error.log` next to the program (📂 Open error log); the diagnostic report includes it
 
 ## Run
 

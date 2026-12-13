@@ -63,6 +63,7 @@
 - **記住設定**：檔案路徑、Root 分割區、備份勾選、視窗大小下次自動帶入
 - **字體大小 小 / 中 / 大**、**淺色 / 深色主題**、**繁體中文 / English 介面**
 - **日誌區**：加大 / 縮小 / 最大化，或拖曳上方分割線調整大小；可匯出日誌
+- **錯誤日誌**：程式內部的錯誤會記在程式資料夾的 `logs/flasher_error.log`，可從「🔍 連線檢查 → 📂 開啟錯誤日誌」打開；回報問題時用「🧾 匯出診斷報告」會一起附上
 - **ADB / Fastboot 自動部署**：一鍵下載 Google 官方最新 Platform-Tools（支援 Windows / macOS / Linux）
 - **前置鏡像刷入**：boot / init_boot / vendor_boot / dtbo / recovery，選了哪些就刷哪些，刷入前會確認
 - **ADB Sideload**：刷入 ROM 主系統與 Magisk / KernelSU；內建「Sideload 說明」，並依手機目前模式提示下一步

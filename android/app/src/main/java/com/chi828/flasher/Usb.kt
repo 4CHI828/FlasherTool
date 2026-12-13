@@ -170,8 +170,8 @@ class UsbBulk(
     override fun close() {
         if (!isOpen) return
         isOpen = false
-        try { conn.releaseInterface(iface) } catch (_: Exception) {}
-        try { conn.close() } catch (_: Exception) {}
+        try { conn.releaseInterface(iface) } catch (err: Exception) { ErrorLog.d(err) }
+        try { conn.close() } catch (err: Exception) { ErrorLog.d(err) }
     }
 
     companion object {
@@ -285,7 +285,8 @@ class Fastboot(private val usb: UsbBulk) : Closeable {
         fun parseNum(v: String): Long = try {
             val t = v.trim()
             if (t.startsWith("0x") || t.startsWith("0X")) t.substring(2).toLong(16) else t.toLong()
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            ErrorLog.d(err)
             0L
         }
     }

@@ -35,7 +35,8 @@ object Discovery {
                     if (a is Inet4Address && !a.isLoopbackAddress) return a.hostAddress
                 }
             }
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            ErrorLog.d(err)
         }
         return null
     }
@@ -62,7 +63,8 @@ object Discovery {
                 try {
                     nsd.discoverServices(type, NsdManager.PROTOCOL_DNS_SD, l)
                     listeners += l
-                } catch (_: Exception) {
+                } catch (err: Exception) {
+                    ErrorLog.d(err)
                 }
             }
             val scan = Executors.newSingleThreadExecutor().submit<List<String>> { scan5555() }
@@ -82,10 +84,11 @@ object Discovery {
             for (ip in scan.get(5, TimeUnit.SECONDS)) {
                 results.putIfAbsent("$ip:5555", Found(ip, 5555, "已開啟 5555 埠", false))
             }
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            ErrorLog.d(err)
         } finally {
-            for (l in listeners) try { nsd.stopServiceDiscovery(l) } catch (_: Exception) {}
-            try { lock.release() } catch (_: Exception) {}
+            for (l in listeners) try { nsd.stopServiceDiscovery(l) } catch (err: Exception) { ErrorLog.d(err) }
+            try { lock.release() } catch (err: Exception) { ErrorLog.d(err) }
         }
         return results.values.sortedBy { it.addr }
     }
@@ -117,10 +120,11 @@ object Discovery {
                 val host = (r.host as? Inet4Address)?.hostAddress ?: continue
                 return Found(host, r.port, "QR 配對（$serviceName）", true)
             }
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            ErrorLog.d(err)
         } finally {
-            try { nsd.stopServiceDiscovery(l) } catch (_: Exception) {}
-            try { lock.release() } catch (_: Exception) {}
+            try { nsd.stopServiceDiscovery(l) } catch (err: Exception) { ErrorLog.d(err) }
+            try { lock.release() } catch (err: Exception) { ErrorLog.d(err) }
         }
         return null
     }
@@ -133,7 +137,8 @@ object Discovery {
                 override fun onResolveFailed(i: NsdServiceInfo, e: Int) { box.offer(e) }
                 override fun onServiceResolved(i: NsdServiceInfo) { box.offer(i) }
             })
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            ErrorLog.d(err)
             return null
         }
         return box.poll(3, TimeUnit.SECONDS) as? NsdServiceInfo
@@ -155,7 +160,7 @@ object Discovery {
                 }
             }
         }
-        val out = futures.mapNotNull { try { it.get() } catch (_: Exception) { null } }
+        val out = futures.mapNotNull { try { it.get() } catch (err: Exception) { ErrorLog.d(err); null } }
         pool.shutdownNow()
         return out
     }

@@ -22,3 +22,5 @@ restore_points.json
 xiaomi_usb_driver.rar
 xiaomi_usb_driver.zip
 xiaomi_usb_driver.7z
+# 錯誤日誌（程式執行時產生）
+logs/

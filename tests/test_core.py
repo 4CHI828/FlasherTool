@@ -9,6 +9,8 @@
 - fastboot / adb 輸出解析
 - 設定檔讀取（找不到檔案、主檔壞掉改讀 .bak）
 - 下載並核對 SHA-256（小米驅動用）
+- 錯誤日誌（被略過的錯誤要記下來、同一處重複時不洗版）
+- 自動選 boot／init_boot、偵測手機上修補好的檔案（v1.3.42）
 """
 import bz2
 import hashlib
@@ -390,6 +392,64 @@ class PayloadTest(TmpDirTest):
 
 
 # ---------------------------------------------------------------- bsdiff
+class RootPartitionTest(TmpDirTest):
+    """新手頁自動選 Root 分割區：看 ROM 裡有沒有 init_boot，沒有 ROM 時看手機出廠 API"""
+    BS = 4096
+
+    def _payload(self, names):
+        img = b"\x22" * self.BS
+        return make_payload([(n, [(0, img, [(0, 1)], [])], img, None) for n in names])
+
+    def test_payload_with_init_boot(self):
+        pb = self.write("payload.bin", self._payload(["boot", "init_boot", "vendor_boot"]))
+        self.assertEqual(ef.rom_root_partition(pb), "init_boot")
+
+    def test_payload_boot_only(self):
+        pb = self.write("payload.bin", self._payload(["boot", "dtbo"]))
+        self.assertEqual(ef.rom_root_partition(pb), "boot")
+
+    def test_ab_zip_with_payload(self):
+        z = self.make_zip("rom.zip", {"payload.bin": self._payload(["init_boot", "boot"])}, compress=zipfile.ZIP_STORED)
+        self.assertEqual(ef.rom_root_partition(z), "init_boot")
+
+    def test_non_ab_zip(self):
+        z = self.make_zip("raphael.zip", {"boot.img": boot_header(4), "system.new.dat.br": b"x"})
+        self.assertEqual(ef.rom_root_partition(z), "boot")
+
+    def test_not_a_rom(self):
+        self.assertIsNone(ef.rom_root_partition(self.make_zip("x.zip", {"readme.txt": b"hi"})))
+        self.assertIsNone(ef.rom_root_partition(self.write("junk.bin", b"nope")))
+        self.assertIsNone(ef.rom_root_partition(os.path.join(self.d, "missing.zip")))
+
+    def test_device_first_api(self):
+        self.assertEqual(ef.device_root_partition("33"), "init_boot")
+        self.assertEqual(ef.device_root_partition(34), "init_boot")
+        self.assertEqual(ef.device_root_partition("28"), "boot")
+        self.assertIsNone(ef.device_root_partition(""))
+        self.assertIsNone(ef.device_root_partition(None))
+
+
+class PatchedStatTest(unittest.TestCase):
+    """推送修補後，電腦版用 stat 輸出判斷手機 Download 裡有沒有這次修補好的檔案"""
+
+    def test_new_file(self):
+        out = "12345678 1700000100 /sdcard/Download/magisk_patched-28100_AbCdE.img\n"
+        self.assertEqual(ef.parse_patched_stat(out, since=1700000000),
+                         ("/sdcard/Download/magisk_patched-28100_AbCdE.img", 12345678))
+
+    def test_old_file_ignored(self):
+        out = "12345678 1690000000 /sdcard/Download/magisk_patched-old.img"
+        self.assertIsNone(ef.parse_patched_stat(out, since=1700000000))
+
+    def test_unknown_phone_time_accepts(self):
+        out = "100 5 /sdcard/Download/kernelsu_patched_x.img"
+        self.assertEqual(ef.parse_patched_stat(out, since=None), ("/sdcard/Download/kernelsu_patched_x.img", 100))
+
+    def test_no_file_or_garbage(self):
+        for out in ("", "stat: cannot stat '/sdcard/Download/*patched*.img': No such file or directory", None):
+            self.assertIsNone(ef.parse_patched_stat(out, since=1))
+
+
 class BspatchTest(unittest.TestCase):
     def test_add_bytes_wraps(self):
         self.assertEqual(ef.add_bytes(b"\xff\x01\x80", b"\x02\x02\x80"), b"\x01\x03\x00")
@@ -496,6 +556,90 @@ class DownloadVerifiedTest(TmpDirTest):
         self.assertEqual(ef.XIAOMI_DRIVER_URL,
                          "https://github.com/4CHI828/FlasherTool/releases/download/drivers/xiaomi_usb_driver.rar")
         self.assertRegex(ef.XIAOMI_DRIVER_SHA256, r"^[0-9a-f]{64}$")
+
+
+# ---------------------------------------------------------------- 錯誤日誌
+class ErrorLogTest(unittest.TestCase):
+    def setUp(self):
+        import io
+        import logging
+        self.logging = logging
+        self.buf = io.StringIO()
+        self.handler = logging.StreamHandler(self.buf)
+        self.handler.setFormatter(logging.Formatter("%(levelname)s [%(funcName)s] %(message)s"))
+        ef._errlog.addHandler(self.handler)
+        ef._err_seen.clear()
+
+    def tearDown(self):
+        ef._errlog.removeHandler(self.handler)
+        ef._err_seen.clear()
+
+    def test_broad_error_logged_with_traceback(self):
+        def flash_step():
+            try:
+                raise RuntimeError("boom 123")
+            except Exception:
+                ef.log_exc()
+            return "繼續"
+        self.assertEqual(flash_step(), "繼續")  # 原本的流程不受影響
+        out = self.buf.getvalue()
+        self.assertIn("WARNING [flash_step] RuntimeError: boom 123", out)
+        self.assertIn("Traceback", out)
+
+    def test_debug_and_missing_file_are_one_line(self):
+        try:
+            int("x")
+        except ValueError:
+            ef.log_exc(self.logging.DEBUG)
+        try:
+            open(os.path.join(tempfile.gettempdir(), "no_such_flasher_file.json"))
+        except Exception:
+            ef.log_exc()
+        out = self.buf.getvalue()
+        self.assertIn("DEBUG", out)
+        self.assertIn("INFO", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_repeats_in_a_loop_are_counted_not_flooded(self):
+        for _ in range(50):
+            try:
+                raise OSError("same place")
+            except Exception:
+                ef.log_exc()
+        self.assertEqual(self.buf.getvalue().count("WARNING"), 1)
+        (seen,) = ef._err_seen.values()
+        self.assertEqual(seen[1], 49)
+
+    def test_outside_except_does_nothing(self):
+        ef.log_exc()
+        self.assertEqual(self.buf.getvalue(), "")
+
+    def test_setup_writes_file_in_logs_folder(self):
+        import sys as _sys
+        import threading
+        old = (ef._ERROR_LOG_FILE, ef.get_exe_dir, _sys.excepthook, threading.excepthook, list(ef._errlog.handlers))
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                ef._ERROR_LOG_FILE = None
+                ef.get_exe_dir = lambda: d
+                path = ef.setup_error_log()
+                self.assertEqual(path, os.path.join(d, "logs", ef.ERROR_LOG_NAME))
+                self.assertEqual(ef.error_log_file(), path)
+                try:
+                    raise KeyError("partition")
+                except Exception:
+                    ef.log_exc()
+                for h in ef._errlog.handlers:
+                    h.flush()
+                text = pathlib.Path(path).read_text(encoding="utf-8")
+                self.assertIn("啟動", text)
+                self.assertIn("KeyError", text)
+            finally:
+                for h in ef._errlog.handlers:
+                    if h not in old[4]:
+                        ef._errlog.removeHandler(h)
+                        h.close()
+                ef._ERROR_LOG_FILE, ef.get_exe_dir, _sys.excepthook, threading.excepthook = old[:4]
 
 
 if __name__ == "__main__":

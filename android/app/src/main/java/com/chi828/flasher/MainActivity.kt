@@ -313,8 +313,9 @@ class MainActivity : AppCompatActivity() {
         buildUi()
 
         updateStatus()
-        log("💡 歡迎使用刷機小幫手手機版：用這支手機透過 Wi-Fi 操作另一支手機")
-        log("👉 對方手機要先開「開發人員選項 → 無線偵錯」，第一次需要配對；兩支手機要在同一個 Wi-Fi")
+        log("💡 歡迎使用刷機小幫手手機版：用這支手機操作另一支手機")
+        log("👉 用 OTG 轉接頭／雙頭 Type-C 線把兩支手機接起來，按「🔌 ① 用 USB 線連接」；對方要先開「USB 偵錯」")
+        log("💡 沒有線也可以用 Wi-Fi：到「連線」頁的「進階連線」（Bootloader／Recovery 模式只能用 USB）")
         prefs.getString("last_host", null)?.let { hostEdit.setText(it) }
         refreshHistory()
         // 可由捷徑或 adb 直接指定要連的位址：am start -n com.chi828.flasher/.MainActivity --es connect 192.168.1.23:5555
@@ -357,6 +358,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 log("🆕 有新版 v${rel.version}")
             } catch (e: Throwable) {
+                ErrorLog.w(e)
                 log((if (silent) "ℹ️ 自動檢查更新失敗：" else "❌ 檢查更新失敗：") + (e.message ?: e.javaClass.simpleName))
             }
         }
@@ -389,6 +391,7 @@ class MainActivity : AppCompatActivity() {
                     })
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 下載新版失敗：${e.message}")
                 progFinish("❌ 下載新版失敗", ok = false)
             }
@@ -433,11 +436,9 @@ class MainActivity : AppCompatActivity() {
             addView(easySteps); addView(easyHint)
             easyBtn = button("🔌 ① 用 USB 線連接", "#2563EB") { easyAction() }.apply { textSize = 17f; minHeight = dp(56); minimumHeight = dp(56) }
             addView(easyBtn)
+            addView(hint("用 OTG 轉接頭／雙頭 Type-C 線把兩支手機接起來：這支當主控，對方可以在系統、Recovery、Bootloader（Fastboot）任何模式。"))
             addView(hint("顏色：藍＝安全（只讀取）　紅＝會寫入對方手機　橘＝救援"))
         })
-        col.addView(section("🔌 用 USB 線連接（OTG）"))
-        col.addView(hint("用 OTG 轉接頭／雙頭 Type-C 線把兩支手機接起來：這支當主控，對方可以在系統、Recovery、Bootloader（Fastboot）任何模式。"))
-        col.addView(button("🔌 用 USB 線連接", "#2563EB") { connectUsb() })
         val adv = column(padding = 0)
         adv.visibility = View.GONE
         lateinit var advBtn: MaterialButton
@@ -512,6 +513,7 @@ class MainActivity : AppCompatActivity() {
 
         col.addView(section("🕘 刷機紀錄"))
         col.addView(button("🕘 查看刷機紀錄", "#475569") { showHistory() })
+        col.addView(button("🧾 查看錯誤日誌", "#475569") { showErrorLog() })
         col.addView(button("📌 主畫面捷徑設定", "#475569") {
             val opts = arrayOf("0（不顯示最近連過的手機）", "1", "2", "3", "4")
             AlertDialog.Builder(this).setTitle("長按 App 圖示時，列出幾支最近連過的手機？")
@@ -609,7 +611,7 @@ class MainActivity : AppCompatActivity() {
         log("❯ adb connect $addr")
         io.execute {
             try {
-                try { adb.disconnect() } catch (_: Exception) {}
+                try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
                 closeUsb()
                 val ok = adb.connect(hp.first, hp.second)
                 if (ok || adb.isConnected) {
@@ -625,6 +627,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: AdbPairingRequiredException) {
                 log("🔐 這支手機需要先配對：請用下方「配對碼配對」")
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 無法連到 $addr：${e.message ?: e.javaClass.simpleName}\n" +
                         "  1. 兩支手機在同一個 Wi-Fi\n  2. 對方已開啟「無線偵錯」，埠號以對方畫面為準（每次會變）\n" +
                         "  3. 第一次要先配對，或在對方手機按「允許」")
@@ -652,6 +655,7 @@ class MainActivity : AppCompatActivity() {
                     main.post { hostEdit.setText("${hp.first}:"); hostEdit.requestFocus() }
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 配對失敗：${e.message ?: e.javaClass.simpleName}\n  配對碼約 1 分鐘就失效、埠號每次不同，請在對方手機重新產生後再試")
             }
         }
@@ -670,7 +674,7 @@ class MainActivity : AppCompatActivity() {
             android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888).apply {
                 for (x in 0 until size) for (y in 0 until size) setPixel(x, y, if (m[x, y]) Color.BLACK else Color.WHITE)
             }
-        } catch (e: Exception) { return toast("無法產生 QR Code：${e.message}") }
+        } catch (e: Exception) { ErrorLog.w(e); return toast("無法產生 QR Code：${e.message}") }
         val box = column()
         box.addView(ImageView(this).apply { setImageBitmap(bmp) }, LinearLayout.LayoutParams(size, size).apply { gravity = Gravity.CENTER_HORIZONTAL })
         val status = hint("在對方手機：開發人員選項 → 無線偵錯 → 「使用 QR 圖碼配對裝置」，掃描上面的 QR Code。\n兩支手機要在同一個 Wi-Fi。\n\n⏳ 等待對方掃描…")
@@ -699,6 +703,7 @@ class MainActivity : AppCompatActivity() {
                         main.post { hostEdit.setText("${f.host}:"); hostEdit.requestFocus() }
                     }
                 } catch (e: Exception) {
+                    ErrorLog.w(e)
                     log("❌ QR Code 配對失敗：${e.message ?: e.javaClass.simpleName}")
                     main.post { status.text = "❌ 配對失敗：${e.message}" }
                 }
@@ -736,7 +741,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun disconnect() {
         io.execute {
-            try { adb.disconnect() } catch (_: Exception) {}
+            try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
             closeUsb()
             connectedHost = null
             log("⛔ 已中斷連線")
@@ -751,7 +756,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hostNames(): org.json.JSONObject =
-        try { org.json.JSONObject(prefs.getString("host_names", "{}")) } catch (_: Exception) { org.json.JSONObject() }
+        try { org.json.JSONObject(prefs.getString("host_names", "{}")) } catch (err: Exception) { ErrorLog.d(err); org.json.JSONObject() }
 
     private fun rememberHostName(addr: String, model: String) {
         if (model.isBlank() || model == "—") return
@@ -779,7 +784,7 @@ class MainActivity : AppCompatActivity() {
                     .build()
             }
             androidx.core.content.pm.ShortcutManagerCompat.setDynamicShortcuts(this, list)
-        } catch (_: Exception) {}
+        } catch (err: Exception) { ErrorLog.d(err) }
     }
 
     private fun requireConn(allowSideload: Boolean = false): Boolean {
@@ -812,9 +817,79 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRescueHelp() {
-        android.app.AlertDialog.Builder(this).setTitle("一直重開怎麼辦")
-            .setMessage("1. 讓對方手機進 Fastboot（關機後按住 電源鍵＋音量減）\n2. 這支手機用 OTG 線連上，到「刷機」頁\n3. 用「💾 刷入鏡像」把沒修補的原廠 boot 刷回去\n4. 重開機，應該就能正常開機（會失去 Root）\n\n原廠 boot 可以從該版 ROM 的 payload.bin 取出。")
-            .setPositiveButton("知道了", null).show()
+        val saved = restoreFiles()
+        val b = android.app.AlertDialog.Builder(this).setTitle("一直重開怎麼辦")
+        if (saved.isEmpty()) {
+            b.setMessage("1. 讓對方手機進 Fastboot（關機後按住 電源鍵＋音量減）\n2. 這支手機用 OTG 線連上，到「刷機」頁\n3. 用「💾 刷入鏡像」把沒修補的原廠 boot 刷回去\n4. 重開機，應該就能正常開機（會失去 Root）\n\n原廠 boot 可以從該版 ROM 的 payload.bin 取出。\n" +
+                    "（之後用這支手機做 Magisk 修補時，會自動留一份原廠鏡像，這裡就能一鍵刷回）")
+                .setPositiveButton("知道了", null)
+        } else {
+            val list = saved.joinToString("\n") { (part, f) -> "  • $part（${prefs.getString("restore_src_$part", null) ?: f.name}，${f.length() / 1048576} MB）" }
+            b.setMessage("上次 Magisk 修補前留了原廠鏡像：\n$list\n\n按「🛟 刷回原廠」會讓對方重開到 Bootloader（需要 OTG 線），把它刷回去。刷回後會失去 Root，但應該能正常開機。\n\n" +
+                    "對方開不了機、ADB 連不上時：關機後按住 電源鍵＋音量減 進 Fastboot，再用 OTG 線接上。")
+                .setPositiveButton("🛟 刷回原廠") { _, _ ->
+                    if (saved.size == 1) restoreOriginal(saved[0].first)
+                    else AlertDialog.Builder(this).setTitle("刷回哪一個？")
+                        .setItems(saved.map { it.first }.toTypedArray()) { _, w -> restoreOriginal(saved[w].first) }.show()
+                }
+                .setNegativeButton("取消", null)
+        }
+        b.show()
+    }
+
+    /** Magisk 修補前留下的原廠鏡像（分割區, 檔案） */
+    private fun restoreFiles(): List<Pair<String, File>> =
+        listOf("boot", "init_boot").mapNotNull { p -> File(File(filesDir, "restore"), "$p.img").takeIf { it.isFile && it.length() > 0 }?.let { p to it } }
+
+    /** 修補前先把原廠鏡像複製一份到 App 資料夾，刷壞時可以一鍵刷回；複製失敗只記錄，不影響修補 */
+    private fun saveOriginal(img: android.net.Uri, part: String) {
+        try {
+            val dir = File(filesDir, "restore").apply { mkdirs() }
+            val tmp = File(dir, "$part.img.tmp")
+            contentResolver.openInputStream(img)!!.use { i -> tmp.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
+            val dst = File(dir, "$part.img")
+            if (!tmp.renameTo(dst)) { tmp.copyTo(dst, overwrite = true); tmp.delete() }
+            prefs.edit().putString("restore_src_$part", uriName(img)).apply()
+            log("🛟 已留一份原廠 $part（${uriName(img)}），刷壞時按「🛟 一直重開？看救援方法」可以一鍵刷回")
+        } catch (e: Exception) {
+            ErrorLog.w(e)
+            log("⚠️ 沒能留下原廠 $part 的備份（${e.message}），修補照常進行")
+        }
+    }
+
+    private fun restoreOriginal(part: String) {
+        val f = File(File(filesDir, "restore"), "$part.img")
+        if (!f.isFile) return toast("找不到原廠 $part")
+        AlertDialog.Builder(this).setTitle("🛟 刷回原廠 $part")
+            .setMessage("要把 ${prefs.getString("restore_src_$part", null) ?: f.name} 刷回對方的 $part 嗎？\n\n對方要用 OTG 線連著；若現在開機在系統，會先重開到 Bootloader。\n\n目標：${connectedHost ?: "（稍後用 USB 連接）"}${fastbootSummary()}")
+            .setPositiveButton("刷回") { _, _ ->
+                batteryCheck {
+                    io.execute {
+                        try {
+                            if (fastboot == null) {
+                                if (adb.isConnected && connectedHost != null) {
+                                    log("🔁 讓對方重開到 Bootloader…")
+                                    adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
+                                    closeUsb(); connectedHost = null; main.post { updateStatus() }
+                                } else log("👉 請讓對方進 Fastboot（關機後按住 電源鍵＋音量減），並用 OTG 線接上")
+                                if (!waitUsb(fastbootMode = true)) return@execute
+                            }
+                            if (fbUnlocked == "no") { log("❌ 對方 Bootloader 已鎖定，沒辦法刷回"); return@execute }
+                            if (!flashItems(listOf(part to android.net.Uri.fromFile(f)))) return@execute
+                            addHistory("刷回原廠", part, true)
+                            if (askBlocking("✅ 已刷回原廠 $part", "要讓對方重新開機進系統嗎？", "重新開機", "稍後")) {
+                                try { fastboot?.command("reboot") } catch (err: Exception) { ErrorLog.d(err) }
+                                closeUsb(); connectedHost = null; main.post { updateStatus() }
+                                log("🔁 已重新開機")
+                            }
+                        } catch (e: Exception) {
+                            ErrorLog.w(e)
+                            log("❌ 刷回原廠失敗：${e.message}")
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun easyAction() {
@@ -850,10 +925,11 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ USB（OTG）
     private fun closeUsb() {
-        try { fastboot?.close() } catch (_: Exception) {}
-        try { usbBulk?.close() } catch (_: Exception) {}
+        try { fastboot?.close() } catch (err: Exception) { ErrorLog.d(err) }
+        try { usbBulk?.close() } catch (err: Exception) { ErrorLog.d(err) }
         fastboot = null
         usbBulk = null
+        fbProduct = ""; fbUnlocked = ""
     }
 
     private fun connectUsb() {
@@ -899,7 +975,7 @@ class MainActivity : AppCompatActivity() {
     private fun openUsbTarget(t: UsbTarget): Boolean {
         var ok = false
         try {
-            try { adb.disconnect() } catch (_: Exception) {}
+            try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
             closeUsb()
             if (!UsbFinder.ensurePermission(this, t.device)) {
                 log("❌ 沒有取得 USB 使用權限：請在跳出的視窗按「確定」")
@@ -931,6 +1007,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ USB 連線失敗：${e.message ?: e.javaClass.simpleName}")
             closeUsb()
         }
@@ -970,6 +1047,7 @@ class MainActivity : AppCompatActivity() {
                 .setPositiveButton("分享") { _, _ -> share(uri, "text/plain") }
                 .setNegativeButton("好", null).show()
         } catch (e: Exception) {
+            ErrorLog.w(e)
             toast("匯出失敗：${e.message}")
         }
     }
@@ -999,7 +1077,7 @@ class MainActivity : AppCompatActivity() {
         fun lvlText() = "等級：" + levels.first { it.first == level }.second
         fun refresh() {
             val q = filter.text.toString().trim()
-            val re = q.takeIf { it.isNotEmpty() }?.let { try { Regex(it, RegexOption.IGNORE_CASE) } catch (_: Exception) { Regex(Regex.escape(it), RegexOption.IGNORE_CASE) } }
+            val re = q.takeIf { it.isNotEmpty() }?.let { try { Regex(it, RegexOption.IGNORE_CASE) } catch (err: Exception) { ErrorLog.d(err); Regex(Regex.escape(it), RegexOption.IGNORE_CASE) } }
             val shown = synchronized(lines) { lines.filter { re == null || re.containsMatchIn(it) }.takeLast(600) }
             out.text = colorLogcat(shown)
             sv.post { sv.fullScroll(View.FOCUS_DOWN) }
@@ -1018,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
         box.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.55).toInt()))
         var gen = 0
         fun start() {
-            logcatStream?.let { try { it.close() } catch (_: Exception) {} }
+            logcatStream?.let { try { it.close() } catch (err: Exception) { ErrorLog.d(err) } }
             val my = ++gen
             synchronized(lines) { lines.clear() }
             bg.execute {
@@ -1028,13 +1106,14 @@ class MainActivity : AppCompatActivity() {
                     val reader = st.openInputStream().bufferedReader()
                     var last = 0L
                     while (my == gen) {
-                        val l = try { reader.readLine() } catch (_: Exception) { null } ?: break
+                        val l = try { reader.readLine() } catch (err: Exception) { ErrorLog.d(err); null } ?: break
                         synchronized(lines) { lines.addLast(l); while (lines.size > 3000) lines.removeFirst() }
                         val now = System.currentTimeMillis()
                         if (!paused && now - last > 400) { last = now; main.post { refresh() } }
                     }
                     main.post { if (!paused) refresh() }
                 } catch (e: Exception) {
+                    ErrorLog.w(e)
                     log("❌ Logcat：${e.message}")
                 }
             }
@@ -1049,7 +1128,7 @@ class MainActivity : AppCompatActivity() {
         start()
         AlertDialog.Builder(this).setTitle("📜 Logcat（$connectedHost）").setView(box)
             .setPositiveButton("關閉", null)
-            .setOnDismissListener { gen++; logcatStream?.let { try { it.close() } catch (_: Exception) {} }; logcatStream = null }
+            .setOnDismissListener { gen++; logcatStream?.let { try { it.close() } catch (err: Exception) { ErrorLog.d(err) } }; logcatStream = null }
             .show()
     }
 
@@ -1076,7 +1155,7 @@ class MainActivity : AppCompatActivity() {
             val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
             contentResolver.openOutputStream(uri)!!.use { it.write(text.toByteArray(Charsets.UTF_8)) }
             toast("已存到 下載/FlasherTool/$name")
-        } catch (e: Exception) { toast("存檔失敗：${e.message}") }
+        } catch (e: Exception) { ErrorLog.w(e); toast("存檔失敗：${e.message}") }
     }
 
     // ------------------------------------------------------------------ 螢幕錄影
@@ -1086,7 +1165,7 @@ class MainActivity : AppCompatActivity() {
     private fun toggleRecord() {
         if (recording) {
             recBtn.isEnabled = false
-            bg.execute { try { adb.shell("pkill -INT screenrecord") } catch (_: Exception) {} }
+            bg.execute { try { adb.shell("pkill -INT screenrecord") } catch (err: Exception) { ErrorLog.d(err) } }
             return
         }
         if (!requireConn()) return
@@ -1117,6 +1196,7 @@ class MainActivity : AppCompatActivity() {
                         .setNegativeButton("好", null).show()
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 progFinish("❌ 錄影失敗", ok = false)
                 log("❌ 錄影失敗：${e.message}")
             }
@@ -1128,7 +1208,7 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ 刷機紀錄
     private fun addHistory(action: String, detail: String, ok: Boolean) {
         synchronized(this) {
-            val arr = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+            val arr = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (err: Exception) { ErrorLog.d(err); org.json.JSONArray() }
             arr.put(org.json.JSONObject().put("t", System.currentTimeMillis()).put("a", action).put("d", detail)
                 .put("ok", ok).put("dev", connectedHost ?: prefs.getString("last_device", "") ?: ""))
             val keep = org.json.JSONArray()
@@ -1138,7 +1218,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showHistory() {
-        val arr = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+        val arr = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (err: Exception) { ErrorLog.d(err); org.json.JSONArray() }
         val df = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US)
         val text = (arr.length() - 1 downTo 0).joinToString("\n\n") { i ->
             val o = arr.getJSONObject(i)
@@ -1159,13 +1239,46 @@ class MainActivity : AppCompatActivity() {
             }.show()
     }
 
+    /** 錯誤日誌：App 內部被略過或沒被抓到的錯誤，刷機失敗找原因、回報問題時用 */
+    private fun showErrorLog() {
+        val text = ErrorLog.read().ifBlank { "目前沒有錯誤紀錄。\n\nApp 內部被略過或沒被抓到的錯誤會記在這裡，刷機失敗找原因時可以看，也可以分享給開發者。" }
+        val tv = TextView(this).apply {
+            this.text = text; setTextIsSelectable(true); textSize = 11f * fontScale
+            typeface = android.graphics.Typeface.MONOSPACE; setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val sv = ScrollView(this).apply { addView(tv) }
+        sv.post { sv.fullScroll(View.FOCUS_DOWN) }  // 最新的在最下面
+        AlertDialog.Builder(this).setTitle("🧾 錯誤日誌").setView(sv)
+            .setPositiveButton("關閉", null)
+            .setNegativeButton("分享") { _, _ -> shareErrorLog() }
+            .setNeutralButton("清除") { _, _ ->
+                AlertDialog.Builder(this).setTitle("清除錯誤日誌？").setPositiveButton("清除") { _, _ -> ErrorLog.clear(); toast("已清除") }
+                    .setNegativeButton("取消", null).show()
+            }.show()
+    }
+
+    private fun shareErrorLog() {
+        try {
+            val text = ErrorLog.read(Int.MAX_VALUE)
+            if (text.isBlank()) return toast("目前沒有錯誤紀錄")
+            val dir = File(cacheDir, "logs").apply { mkdirs() }
+            val name = "flasher_error_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".txt"
+            dir.listFiles()?.forEach { it.delete() }
+            val f = File(dir, name).apply { writeText("刷機小幫手 v${BuildConfigCompat.versionName(this@MainActivity)}\n" + text) }
+            share(FileProvider.getUriForFile(this, "$packageName.files", f), "text/plain")
+        } catch (e: Exception) {
+            ErrorLog.w(e)
+            toast("分享失敗：${e.message}")
+        }
+    }
+
     private fun exportHistory() {
         try {
             val name = "history_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".json"
             val out = newDownload("FlasherTool", name)
             contentResolver.openOutputStream(out)!!.use { it.write((prefs.getString("history", "[]") ?: "[]").toByteArray(Charsets.UTF_8)) }
             toast("已匯出：下載/FlasherTool/$name")
-        } catch (e: Exception) { toast("匯出失敗：${e.message}") }
+        } catch (e: Exception) { ErrorLog.w(e); toast("匯出失敗：${e.message}") }
     }
 
     private fun importHistory() {
@@ -1173,7 +1286,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 val incoming = org.json.JSONArray(contentResolver.openInputStream(uri)!!.use { String(it.readBytes(), Charsets.UTF_8) })
                 synchronized(this) {
-                    val cur = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+                    val cur = try { org.json.JSONArray(prefs.getString("history", "[]")) } catch (err: Exception) { ErrorLog.d(err); org.json.JSONArray() }
                     val seen = HashSet<String>()
                     val all = ArrayList<org.json.JSONObject>()
                     for (arr in listOf(cur, incoming)) for (i in 0 until arr.length()) {
@@ -1186,7 +1299,7 @@ class MainActivity : AppCompatActivity() {
                     prefs.edit().putString("history", keep.toString()).apply()
                     toast("已匯入，共 ${keep.length()} 筆")
                 }
-            } catch (e: Exception) { toast("匯入失敗：不是刷機紀錄檔（${e.message}）") }
+            } catch (e: Exception) { ErrorLog.w(e); toast("匯入失敗：不是刷機紀錄檔（${e.message}）") }
         }
         picker.launch(arrayOf("application/json", "*/*"))
     }
@@ -1214,7 +1327,7 @@ class MainActivity : AppCompatActivity() {
                     .let { Regex("(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() }
             else -> null
         }
-    } catch (_: Exception) { null }
+    } catch (err: Exception) { ErrorLog.d(err); null }
 
     /** 刷機前檢查兩支手機電量，低於 30% 就警告 */
     private fun batteryCheck(then: () -> Unit) {
@@ -1435,13 +1548,23 @@ class MainActivity : AppCompatActivity() {
             else @Suppress("DEPRECATION") getSystemService(Context.VIBRATOR_SERVICE) as android.os.Vibrator
             val pattern = if (ok) longArrayOf(0, 120, 100, 120) else longArrayOf(0, 500, 200, 500, 200, 500)
             v.vibrate(android.os.VibrationEffect.createWaveform(pattern, -1))
-        } catch (_: Exception) {}
+        } catch (err: Exception) { ErrorLog.d(err) }
     }
 
     private fun progHide() {
         val token = ++progToken
         synchronized(progSamples) { progTask = "" }
         main.post { busyEnd(); if (token == progToken) progPanel.visibility = View.GONE }
+    }
+
+    private var fbProduct = ""
+    private var fbUnlocked = ""
+
+    /** 確認視窗用：「（機型 X · Bootloader 已解鎖）」；還沒讀過 Fastboot 資訊回傳空字串 */
+    private fun fastbootSummary(): String {
+        if (fastboot == null || (fbProduct.isEmpty() && fbUnlocked.isEmpty())) return ""
+        val bl = when (fbUnlocked) { "yes" -> "Bootloader 已解鎖"; "no" -> "⚠️ Bootloader 已鎖定"; else -> "Bootloader 狀態不明" }
+        return "\n機型：${fbProduct.ifEmpty { "—" }} · $bl"
     }
 
     private fun readFastbootInfo() {
@@ -1455,6 +1578,7 @@ class MainActivity : AppCompatActivity() {
             val unlocked = fb.getvar("unlocked")
             val userspace = fb.getvar("is-userspace")
             val maxDl = Fastboot.parseNum(fb.getvar("max-download-size"))
+            fbProduct = product; fbUnlocked = unlocked
             val bl = when (unlocked) { "yes" -> "🔓 已解鎖"; "no" -> "🔒 已鎖定"; else -> "—" }
             val mode = if (userspace == "yes") "Fastbootd" else "Bootloader"
             val text = "機型：${product.ifEmpty { "—" }}　模式：$mode\n槽位：${slot.uppercase().ifEmpty { "—" }}　Bootloader：$bl\n" +
@@ -1464,6 +1588,7 @@ class MainActivity : AppCompatActivity() {
             log("⚡ Fastboot：$product · $mode · 槽位 ${slot.ifEmpty { "—" }} · $bl")
             if (unlocked == "no") log("💡 Bootloader 已鎖定，刷入鏡像會被拒絕（Flashing is not allowed in Lock State）")
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ 讀取 Fastboot 資訊失敗：${e.message}")
             if (usbBulk?.isOpen != true) { closeUsb(); connectedHost = null; main.post { updateStatus() } }
         }
@@ -1490,6 +1615,7 @@ class MainActivity : AppCompatActivity() {
                             main.post { updateStatus(); fbInfo.text = "尚未連上 Fastboot 裝置" }
                         } else readFastbootInfo()
                     } catch (e: Exception) {
+                        ErrorLog.w(e)
                         log("❌ $label 失敗：${e.message}")
                     }
                 }
@@ -1518,6 +1644,7 @@ class MainActivity : AppCompatActivity() {
                                 }
                                 log("✅ 已送出解鎖指令，請在對方手機上確認；完成後手機會清除資料並重開")
                             } catch (e: Exception) {
+                                ErrorLog.w(e)
                                 log("❌ 解鎖失敗：${e.message}\n  請確認已開啟「OEM 解鎖」，或這個品牌需要官方解鎖工具")
                             }
                         }
@@ -1627,9 +1754,10 @@ class MainActivity : AppCompatActivity() {
         val lines = items.joinToString("\n") { (p, u) -> "  • $p ← ${uriName(u)}（${uriSize(u) / 1048576} MB）" }
         items.forEach { (_, u) -> if (!uriName(u).lowercase().endsWith(".img")) log("💡 ${uriName(u)} 不是 .img，請確認是要刷的鏡像") }
         val patched = items.any { (_, u) -> uriName(u).lowercase().let { "patched" in it || "magisk" in it } }
-        val warn = if (patched) "\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，請改刷原廠、沒修補的鏡像。" else ""
+        var warn = if (patched) "\n\n⚠️ 這是修補過的鏡像（Root 用）。若刷了之後一直重開，按「🛟 一直重開？看救援方法」可以刷回原廠。" else ""
+        if (fastboot != null && fbUnlocked == "no") warn += "\n\n⛔ 對方 Bootloader 已鎖定，刷入會被拒絕（Flashing is not allowed in Lock State）。要先解鎖 Bootloader。"
         AlertDialog.Builder(this).setTitle("確認刷入")
-            .setMessage("即將刷入對方手機：\n\n$lines\n\n刷錯檔案可能無法開機，確定嗎？$warn\n\n目標：$connectedHost")
+            .setMessage("即將刷入對方手機：\n\n$lines\n\n刷錯檔案可能無法開機，確定嗎？$warn\n\n目標：$connectedHost${fastbootSummary()}")
             .setPositiveButton("刷入") { _, _ -> batteryCheck { io.execute { flashItems(items) } } }
             .setNegativeButton("取消", null).show()
     }
@@ -1651,6 +1779,7 @@ class MainActivity : AppCompatActivity() {
                     log("✅ 已刷入 $target ← $name")
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 刷入 $part 失敗：${e.message}")
                 progFinish("❌ 刷入 $part 失敗", ok = false)
                 addHistory("刷入鏡像", "$part ← $name：${e.message}", false)
@@ -1700,6 +1829,7 @@ class MainActivity : AppCompatActivity() {
                     java.io.FileInputStream(pfd.fileDescriptor).channel.let { ch -> RomCheck.read(ch, ch.size()) }
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 null.also { log("💡 無法檢查這個檔案（${e.message}），略過 ROM 檢查") }
             }
             main.post {
@@ -1744,7 +1874,7 @@ class MainActivity : AppCompatActivity() {
         for (attempt in 0..2) {
             if (attempt > 0) {
                 val usb = usbBulk != null || lastWasUsb
-                try { adb.disconnect() } catch (_: Exception) {}
+                try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
                 closeUsb(); connectedHost = null; main.post { updateStatus() }
                 if (!askBlocking("🔁 重新傳送（第 $attempt 次）",
                         "Sideload 中斷了。\n\n請檢查 OTG 線，在對方 Recovery 再選一次「Apply from ADB」，出現等待畫面後按「繼續」，會從頭重新傳送 $name。")) break
@@ -1770,6 +1900,7 @@ class MainActivity : AppCompatActivity() {
             addHistory("Sideload $label", name, true)
             true
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ Sideload $label 失敗：${e.message}")
             progFinish("❌ Sideload $label 失敗", ok = false)
             addHistory("Sideload $label", "$name：${e.message}", false)
@@ -1795,7 +1926,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun openChannel(uri: android.net.Uri, pfd: android.os.ParcelFileDescriptor): java.nio.channels.FileChannel {
         val ch = java.io.FileInputStream(pfd.fileDescriptor).channel
-        val size = try { ch.size() } catch (_: Exception) { 0L }
+        val size = try { ch.size() } catch (err: Exception) { ErrorLog.d(err); 0L }
         if (size <= 0) throw java.io.IOException("這個檔案無法直接讀取（可能還在雲端或下載中）：請先完整下載到手機，再從「下載」資料夾選取")
         return ch
     }
@@ -1842,6 +1973,7 @@ class MainActivity : AppCompatActivity() {
                             }.setNegativeButton("取消", null).show()
                     }
                 } catch (e: Exception) {
+                    ErrorLog.w(e)
                     progFinish("❌ 讀取 ROM 失敗", ok = false)
                     log("❌ 無法提取 $rom（${mb(uriSize(uri))}）：${e.message}")
                 }
@@ -1907,6 +2039,7 @@ class MainActivity : AppCompatActivity() {
                         log("✅ $name.img（${mb(item.size)}）")
                         ok++; bytes += item.size
                     } catch (e: Exception) {
+                        ErrorLog.w(e)
                         contentResolver.delete(out, null, null)
                         log("❌ 提取 $name 失敗：${e.message}")
                     }
@@ -1917,6 +2050,7 @@ class MainActivity : AppCompatActivity() {
             log("🎉 存在這支手機的「下載/$folder」" + if (sel.any { it.name == "boot" || it.name == "init_boot" }) "；可以接著按「🩹 用對方的 Magisk 修補並刷入」" else "")
             addHistory("提取鏡像", "$rom → ${sel.joinToString("、") { it.name }}", ok > 0)
         } catch (e: Exception) {
+            ErrorLog.w(e)
             progFinish("❌ 提取失敗", ok = false)
             log("❌ 提取失敗：${e.message}")
         }
@@ -1975,7 +2109,8 @@ class MainActivity : AppCompatActivity() {
                     log("✅ 已安裝 Magisk")
                 }
             }
-            // 2. 推送鏡像
+            // 2. 推送鏡像（先在這支手機留一份原廠鏡像，刷壞時可以一鍵刷回）
+            saveOriginal(img, part)
             val remote = "/sdcard/Download/flasher_$part.img"
             val size = uriSize(img)
             adb.shell("rm -f /sdcard/Download/magisk_patched*.img; mkdir -p /sdcard/Download")
@@ -2020,16 +2155,17 @@ class MainActivity : AppCompatActivity() {
             if (!askBlocking("刷入修補好的 $part", "要讓對方重開到 Bootloader，並把 $pname 刷入 $part 嗎？\n\n需要用 OTG 線連接兩支手機。", "重開並刷入", "稍後")) {
                 log("💡 之後可以在「⚡ 刷機 → 刷入鏡像」選 $pname 刷入 $part"); return
             }
-            adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (_: Exception) {}; closeUsb(); connectedHost = null
+            adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }; closeUsb(); connectedHost = null
             main.post { updateStatus() }
             if (!waitUsb(fastbootMode = true)) return
             if (!flashItems(listOf(part to out))) return
             if (askBlocking("✅ 已刷入", "要讓對方重新開機進系統嗎？開機後打開 Magisk 確認已 Root。", "重新開機", "稍後")) {
-                try { fastboot?.command("reboot") } catch (_: Exception) {}
+                try { fastboot?.command("reboot") } catch (err: Exception) { ErrorLog.d(err) }
                 closeUsb(); connectedHost = null; main.post { updateStatus() }
                 log("🎉 已重新開機，開機後打開 Magisk 確認")
             }
         } catch (e: Exception) {
+            ErrorLog.w(e)
             main.post { patchDialog?.dismiss() }
             progFinish("❌ 修補流程失敗", ok = false)
             log("❌ 修補流程失敗：${e.message}")
@@ -2083,6 +2219,7 @@ class MainActivity : AppCompatActivity() {
                 addHistory("下載 Root App", rel.apkName, true)
                 file
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 progFinish("❌ 下載 $name 失敗", ok = false)
                 log("❌ 下載 $name 失敗：${e.message}")
                 null
@@ -2132,6 +2269,7 @@ class MainActivity : AppCompatActivity() {
                     addHistory("安裝 Root App", "${f.name}：$res", false)
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 progFinish("❌ 安裝失敗", ok = false)
                 log("❌ 安裝 ${f.name} 失敗：${e.message}")
             }
@@ -2155,6 +2293,7 @@ class MainActivity : AppCompatActivity() {
                     log("❌ 傳送後大小不符（$sz／${f.length()}）")
                 }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 progFinish("❌ 傳送失敗", ok = false)
                 log("❌ 傳送 ${f.name} 失敗：${e.message}")
             }
@@ -2174,6 +2313,7 @@ class MainActivity : AppCompatActivity() {
                 log("✅ 已存到這支手機的「下載/FlasherTool/${f.name}」")
                 main.post { toast("已存到 下載/FlasherTool") }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 存檔失敗：${e.message}")
             }
         }
@@ -2205,6 +2345,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit().putString("magisk_file", file.absolutePath).apply()
                 file
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 下載 Magisk 失敗：${e.message}")
                 null
             }
@@ -2297,13 +2438,13 @@ class MainActivity : AppCompatActivity() {
             if (fastboot == null) {
                 if (adb.isConnected && connectedHost != null) {
                     log("🔁 對方目前在 ADB 模式，重開到 Bootloader…")
-                    adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (_: Exception) {}; closeUsb()
+                    adb.fire("reboot:bootloader"); try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }; closeUsb()
                 } else if (!askBlocking("連接 Fastboot", "請讓對方手機進入 Bootloader（Fastboot）模式並接上 OTG 線，然後按「繼續」。")) return
                 if (!waitUsb(fastbootMode = true)) return
             }
             if (!flashItems(images)) { log("⏹ 一鍵流程已停止（刷入鏡像失敗）"); return }
             log("🔁 重開到 Recovery…")
-            try { fastboot?.command("reboot-recovery", { log("  $it") }) } catch (e: Exception) { log("⚠️ ${e.message}") }
+            try { fastboot?.command("reboot-recovery", { log("  $it") }) } catch (e: Exception) { ErrorLog.w(e); log("⚠️ ${e.message}") }
             closeUsb(); connectedHost = null; main.post { updateStatus() }
         }
         if (!askBlocking("進入 Sideload", "請在對方手機的 Recovery 選「Apply update」→「Apply from ADB」（或 Install update from ADB），出現等待畫面後按「繼續」。")) {
@@ -2312,7 +2453,7 @@ class MainActivity : AppCompatActivity() {
         if (!(adb.isConnected && fastboot == null && connectedHost != null) && !waitUsb(fastbootMode = false)) return
         if (!sideloadUri(rom, "ROM")) { log("⏹ 一鍵流程已停止（Sideload ROM 失敗）"); return }
         if (rootUri != null || rootFile != null) {
-            try { adb.disconnect() } catch (_: Exception) {}
+            try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
             closeUsb(); connectedHost = null; main.post { updateStatus() }
             if (!askBlocking("刷入 Root", "ROM 已傳送完成。\n\n請等對方 Recovery 顯示安裝完成；如果它要求「先重開到 Recovery」請照做。\n然後再選一次「Apply from ADB」，出現等待畫面後按「繼續」。")) {
                 log("⏹ 已略過 Root"); return
@@ -2364,6 +2505,7 @@ class MainActivity : AppCompatActivity() {
             connectedHost?.let { rememberHostName(it, v(0)) }
             log("📱 ${v(0)} · Android ${v(2)} · 槽位 $slot · $boot · 電量 $battery")
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ 讀取裝置資訊失敗：${e.message}")
         }
     }
@@ -2378,7 +2520,7 @@ class MainActivity : AppCompatActivity() {
                 log("❯ adb reboot $target")
                 io.execute {
                     adb.fire("reboot:$target")
-                    try { adb.disconnect() } catch (_: Exception) {}
+                    try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
                     connectedHost = null
                     log("🔁 已送出重新啟動指令，Wi-Fi 連線已中斷")
                     main.post { updateStatus() }
@@ -2460,6 +2602,7 @@ class MainActivity : AppCompatActivity() {
                 addHistory("驗證分割區", "$part ← $name 不相同", false)
             }
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ 驗證失敗：${e.message}")
             progFinish("❌ 驗證失敗", ok = false)
         }
@@ -2505,6 +2648,7 @@ class MainActivity : AppCompatActivity() {
             addHistory("備份分割區", "$ok 個 → 下載/$folder", ok > 0)
             return ok
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ 備份失敗：${e.message}")
             progFinish("❌ 備份失敗", ok = false)
             addHistory("備份分割區", e.message ?: "", false)
@@ -2518,7 +2662,7 @@ class MainActivity : AppCompatActivity() {
         log("❯ adb tcpip 5555")
         io.execute {
             log(adb.fire("tcpip:5555").trim().ifEmpty { "已送出" })
-            try { adb.disconnect() } catch (_: Exception) {}
+            try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }
             connectedHost = null
             Thread.sleep(2500)
             main.post { connect("$host:5555") }
@@ -2540,6 +2684,7 @@ class MainActivity : AppCompatActivity() {
                 main.post { shotView.setImageBitmap(bmp); shotView.visibility = View.VISIBLE }
                 log("✅ 截圖完成（${bmp.width}×${bmp.height}），可存到相簿或分享")
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 截圖失敗：${e.message}")
             }
         }
@@ -2559,6 +2704,7 @@ class MainActivity : AppCompatActivity() {
             contentResolver.openOutputStream(uri)?.use { it.write(png) }
             log("💾 已存到相簿：圖片/FlasherTool/$name")
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ 儲存失敗：${e.message}")
         }
     }
@@ -2588,6 +2734,7 @@ class MainActivity : AppCompatActivity() {
                 main.post { renderCatChips(); renderApps() }
                 loadIcons(apps)
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 讀取 App 清單失敗：${e.message}")
                 main.post { appCount.text = "讀取失敗" }
             }
@@ -2604,6 +2751,7 @@ class MainActivity : AppCompatActivity() {
         val out = String(adb.exec("CLASSPATH=$helperRemote app_process / flasher.AppLister"), Charsets.UTF_8)
         AppParse.parse(out)?.takeIf { it.isNotEmpty() }.also { appsDetailed = it != null }
     } catch (e: Exception) {
+        ErrorLog.w(e)
         log("💡 讀不到 App 名稱（${e.message}），改用套件名稱")
         null
     }
@@ -2788,10 +2936,10 @@ class MainActivity : AppCompatActivity() {
                         android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let {
                             appIcons[f[0]] = it; appIconCodes[f[0]] = f[1].toLongOrNull() ?: 0; n++
                         }
-                    } catch (_: Exception) {}
+                    } catch (err: Exception) { ErrorLog.d(err) }
                 }
                 if (n > 0) main.post { renderApps() }
-            } catch (_: Exception) { return@execute }
+            } catch (err: Exception) { ErrorLog.d(err); return@execute }
         }
     }
 
@@ -2845,7 +2993,7 @@ class MainActivity : AppCompatActivity() {
                 bytes += n
                 ok++
                 log("✅ ${a.label} → 下載/FlasherTool/appdata/${pkg}_$stamp.tar.gz（${mb(n)}）")
-            } catch (e: Exception) { log("❌ ${a.label}：${e.message}") }
+            } catch (e: Exception) { ErrorLog.w(e); log("❌ ${a.label}：${e.message}") }
             progStart = start
             progFinish("✅ App 資料備份完成 $ok／${list.size}", ok = ok > 0, bytes = bytes)
             log("💡 還原前要先在對方手機裝好同一個 App")
@@ -2891,6 +3039,7 @@ class MainActivity : AppCompatActivity() {
                 addHistory("還原 App 資料", "${a.label}：${out.trim().takeLast(100)}", false)
             }
         } catch (e: Exception) {
+            ErrorLog.w(e)
             log("❌ 還原失敗：${e.message}")
             progFinish("❌ 還原失敗", ok = false)
         }
@@ -2926,6 +3075,7 @@ class MainActivity : AppCompatActivity() {
                 log("🏷 $pkg → ${cat ?: "自動判斷"}（已存到對方手機，電腦版也會套用）")
                 main.post { renderCatChips(); renderApps() }
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 儲存分類失敗：${e.message}")
             }
         }
@@ -2959,6 +3109,7 @@ class MainActivity : AppCompatActivity() {
                     if (res.contains("Success")) { ok++; installBytes += uriSize(u); log("✅ 已安裝 $name") }
                     else log("❌ 安裝 $name 失敗：${res.ifEmpty { "沒有回應" }}")
                 } catch (e: Exception) {
+                    ErrorLog.w(e)
                     log("❌ 安裝 $name 失敗：${e.message}")
                 }
                 continue
@@ -2980,6 +3131,7 @@ class MainActivity : AppCompatActivity() {
                 if (res.contains("Success")) { ok++; installBytes += uriSize(u); log("✅ 已安裝 $name") }
                 else log("❌ 安裝 $name 失敗：${res.ifEmpty { "沒有回應" }}")
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ 安裝 $name 失敗：${e.message}")
             }
         }
@@ -3006,7 +3158,7 @@ class MainActivity : AppCompatActivity() {
                         val dst = o.optString("install_path").trimStart('/')
                         if (dst.isNotEmpty()) obbs += e to dst
                     }
-                } catch (_: Exception) {}
+                } catch (err: Exception) { ErrorLog.d(err) }
             }
             if (obbs.isEmpty()) zip.entries.values.filter { it.name.lowercase().let { n -> n.startsWith("android/obb/") && n.endsWith(".obb") } }
                 .forEach { obbs += it to it.name }
@@ -3038,12 +3190,14 @@ class MainActivity : AppCompatActivity() {
                         val sz = adb.shell("stat -c %s \"$remote\"").trim().toLongOrNull()
                         log(if (sz == e.size) "📁 已放入 OBB：$remote" else "⚠️ OBB 大小不符（$sz／${e.size}）：$remote")
                     } catch (ex: Exception) {
+                        ErrorLog.w(ex)
                         log("⚠️ OBB 推送失敗：$remote：${ex.message}")
                     }
                 }
                 return res
             } catch (e: Exception) {
-                try { adb.shell("cmd package install-abandon $id") } catch (_: Exception) {}
+                ErrorLog.w(e)
+                try { adb.shell("cmd package install-abandon $id") } catch (err: Exception) { ErrorLog.d(err) }
                 throw e
             }
         }
@@ -3088,7 +3242,7 @@ class MainActivity : AppCompatActivity() {
         io.execute {
             val start = System.currentTimeMillis()
             var ok = 0
-            for (a in list) try { if (backupApk(a)) ok++ } catch (e: Exception) { log("❌ ${a.label}：${e.message}") }
+            for (a in list) try { if (backupApk(a)) ok++ } catch (e: Exception) { ErrorLog.w(e); log("❌ ${a.label}：${e.message}") }
             progStart = start
             progFinish("✅ APK 備份完成 $ok／${list.size}：下載/FlasherTool/apk", ok = ok > 0)
             addHistory("備份 APK", list.joinToString("、") { it.label }, ok > 0)
@@ -3123,7 +3277,7 @@ class MainActivity : AppCompatActivity() {
                 var ok = 0
                 for ((i, a) in list.withIndex()) {
                     setProgress("$action（${i + 1}/${list.size}）", i.toLong(), list.size.toLong())
-                    val r = try { adb.shell(cmd(a.pkg)).trim() } catch (e: Exception) { e.message ?: "" }
+                    val r = try { adb.shell(cmd(a.pkg)).trim() } catch (e: Exception) { ErrorLog.w(e); e.message ?: "" }
                     if (r.contains("Success") || r.contains("new state") || r.isEmpty()) ok++ else log("❌ ${a.label}：$r")
                 }
                 progFinish("✅ $action 完成 $ok／${list.size}", ok = ok > 0)
@@ -3150,6 +3304,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 log(adb.shell(cmd).trim().ifEmpty { "完成" })
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ ${e.message}")
             }
             main.post { loadApps() }
@@ -3166,6 +3321,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 log(adb.shell(c).trimEnd().ifEmpty { "（沒有輸出）" })
             } catch (e: Exception) {
+                ErrorLog.w(e)
                 log("❌ ${e.message}")
             }
         }
@@ -3283,7 +3439,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        io.execute { try { adb.disconnect() } catch (_: Exception) {}; closeUsb() }
+        io.execute { try { adb.disconnect() } catch (err: Exception) { ErrorLog.d(err) }; closeUsb() }
         io.shutdown()
         bg.shutdownNow()
     }
@@ -3293,7 +3449,8 @@ class MainActivity : AppCompatActivity() {
 object BuildConfigCompat {
     fun versionName(ctx: Context): String = try {
         ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: ""
-    } catch (_: Exception) {
+    } catch (err: Exception) {
+        ErrorLog.d(err)
         ""
     }
 }

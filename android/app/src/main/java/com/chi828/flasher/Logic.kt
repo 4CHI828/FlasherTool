@@ -144,7 +144,7 @@ object Categories {
         if (system) return ""
         val text = "$pkg\n$label".lowercase()
         for (r in rules) for (k in r.keywords) {
-            val hit = try { Regex(k.lowercase()).containsMatchIn(text) } catch (_: Exception) { text.contains(k.lowercase()) }
+            val hit = try { Regex(k.lowercase()).containsMatchIn(text) } catch (err: Exception) { ErrorLog.d(err); text.contains(k.lowercase()) }
             if (hit) return r.name
         }
         return ""
@@ -155,7 +155,7 @@ object Categories {
         try {
             val o = JSONObject(json.trim().ifEmpty { "{}" })
             for (k in o.keys()) { val v = o.optString(k); if (v.isNotEmpty()) m[k] = v }
-        } catch (_: Exception) {}
+        } catch (err: Exception) { ErrorLog.d(err) }
         return m
     }
 

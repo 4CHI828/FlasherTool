@@ -101,7 +101,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
 
     /** 對方目前的模式：device（系統）、recovery、sideload、bootloader…；不知道就回傳空字串 */
     val mode: String
-        get() = try { adbConnection?.banner?.substringBefore(':').orEmpty() } catch (_: Exception) { "" }
+        get() = try { adbConnection?.banner?.substringBefore(':').orEmpty() } catch (err: Exception) { ErrorLog.d(err); "" }
 
     /** 開 stream；對方剛連上時偶爾會拒絕第一個請求，稍等再試（最多 3 次） */
     private fun openRetry(dest: String): io.github.muntashirakon.adb.AdbStream {
@@ -137,7 +137,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
             }
         }
         // 對方已經關閉的 stream 不要再 close（libadb 會卡在等回應）
-        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+        if (!stream.isClosed) try { stream.close() } catch (err: Exception) { ErrorLog.d(err) }
         return out.toByteArray()
     }
 
@@ -159,7 +159,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
                 progress(total)
             }
         }
-        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+        if (!stream.isClosed) try { stream.close() } catch (err: Exception) { ErrorLog.d(err) }
         return total
     }
 
@@ -169,7 +169,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
      */
     fun execIn(cmd: String, input: java.io.InputStream, size: Long, progress: (Long) -> Unit = {}): String {
         val stream = openRetry("exec:$cmd")
-        val maxData = try { adbConnection?.maxData ?: 4096 } catch (_: Exception) { 4096 }
+        val maxData = try { adbConnection?.maxData ?: 4096 } catch (err: Exception) { ErrorLog.d(err); 4096 }
         val output = stream.openOutputStream()
         val buf = ByteArray(maxData)
         var sent = 0L
@@ -190,7 +190,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
                 res.write(b, 0, n)
             }
         }
-        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+        if (!stream.isClosed) try { stream.close() } catch (err: Exception) { ErrorLog.d(err) }
         return String(res.toByteArray(), Charsets.UTF_8)
     }
 
@@ -199,6 +199,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         return try {
             String(readAll(dest), Charsets.UTF_8)
         } catch (e: Exception) {
+            ErrorLog.w(e)
             ""
         }
     }
@@ -213,7 +214,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
         val input = stream.openInputStream()
         val output = stream.openOutputStream()
         val channel = java.io.FileInputStream(pfd.fileDescriptor).channel
-        val maxData = try { adbConnection?.maxData ?: 4096 } catch (_: Exception) { 4096 }
+        val maxData = try { adbConnection?.maxData ?: 4096 } catch (err: Exception) { ErrorLog.d(err); 4096 }
         val req = ByteArray(8)
         val buf = java.nio.ByteBuffer.allocate(block)
         var sent = 0L
@@ -252,7 +253,7 @@ class AdbManager private constructor(context: Context) : AbsAdbConnectionManager
             sent++
             progress(minOf(size, (idx + 1) * block))
         }
-        if (!stream.isClosed) try { stream.close() } catch (_: Exception) {}
+        if (!stream.isClosed) try { stream.close() } catch (err: Exception) { ErrorLog.d(err) }
     }
 
     companion object {

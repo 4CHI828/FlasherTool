@@ -28,7 +28,8 @@ class FlashService : Service() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                 startForeground(ID_PROGRESS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             else startForeground(ID_PROGRESS, n)
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+            ErrorLog.d(err)
             stopSelf()
         }
         return START_NOT_STICKY
@@ -85,7 +86,7 @@ class FlashService : Service() {
                 lastUpdate = now
                 if (canNotify(ctx)) try {
                     ctx.getSystemService(NotificationManager::class.java).notify(ID_PROGRESS, build(ctx, title, text, pct))
-                } catch (_: Exception) {}
+                } catch (err: Exception) { ErrorLog.d(err) }
                 return
             }
             running = true
@@ -93,7 +94,8 @@ class FlashService : Service() {
             try {
                 ContextCompat.startForegroundService(ctx, Intent(ctx, FlashService::class.java)
                     .putExtra("title", title).putExtra("text", text).putExtra("pct", pct))
-            } catch (_: Exception) {
+            } catch (err: Exception) {
+                ErrorLog.d(err)
                 running = false
             }
         }
@@ -101,7 +103,7 @@ class FlashService : Service() {
         fun stop(ctx: Context) {
             if (!running) return
             running = false
-            try { ctx.stopService(Intent(ctx, FlashService::class.java)) } catch (_: Exception) {}
+            try { ctx.stopService(Intent(ctx, FlashService::class.java)) } catch (err: Exception) { ErrorLog.d(err) }
         }
 
         /** 完成／失敗時跳出通知（App 不在前景時才需要） */
@@ -118,7 +120,7 @@ class FlashService : Service() {
                         .setPriority(NotificationCompat.PRIORITY_HIGH)
                         .setContentIntent(openApp(ctx))
                         .build())
-            } catch (_: Exception) {}
+            } catch (err: Exception) { ErrorLog.d(err) }
         }
     }
 }
