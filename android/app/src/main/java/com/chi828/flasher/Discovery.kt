@@ -67,13 +67,13 @@ object Discovery {
                     ErrorLog.d(err)
                 }
             }
-            val scan = Executors.newSingleThreadExecutor().submit<List<String>> { scan5555() }
+            val scanExec = Executors.newSingleThreadExecutor()
+            val scan = try { scanExec.submit<List<String>> { scan5555() } } finally { scanExec.shutdown() }
             val end = System.currentTimeMillis() + seconds * 1000L
             while (System.currentTimeMillis() < end) {
                 val info = queue.poll(300, TimeUnit.MILLISECONDS) ?: continue
                 val resolved = resolve(nsd, info) ?: continue
-                val host = resolved.host?.hostAddress ?: continue
-                if (resolved.host !is Inet4Address) continue
+                val host = ipv4(resolved) ?: continue
                 val type = resolved.serviceType ?: info.serviceType ?: ""
                 val needPair = type.contains("pairing")
                 val desc = (if (needPair) "等待配對" else "無線偵錯") + "（${info.serviceName}）"
@@ -91,6 +91,14 @@ object Discovery {
             try { lock.release() } catch (err: Exception) { ErrorLog.d(err) }
         }
         return results.values.sortedBy { it.addr }
+    }
+
+    /** 取出服務的 IPv4 位址（Android 14+ 用 hostAddresses，舊版用已棄用的 host） */
+    @Suppress("DEPRECATION")
+    private fun ipv4(info: NsdServiceInfo): String? {
+        val addrs: List<java.net.InetAddress> =
+            if (android.os.Build.VERSION.SDK_INT >= 34) info.hostAddresses else listOfNotNull(info.host)
+        return addrs.firstOrNull { it is Inet4Address }?.hostAddress
     }
 
     /**
@@ -117,7 +125,7 @@ object Discovery {
             while (System.currentTimeMillis() < end && !cancelled()) {
                 val info = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
                 val r = resolve(nsd, info) ?: continue
-                val host = (r.host as? Inet4Address)?.hostAddress ?: continue
+                val host = ipv4(r) ?: continue
                 return Found(host, r.port, "QR 配對（$serviceName）", true)
             }
         } catch (err: Exception) {

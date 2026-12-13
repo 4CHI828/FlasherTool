@@ -756,7 +756,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hostNames(): org.json.JSONObject =
-        try { org.json.JSONObject(prefs.getString("host_names", "{}")) } catch (err: Exception) { ErrorLog.d(err); org.json.JSONObject() }
+        try { org.json.JSONObject(prefs.getString("host_names", "{}") ?: "{}") } catch (err: Exception) { ErrorLog.d(err); org.json.JSONObject() }
 
     private fun rememberHostName(addr: String, model: String) {
         if (model.isBlank() || model == "—") return

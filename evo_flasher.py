@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.42"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.43"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1541,7 +1541,24 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if getattr(self, "_rest_built", True):
             return
         self._rest_built = True
+        try:  # 主視窗已經畫出來：先關啟動畫面，讓使用者馬上看到新手首頁
+            self.update_idletasks()
+            for cb in getattr(self, "_shown_cbs", []):
+                try:
+                    cb()
+                except Exception:
+                    log_exc()
+            self._shown_cbs = []
+        except Exception:
+            log_exc()
         try:
+            self.build_flash_tab(self.tab_flash)
+            if self.dnd_ok:
+                self.register_drop_targets(self.tab_flash)
+            try:
+                self.update_rom_hint()
+            except Exception:
+                log_exc()
             self.build_tools_tab(self.tab_tools)
             self.build_apps_tab(self.tab_apps)
             if self.dnd_ok:
@@ -2209,10 +2226,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             t.grid_rowconfigure(0, weight=1)
         self.tabs.configure(command=self.on_tab_change)
         self.build_easy_tab(self.tab_easy)
-        self.build_flash_tab(self.tab_flash)
-        # 「裝置工具」「App 管理」兩頁元件很多（約佔啟動時間一半），等主視窗畫出來之後再建，啟動變快
+        # 「刷機」「裝置工具」「App 管理」三頁元件很多（約佔啟動時間 2/3），等主視窗（新手首頁）畫出來之後再建
         self._rest_built = False
-        self.after(1, self._build_rest_tabs)
+        self.after_idle(lambda: self.after(10, self._build_rest_tabs))
 
         # 進度
         progress_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -10203,8 +10219,8 @@ def main():
         import pyi_splash  # type: ignore
         if getattr(app, "_rest_built", True):
             app.after(200, pyi_splash.close)
-        else:  # 其他分頁建好、視窗完整了才關掉啟動畫面
-            app._ready_cbs = getattr(app, "_ready_cbs", []) + [pyi_splash.close]
+        else:  # 主視窗畫出來就關掉啟動畫面（其他分頁接著在背景建）
+            app._shown_cbs = getattr(app, "_shown_cbs", []) + [pyi_splash.close]
     except Exception:
         log_exc()
     app.mainloop()
