@@ -4,11 +4,24 @@
 
 A universal Android flashing and root tool: a **Windows app** (Python + customtkinter) plus an **Android app** that lets one phone flash another. Works with A/B and non-A/B devices.
 
-**[⬇️ Download FlasherTool.exe](https://github.com/4CHI828/FlasherTool/releases/latest)** · **[📖 Guide website](https://4chi828.github.io/FlasherTool/en.html)**
+Latest: **Windows v1.3.42** · **Android v0.7.8**
+
+**[⬇️ Download FlasherTool.exe (v1.3.42)](https://github.com/4CHI828/FlasherTool/releases/latest)** · **[📖 Guide website](https://4chi828.github.io/FlasherTool/en.html)**
 
 ![Easy tab](docs/screenshot-easy.png)
 
-Just follow the three steps on the Easy tab: **① Connect → ② Get & patch boot → ③ Flash**. Blue = safe, red = writes to the phone, orange = rescue; advanced features live in the other tabs.
+Just follow the three steps on the Easy tab: **① Connect → ② Extract boot and push to phone → ③ Flash patched boot**. The root partition (boot or init_boot) is picked for you; after ② the phone opens Magisk / KernelSU / APatch and the patched file is pulled back automatically. Blue = safe, red = writes to the phone, orange = rescue; advanced features live in the other tabs.
+
+## 🆕 New in v1.3.42 / Android v0.7.8
+
+- **🧾 Error log**: Windows writes `logs/flasher_error.log` next to the program (Device tools → 🔍 Connection check → 📂 Open error log) and adds it to the diagnostic report; Android: Tools → Flash history → 🧾 View error log (view, share, clear)
+- **🩹 Fewer clicks to root**: after pushing boot, the root app opens on the phone and the patched file is pulled back as soon as it appears, then you are asked whether to flash it (waits up to 10 minutes)
+- **🎯 boot or init_boot picked automatically**: from the ROM, or from the Android version the phone shipped with (Android 13 or later → init_boot); your own choice is kept
+- **🔌 Phone not found**: re-checks every 30 seconds and offers to install a missing driver; Xiaomi phones get the Xiaomi driver from the [drivers release](https://github.com/4CHI828/FlasherTool/releases/tag/drivers), checked with SHA-256
+- **⚡ Fastboot when needed**: switching slots or restoring a backup offers to reboot to Fastboot and continue
+- **🔁 One-click flow resumes**: sideload starts when detected; within 48 hours you can continue from the step that failed
+- **📊 Progress when extracting boot**: percentage and time left
+- **📲 Android app**: keeps the stock boot / init_boot before Magisk patching and restores it in one tap (OTG); the flash confirmation shows the model and bootloader lock state
 
 <details><summary>More screenshots: Flash / Device tools / App manager</summary>
 
@@ -20,9 +33,9 @@ Just follow the three steps on the Easy tab: **① Connect → ② Get & patch b
 
 ## 📱 Android app
 
-**[⬇️ Download the Android APK](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)**
+**[⬇️ Download the Android APK (v0.7.8)](https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.8/FlasherTool-Mobile-v0.7.8.apk)** · [all Android versions](https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true)
 
-Use one phone to operate another: over **Wi-Fi** you can view device info, take screenshots and manage apps; over an **OTG cable** you can also flash images in Bootloader / Recovery mode, switch slots and sideload ROMs, so you can rescue a phone without a PC.
+Use one phone to operate another: over **Wi-Fi** you can view device info, take screenshots and manage apps; over an **OTG cable** you can also flash images in Bootloader / Recovery mode, switch slots, sideload ROMs and restore the stock boot after a bootloop, so you can rescue a phone without a PC. App errors and crashes are recorded in an error log you can share.
 
 | Connect | Flash | Tools | Apps | Command |
 |:---:|:---:|:---:|:---:|:---:|
@@ -31,9 +44,10 @@ Use one phone to operate another: over **Wi-Fi** you can view device info, take 
 ## Features (Windows)
 
 - **🚀 Easy tab**: step bar, ROM picker with model/integrity check, one-click "extract boot and push to phone", confirmation summary before flashing
-- **⚡ Flash**: one-click full flow (pre-images → Recovery → Sideload ROM → Root), flash any partition, flash several images at once, Sideload ROM / Magisk / KSU, A/B slot switching, bootloader unlock
+- **⚡ Flash**: one-click full flow (pre-images → Recovery → Sideload ROM → Root) that can resume from the failed step, flash any partition, flash several images at once, Sideload ROM / Magisk / KSU, A/B slot switching (reboots to Fastboot for you), bootloader unlock
 - **🧰 Device tools**: reboot to any mode, screenshot and screen recording, Logcat, wireless ADB, partition backup and restore with SHA-256
 - **📦 App manager**: icons, names, versions; batch install APK / XAPK with OBB; backup, disable, remove
+- **🔌 USB drivers (Windows)**: re-checks every 30 seconds when no phone is found and offers to install the missing driver (Xiaomi driver from the drivers release, or the Google USB driver)
 - **🛡️ Safety**: restore point for the original boot, "🛟 Bootloop? Rescue" button, vbmeta option, battery and model checks, auto-update with self-test and rollback
 - **Built-in command line**: type adb / fastboot / system commands directly
 - **Error log**: internal errors are recorded in `logs/flasher_error.log` next to the program (📂 Open error log); the diagnostic report includes it
@@ -41,9 +55,11 @@ Use one phone to operate another: over **Wi-Fi** you can view device info, take 
 ## Run
 
 ```
-pip install customtkinter pillow qrcode
+pip install customtkinter tkinterdnd2 pillow qrcode
 python evo_flasher.py
 ```
+
+`tkinterdnd2` (drag & drop), `pillow` (window icon on macOS / Linux) and `qrcode` (wireless pairing QR code) are optional.
 
 Or download `FlasherTool.exe` from Releases; no installation needed. On first run it offers to download ADB / Fastboot and USB drivers.
 

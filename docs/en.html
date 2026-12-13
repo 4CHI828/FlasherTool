@@ -23,16 +23,26 @@ details{background:var(--card);border:1px solid var(--line);border-radius:12px;p
 <header><h1>FlasherTool - CHICHI828</h1>
 <p style="color:var(--mute);max-width:720px;margin:0 auto">A universal Android flashing and root tool: a Windows app plus an Android app that lets one phone flash another.</p>
 <div class="btns"><a class="btn" style="background:var(--blue)" href="https://github.com/4CHI828/FlasherTool/releases/latest">Download for Windows</a>
-<a class="btn" style="background:var(--green)" href="https://github.com/4CHI828/FlasherTool/releases?q=android&expanded=true">Download Android app</a></div></header>
+<a class="btn" style="background:var(--green)" href="https://github.com/4CHI828/FlasherTool/releases/download/android-v0.7.8/FlasherTool-Mobile-v0.7.8.apk">Download Android app (v0.7.8)</a></div>
+<p style="color:var(--mute);font-size:14px;margin:16px 0 0">Latest: Windows <b>v1.3.42</b> · Android <b>v0.7.8</b> · <a href="https://github.com/4CHI828/FlasherTool/releases?q=android&amp;expanded=true">all Android versions</a></p></header>
 <main>
 <h2>Easy start: three steps</h2>
 <img class="shot" src="screenshot-easy.png" alt="Easy tab">
 <div class="grid">
-<div class="card"><h4>1. Connect</h4><p>Plug in the phone with USB and allow USB debugging. The step bar ticks off automatically.</p></div>
-<div class="card"><h4>2. Get &amp; patch boot</h4><p>Pick the ROM currently on the phone, extract boot and push it to the phone, then patch it with Magisk / KernelSU / APatch there.</p></div>
-<div class="card"><h4>3. Flash</h4><p>Flash the patched boot. You get a summary (partition, file, target phone) to confirm first.</p></div></div>
+<div class="card"><h4>1. Connect</h4><p>Plug in the phone with USB and allow USB debugging. The step bar ticks off automatically. If nothing is found, the app checks again every 30 seconds and offers to install a missing driver.</p></div>
+<div class="card"><h4>2. Get &amp; patch boot</h4><p>Pick the ROM currently on the phone. The root partition (boot or init_boot) is chosen for you. Press ② to extract and push it; the phone opens Magisk / KernelSU / APatch, and the patched file is pulled back automatically (up to 10 minutes).</p></div>
+<div class="card"><h4>3. Flash</h4><p>Flash the patched boot. You get a summary (partition, file, target phone) to confirm first. If you cancelled the wait, press ③ later and it pulls the file back itself.</p></div></div>
 <p>Colors show risk: <b>blue</b> = safe (read-only), <b>red</b> = writes to the phone, <b>orange</b> = rescue, <b>gray</b> = help/advanced.</p>
 <div class="note">Flashing is risky. Back up your data, make sure the ROM matches your model, and keep the battery charged. The tool checks the model, ROM integrity and battery, but the final call is yours.</div>
+<h2>What's new (Windows v1.3.42 · Android v0.7.8)</h2>
+<div class="grid">
+<div class="card"><h4>Error log</h4><p>Internal errors are now recorded. Windows: <code>logs/flasher_error.log</code>, open it from Device tools → Connection check → Open error log; the diagnostic report includes it. Android: Tools → Flash history → View error log (view, share, clear).</p></div>
+<div class="card"><h4>Root in fewer clicks</h4><p>After pushing boot, the root app opens on the phone and the patched file is pulled back automatically, then you are asked whether to flash it. boot or init_boot is picked automatically.</p></div>
+<div class="card"><h4>Phone not found</h4><p>The app re-checks every 30 seconds and offers to install a missing driver. Xiaomi phones get the Xiaomi driver, downloaded from the GitHub drivers release and checked with SHA-256.</p></div>
+<div class="card"><h4>One-click flow resumes</h4><p>Sideload starts as soon as it is detected; after 3 minutes you are asked whether to keep waiting. If the flow stops, run it again with the same files within 48 hours to continue from the failed step.</p></div>
+<div class="card"><h4>Fastboot when needed</h4><p>Switching slots or restoring a backup offers to reboot the phone to Fastboot and then carries on.</p></div>
+<div class="card"><h4>Android app</h4><p>Restore stock: the original boot / init_boot is kept before Magisk patching and can be flashed back in one tap (OTG). The flash confirmation shows the model and bootloader lock state.</p></div>
+</div>
 <h2>Windows app</h2>
 <div class="grid">
 <div class="card"><h4>Flash</h4><p>One-click full flow, any partition, many images at once, Sideload ROM / Magisk, A/B slot switching, bootloader unlock.</p></div>
@@ -44,8 +54,13 @@ details{background:var(--card);border:1px solid var(--line);border-radius:12px;p
 <img class="shot" style="max-width:260px" src="mobile/02-connected.png" alt="Android app">
 <h2>Bootloop? Rescue</h2>
 <ol><li>Boot the phone into Fastboot (power + volume down).</li><li>In the Windows app press <b>Bootloop? Rescue</b>; it flashes the original (unpatched) boot recorded in step 2.</li><li>Reboot. You lose root but the phone boots.</li></ol>
+<p>With the Android app (OTG cable): Flash tab → <b>Bootloop? See rescue options</b> → <b>Restore stock</b>. The other phone reboots to the bootloader and gets its original boot / init_boot back.</p>
 <h2>FAQ</h2>
 <details><summary>The phone is not detected</summary>Allow USB debugging, use a data cable, avoid USB hubs, and press "Can't connect?" for the checklist.</details>
 <details><summary>Which ROM should I pick?</summary>The same version that is installed on the phone now; a mismatched boot can cause a bootloop.</details>
+<details><summary>boot or init_boot?</summary>The app decides: init_boot if the ROM contains one; without a ROM, init_boot for phones that shipped with Android 13 or later. The reason is shown next to the choice, and your own choice is kept.</details>
+<details><summary>Not detected in Fastboot / Recovery on Windows</summary>Windows is missing the driver. Accept the driver prompt: Xiaomi / Redmi / POCO get the Xiaomi driver, other brands the Google USB driver or the maker's page.</details>
+<details><summary>The one-click flow stopped halfway</summary>Run it again with the same files within 48 hours and choose to continue from the failed step.</details>
+<details><summary>Where is the error log? How do I report a problem?</summary>Windows: Device tools → Connection check → Open error log (<code>logs/flasher_error.log</code>); attach the zip from <b>Export diagnostic report</b>. Android: Tools → Flash history → View error log → Share. Open an issue on <a href="https://github.com/4CHI828/FlasherTool/issues">GitHub</a>. The log holds no settings or personal data, but file paths may include your Windows user name.</details>
 <p style="color:var(--mute)">Full documentation is in Traditional Chinese: <a href="index.html">open the full guide</a>.</p>
 </main></body></html>
