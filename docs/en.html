@@ -40,6 +40,9 @@ details{background:var(--card);border:1px solid var(--line);border-radius:12px;p
 <div class="card"><h4>1. Connect</h4><p>Plug in the phone and allow USB debugging.</p></div>
 <div class="card"><h4>2. Pick ROM, enter Recovery</h4><p>Choose the ROM package (.zip), press ② to reboot to Recovery, then choose "Apply update → Apply from ADB" on the phone.</p></div>
 <div class="card"><h4>3. Sideload</h4><p>Press ③ to sideload the ROM. The model and battery are checked first. For Recovery + root in one go, use the one-click flow on the Flash tab.</p></div></div>
+<p><b>Fastboot ROM:</b> in Flash-a-ROM mode, "🧰 Flash fastboot ROM" handles Xiaomi .tgz and Pixel factory images: it extracts the package, runs its flash_all steps (keep or wipe data), checks the model first and never locks the bootloader.</p>
+<p><b>Modem / IMEI backup:</b> "🛡️ Back up modem / IMEI" saves modemst, fsg, persist, efs, nvram and similar partitions (root or Recovery needed), so a lost IMEI can be restored.</p>
+<p><b>Re-root after an OTA:</b> "🔁 Re-root after a system update" explains Magisk's install-to-inactive-slot and re-patching with the new ROM; the app also warns when a rooted phone's system version changes.</p>
 <p>Colors show risk: <b>blue</b> = safe (read-only), <b>red</b> = writes to the phone, <b>orange</b> = rescue, <b>gray</b> = help/advanced.</p>
 <div class="note">Flashing is risky. Back up your data, make sure the ROM matches your model, and keep the battery charged. The tool checks the model, ROM integrity and battery, but the final call is yours.</div>
 <h2>What's new (Windows v1.3.42 · Android v0.7.8)</h2>
