@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.44"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.45"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -188,6 +188,83 @@ PAYLOAD_DUMPER_EXE = "payload-dumper-go" + EXE_SUFFIX
 FLASH_PARTS = ["init_boot", "vendor_boot", "boot", "dtbo", "recovery"]
 FLASH_ORDER = ["boot", "init_boot", "vendor_boot", "dtbo", "recovery"]
 BACKUP_PARTS = ["boot", "init_boot", "vendor_boot", "dtbo", "vbmeta", "recovery"]
+# 基頻／IMEI 相關分割區（高通 modemst/fsg、三星 efs、聯發科 nvram/nvdata/protect 等）；手機上沒有的會自動略過
+IMEI_PARTS = ["modemst1", "modemst2", "fsg", "fsc", "persist", "efs", "sec_efs", "nvdata", "nvram", "nvcfg",
+              "protect1", "protect2", "proinfo", "oplusreserve1"]
+
+
+def parse_flash_script(path, root):
+    """解析線刷包的 flash_all(.bat/.sh)：回傳 (指令清單, 要求的 product 或 None)。
+    指令是 fastboot 參數（不含 fastboot 與 -s）；["__wait__"] 代表等待手機回到 Fastboot、["__sleep__"] 代表暫停幾秒。
+    為了安全，任何 oem／flashing 指令（包括上鎖 Bootloader）一律略過。"""
+    cmds, product = [], None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+    for raw in lines:
+        line = raw.strip().lstrip("@")
+        low = line.lower()
+        if not line or low.startswith(("rem ", "::", "#", "echo", "set ", "if ", "exit", "pause", "goto", ":")):
+            continue
+        m = re.search(r"product:\s*\*?\s*([A-Za-z0-9_.\-]+)", line)
+        if m and "getvar" in low:
+            product = product or m.group(1)
+            continue
+        if low.startswith(("ping ", "timeout ", "sleep ")):
+            cmds.append(["__sleep__"])
+            continue
+        if not re.match(r"^(\S*[\\/])?fastboot(\.exe)?\b", line, re.I):
+            continue
+        line = re.split(r"\s\|\|?\s|\s2>&1|\s>\s*nul|\s&&\s", line)[0]
+        line = (line.replace("%~dp0", root + "/").replace("`dirname $0`/", root + "/")
+                .replace("$(dirname $0)/", root + "/").replace('"$@"', "").replace("$*", "").replace("%*", ""))
+        try:
+            toks = shlex.split(line.replace("\\", "/"), posix=True)
+        except ValueError:
+            toks = line.replace("\\", "/").split()
+        toks = [t for t in toks[1:] if t]
+        args = [t for t in toks if not t.startswith("-") or t in ("-w", "--skip-reboot", "--set-active")
+                or t.startswith("--set-active=") or t.startswith("--slot")]
+        if not args:
+            continue
+        flags = [t for t in args if t.startswith("-")]
+        rest = [t for t in args if not t.startswith("-")]
+        if not rest:
+            continue
+        args = flags + rest
+        sub = rest[0].lower()
+        if sub in ("oem", "flashing"):
+            continue  # 絕不自動上鎖／解鎖 Bootloader
+        if sub in ("flash", "erase", "set_active", "reboot", "reboot-bootloader", "update"):
+            fixed = []
+            for t in args:
+                if "/" in t:
+                    t = os.path.normpath(t)
+                fixed.append(t)
+            if sub == "flash" and len(fixed) >= 3 and not os.path.isabs(fixed[-1]):
+                fixed[-1] = os.path.join(root, fixed[-1])
+            if sub == "update" and not os.path.isabs(fixed[-1]):
+                fixed[-1] = os.path.join(root, fixed[-1])
+            cmds.append(fixed)
+            if sub == "reboot-bootloader" or (sub == "reboot" and len(rest) > 1 and rest[1] in ("bootloader", "fastboot")):
+                cmds.append(["__wait__"])
+    return cmds, product
+
+
+def fb_sub(cmd):
+    """fastboot 參數清單裡的子指令（略過 -w 之類的選項）與它後面的第一個參數"""
+    rest = [t for t in cmd if not t.startswith("-")]
+    return (rest[0] if rest else ""), (rest[1] if len(rest) > 1 else "")
+
+
+def find_fastboot_rom_root(folder):
+    """在解壓後的資料夾裡找出含有 flash_all 腳本的那一層"""
+    if not folder or not os.path.isdir(folder):
+        return None
+    for dirpath, _dirs, files in os.walk(folder):
+        names = {f.lower() for f in files}
+        if names & {"flash_all.bat", "flash_all.sh", "flash-all.bat", "flash-all.sh"}:
+            return dirpath
+    return None
 ROOT_PARTITIONS = ["boot", "init_boot"]
 DRIVER_RECHECK_SEC = 30  # 偵測不到手機時，每隔幾秒檢查一次 Windows 是否缺驅動
 
@@ -2883,7 +2960,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.btn_backup = self._btn(bk, T("💾 備份勾選的分割區"), self.backup_partitions, "#0D9488", "#0F766E", 2, 0, tip=T("把勾選的分割區從手機讀出存到電腦（需 Root 開機進系統，或在 Recovery）"))
         self.btn_restore = self._btn(bk, T("♻️ 從備份還原"), self.restore_backup, "#DC2626", "#B91C1C", 2, 1, tip=T("把之前備份的分割區刷回手機目前的槽位（需 Fastboot 模式）"))
         self._btn(bk, T("📂 開啟備份資料夾"), lambda: self.open_dir("backups"), "#6C757D", "#5A6268", 2, 2, tip=T("開啟電腦上存放備份檔的資料夾"))
-        ctk.CTkFrame(bk, fg_color="transparent", height=4).grid(row=3, column=0)
+        self._btn(bk, T("🛡️ 備份基頻／IMEI"), self.backup_imei, "#0369A1", "#075985", 3, 0, colspan=3,
+                  tip=T("把基頻與 IMEI 相關分割區（modemst、fsg、persist、efs、nvram…）存到電腦。刷壞時 IMEI 消失，可以用「從備份還原」刷回"))
+        ctk.CTkFrame(bk, fg_color="transparent", height=4).grid(row=4, column=0)
         self.make_collapsible(bk, bk_h, "backup")
 
         # 槽位
@@ -4153,6 +4232,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
              self.easy_rom_to_recovery)
         card(mf, 2, "#DC2626", "#B91C1C", T("③ Sideload 刷入 ROM"), T("⚠ 整包換系統，原本的 Root 會消失。刷入前會檢查機型與電量。"),
              self.sideload_rom)
+        fr = ctk.CTkFrame(mf)
+        fr.grid(row=2, column=0, columnspan=3, padx=6, pady=(8, 4), sticky="ew")
+        fr.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(fr, text=T("手上的是「線刷包」（小米 .tgz、Pixel 原廠映像 .zip，裡面有 flash_all）？不用進 Recovery，在 Fastboot 直接刷："),
+                     anchor="w", justify="left", wraplength=560).grid(row=0, column=0, padx=12, pady=8, sticky="w")
+        ctk.CTkButton(fr, text=T("🧰 刷入線刷包"), width=170, height=40, fg_color="#DC2626", hover_color="#B91C1C",
+                      font=ctk.CTkFont(size=15, weight="bold"), command=self.flash_fastboot_rom).grid(row=0, column=1, padx=12, pady=8)
 
         f = ctk.CTkFrame(top, fg_color="transparent")
         f.grid(row=5, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
@@ -4164,6 +4250,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkButton(f, text=T("🧰 進階功能（完整刷機、工具、App）"), height=44, fg_color=C_GRAY_BTN,
                       hover_color=C_GRAY_HOVER, font=ctk.CTkFont(size=15),
                       command=lambda: self.goto_tab("⚡ 刷機")).grid(row=0, column=2, padx=4, sticky="ew")
+        ctk.CTkButton(f, text=T("🛡️ 備份基頻／IMEI（刷機前建議）"), height=40, fg_color="#0369A1", hover_color="#075985",
+                      font=ctk.CTkFont(size=14), command=self.backup_imei).grid(row=1, column=0, padx=4, pady=(8, 0), sticky="ew")
+        ctk.CTkButton(f, text=T("🔁 系統更新後重新 Root"), height=40, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      font=ctk.CTkFont(size=14), command=self.show_ota_reroot).grid(row=1, column=1, padx=4, pady=(8, 0), sticky="ew")
         ctk.CTkLabel(top, text=T("顏色說明：藍＝安全（只讀取、不改手機）　紅＝會寫入手機　橘＝救援　灰＝說明或進階"),
                      font=ctk.CTkFont(size=13), text_color=C_MUTED, anchor="w").grid(
             row=6, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
@@ -4193,6 +4283,242 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             self.settings["easy_mode"] = "rom" if rom else "root"
             self.save_settings()
         self._update_easy_steps()
+
+    # ------------------------------------------------------------------ 基頻／IMEI 備份
+    def backup_imei(self):
+        if not self.require_mode(("adb", "recovery"), T("備份基頻／IMEI")):
+            return
+
+        def task():
+            try:
+                with self.busy():
+                    self._last_backup_folder = None
+                    self._do_backup(IMEI_PARTS, open_folder=True, tag="imei_")
+                    folder = self._last_backup_folder
+                    if folder and os.path.isdir(folder) and self.dev_serial:
+                        self.settings.setdefault("imei_backup", {})[self.dev_serial] = folder
+                        self.save_settings()
+                        self.tlog(T("🛡️ 基頻／IMEI 已備份：{f}\n   請把這個資料夾另外存一份（雲端或隨身碟）。IMEI 消失時，到「裝置工具 → 從備份還原」選這個資料夾刷回。", f=folder))
+            except Exception as e:
+                log_exc()
+                self.tlog(T("❌ 備份發生錯誤：{e}", e=e))
+        threading.Thread(target=task, daemon=True).start()
+
+    def imei_backup_note(self):
+        """還沒備份過基頻／IMEI 時，在刷機確認視窗加一句提醒"""
+        if self.dev_serial and self.dev_serial in (self.settings.get("imei_backup") or {}):
+            return ""
+        return "\n\n" + T("💡 這支手機還沒備份過基頻／IMEI。刷壞時 IMEI 可能消失，建議先取消，在系統（需 Root）或 Recovery 按「🛡️ 備份基頻／IMEI」。")
+
+    # ------------------------------------------------------------------ 系統更新（OTA）後重新 Root
+    def show_ota_reroot(self):
+        win = ctk.CTkToplevel(self)
+        win.title(T("系統更新後重新 Root"))
+        win.transient(self)
+        text = T(
+            "系統更新（OTA）會換掉 boot，Root 就會消失。兩種做法：\n\n"
+            "方法 A（還沒重開機時，A/B 機型最快）：\n"
+            "1. 系統更新下載安裝完，先不要按「重新啟動」\n"
+            "2. 打開 Magisk → 安裝 → 選「安裝到未使用的槽位（OTA 後）」\n"
+            "3. 完成後在 Magisk 按重新啟動，更新完 Root 還在\n\n"
+            "方法 B（已經重開機、Root 不見了）：\n"
+            "1. 下載「更新後這一版」的完整 ROM（版本要和手機現在一樣）\n"
+            "2. 回到新手首頁「🔓 我要 Root」，選這個 ROM\n"
+            "3. 照 ① ② ③ 重新修補並刷入 boot\n\n"
+            "⚠ 用舊版 ROM 的 boot 刷到新系統，很容易一直重開。"
+        )
+        ctk.CTkLabel(win, text=text, justify="left", anchor="w", wraplength=520).pack(padx=18, pady=(16, 10), fill="x")
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(0, 16))
+
+        def go_b():
+            win.destroy()
+            try:
+                self.easy_mode.set(self._easy_modes["root"])
+                self._switch_easy_mode()
+                self.goto_tab("🚀 新手")
+                self.easy_pick_rom()
+            except Exception:
+                log_exc()
+        ctk.CTkButton(bar, text=T("用方法 B：選新版 ROM"), width=180, command=go_b).pack(side="left")
+        ctk.CTkButton(bar, text=T("關閉"), width=90, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=win.destroy).pack(side="left", padx=8)
+
+    def check_ota_changed(self, build):
+        """手機系統版本和上次刷 Root 時不同：提醒 Root 可能已消失（每次開程式每支手機只提醒一次）"""
+        serial = self.dev_serial
+        if not serial or not build:
+            return
+        self._sys_builds = getattr(self, "_sys_builds", {})
+        self._sys_builds[serial] = build
+        old = (self.settings.get("root_builds") or {}).get(serial)
+        warned = getattr(self, "_ota_warned", set())
+        if old and old != build and serial not in warned:
+            warned.add(serial)
+            self._ota_warned = warned
+            self.log(T("🔁 這支手機的系統版本變了，上次刷的 Root 可能已經消失。要重新 Root，請按新手首頁的「🔁 系統更新後重新 Root」。\n   上次：{a}\n   現在：{b}",
+                       a=old, b=build))
+
+    def remember_root_build(self):
+        serial = self.dev_serial
+        build = (getattr(self, "_sys_builds", {}) or {}).get(serial)
+        if serial and build:
+            self.settings.setdefault("root_builds", {})[serial] = build
+            self.save_settings()
+
+    # ------------------------------------------------------------------ 線刷包（Fastboot ROM）
+    def flash_fastboot_rom(self):
+        if self.is_busy():
+            messagebox.showinfo(T("刷入線刷包"), T("目前有程序在執行，請稍後再試。"))
+            return
+        f = filedialog.askopenfilename(
+            title=T("選擇線刷包"), initialdir=self.last_dir("rom"),
+            filetypes=[(T("線刷包"), "*.tgz *.gz *.tar *.zip *.bat *.sh"), (T("所有檔案"), "*.*")])
+        if not f:
+            return
+        try:
+            self.remember_dir("rom", f)
+        except Exception:
+            log_exc(logging.DEBUG)
+        threading.Thread(target=self._fastboot_rom_task, args=(f,), daemon=True).start()
+
+    def _extract_fastboot_rom(self, f):
+        """解壓線刷包（已解壓過就直接用），回傳含有 flash_all 的資料夾"""
+        if f.lower().endswith((".bat", ".sh")):
+            return os.path.dirname(f)
+        base = re.sub(r"(\.tar)?\.(tgz|gz|tar|zip)$", "", f, flags=re.I)
+        dest = base + "_extracted"
+        done_mark = os.path.join(dest, ".flasher_done")
+        if os.path.isfile(done_mark):
+            self.tlog(T("📦 使用已解壓的資料夾：{d}", d=dest))
+            return find_fastboot_rom_root(dest)
+        need = os.path.getsize(f) * 1.1
+        try:
+            free = shutil.disk_usage(os.path.dirname(f) or ".").free
+            if free < need:
+                self.tlog(T("❌ 磁碟空間不足：解壓約需 {n:.1f} GB，剩 {r:.1f} GB", n=need / 1024**3, r=free / 1024**3))
+                return None
+        except Exception:
+            log_exc(logging.DEBUG)
+        os.makedirs(dest, exist_ok=True)
+        self.tlog(T("📦 解壓線刷包到：{d}（檔案很大，請稍候）", d=dest))
+        dest_real = os.path.realpath(dest)
+
+        def safe(name):
+            target = os.path.realpath(os.path.join(dest, name))
+            return target == dest_real or target.startswith(dest_real + os.sep)
+        if f.lower().endswith(".zip"):
+            with zipfile.ZipFile(f) as z:
+                items = z.infolist()
+                for i, it in enumerate(items):
+                    if not safe(it.filename):
+                        continue
+                    z.extract(it, dest)
+                    self.tprogress(int((i + 1) * 100 / max(1, len(items))), T("解壓線刷包"))
+        else:
+            total = os.path.getsize(f)
+            with open(f, "rb") as raw, tarfile.open(fileobj=raw, mode="r|*") as t:
+                last = -1
+                for m in t:
+                    if not (m.isfile() or m.isdir()) or not safe(m.name):
+                        continue
+                    t.extract(m, dest, set_attrs=False)
+                    pct = int(raw.tell() * 100 / max(1, total))
+                    if pct != last:
+                        last = pct
+                        self.tprogress(pct, T("解壓線刷包"))
+        with open(done_mark, "w", encoding="utf-8") as m:
+            m.write("ok")
+        self.tprogress(100, T("解壓完成"))
+        return find_fastboot_rom_root(dest)
+
+    def _fastboot_rom_task(self, f):
+        try:
+            with self.busy():
+                root = self._extract_fastboot_rom(f)
+                if not root:
+                    self.tlog(T("❌ 找不到 flash_all 腳本，這不是線刷包（Fastboot ROM）。卡刷包請用「③ Sideload 刷入 ROM」。"))
+                    return
+                files = {x.lower(): x for x in os.listdir(root)}
+                pref = (".bat", ".sh") if IS_WIN else (".sh", ".bat")
+                keep = next((files[n + e] for e in pref for n in ("flash_all_except_storage", "flash_all_except_data_storage")
+                             if n + e in files), None)
+                full = next((files[n + e] for e in pref for n in ("flash_all", "flash-all") if n + e in files), None)
+                ans = self.ask_main(messagebox.askyesnocancel, T("刷入線刷包"), T(
+                    "要保留手機資料嗎？\n\n是：保留資料（只換系統）\n否：清除全部資料（換成不同 ROM、降級或救磚時建議）\n取消：先不要刷"))
+                if ans is None:
+                    self.tlog(T("⏹ 已取消刷入線刷包"))
+                    return
+                script = keep if (ans and keep) else full
+                if not script:
+                    self.tlog(T("❌ 線刷包裡找不到可用的 flash_all 腳本"))
+                    return
+                cmds, product = parse_flash_script(os.path.join(root, script), root)
+                if ans and not keep:  # 只有完整腳本：拿掉清資料的步驟
+                    cmds = [c for c in cmds if not (fb_sub(c)[0] in ("erase", "flash") and fb_sub(c)[1] in ("userdata", "metadata"))]
+                    cmds = [[a for a in c if a != "-w"] for c in cmds]
+                    cmds = [c for c in cmds if c]
+                flashes = [c for c in cmds if fb_sub(c)[0] in ("flash", "update")]
+                if not flashes:
+                    self.tlog(T("❌ 腳本裡沒有找到刷入指令：{s}", s=script))
+                    return
+                missing = [c[-1] for c in flashes if not os.path.isfile(c[-1])]
+                if missing:
+                    self.tlog(T("❌ 線刷包不完整，缺少檔案：\n{m}", m="\n".join(missing[:8])))
+                    return
+                if not self.dev_mode == "fastboot":
+                    if self.dev_mode in ("adb", "recovery"):
+                        self.tlog(T("🔄 手機尚未進入 Fastboot，正在發送 adb reboot bootloader..."))
+                        self.run_capture(self.adb("reboot", "bootloader"), timeout=15)
+                    if not self.wait_for_mode(("fastboot",), 60, T("⏳ 等待手機進入 Fastboot 模式 (最多 60 秒)...")):
+                        self.tlog(T("❌ 沒有偵測到 Fastboot 裝置。請手動進入 Fastboot（關機後按住 電源＋音量下）再試一次。"))
+                        return
+                if product:
+                    r = self.run_capture(self.fastboot("getvar", "product"), timeout=20)
+                    m = re.search(r"product:\s*(\S+)", (r.stdout or "") + (r.stderr or ""))
+                    dev_product = m.group(1) if m else ""
+                    if dev_product and dev_product.lower() != product.lower():
+                        self.ask_main(messagebox.showerror, T("機型不符"), T(
+                            "這個線刷包是給「{a}」用的，但手機是「{b}」。\n刷錯機型很可能變磚，已停止。", a=product, b=dev_product))
+                        self.tlog(T("❌ 機型不符（線刷包 {a}／手機 {b}），已停止", a=product, b=dev_product))
+                        return
+                body = (T("即將用線刷包刷入：\n腳本：{s}\n機型：{p}\n步驟：刷入 {n} 個檔案，{d}",
+                          s=script, p=product or T("（腳本沒有寫機型）"), n=len(flashes),
+                          d=T("保留資料") if ans else T("⚠ 會清除全部資料"))
+                        + self.device_desc() + self.imei_backup_note() + "\n\n"
+                        + T("過程中不要拔線，也不要碰手機。上鎖 Bootloader 的指令會自動略過。確定要刷入嗎？"))
+                if not self.ask_main(messagebox.askyesno, T("刷入線刷包前確認"), body, icon="warning"):
+                    self.tlog(T("⏹ 已取消刷入線刷包"))
+                    return
+                self.hist_start(T("刷入線刷包"), [f])
+                self.tlog(T("\n=== 開始刷入線刷包（{n} 個步驟）===", n=len(cmds)))
+                for i, c in enumerate(cmds):
+                    if self._closing:
+                        return
+                    self.tprogress(int(i * 100 / len(cmds)), T("刷入線刷包 {i}/{n}", i=i + 1, n=len(cmds)))
+                    if c[0] == "__sleep__":
+                        time.sleep(5)
+                        continue
+                    if c[0] == "__wait__":
+                        time.sleep(3)
+                        if not self.wait_for_mode(("fastboot",), 90, T("⏳ 等待手機重新進入 Fastboot...")):
+                            self.tlog(T("❌ 手機沒有回到 Fastboot，已停止。重新進入 Fastboot 後可以再刷一次。"))
+                            return
+                        continue
+                    rc, _ = self.run_stream(self.fastboot(*c))
+                    if rc != 0:
+                        if fb_sub(c)[0] == "erase":
+                            self.tlog(T("⚠️ 清除 {p} 失敗，繼續下一步（有些機型沒有這個分割區）", p=fb_sub(c)[1] or "?"))
+                            continue
+                        self.tlog(T("❌ 這一步失敗，已停止：fastboot {c}\n   手機還在 Fastboot，可以排除問題後再刷一次。", c=" ".join(c)))
+                        return
+                self.tprogress(100, T("✅ 線刷包刷入完成"))
+                if not any(c == ["reboot"] for c in cmds):
+                    self.run_capture(self.fastboot("reboot"), timeout=15)
+                self.tlog(T("🎉 線刷包刷入完成，手機正在重新開機。第一次開機比較久（5～10 分鐘）是正常的。"))
+        except Exception as e:
+            log_exc()
+            self.tlog(T("❌ 刷入線刷包發生錯誤：{e}", e=e))
 
     def easy_rom_to_recovery(self):
         """刷 ROM 的 ②：重啟到 Recovery 並說明怎麼進 Sideload 畫面"""
@@ -4343,6 +4669,11 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         )
 
     def set_info(self, info):
+        if info.get("sys_build"):
+            try:
+                self.check_ota_changed(info["sys_build"])
+            except Exception:
+                log_exc()
         if info.get("bl_src") == "fastboot" and info.get("bootloader") is not None and self.dev_serial:
             try:
                 self.settings.setdefault("bl_state", {})[self.dev_serial] = bool(info["bootloader"])
@@ -4412,6 +4743,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     self.tlog(T("🔎 Bootloader 判斷依據：vbmeta.device_state={a} · verifiedbootstate={b} · flash.locked={c}",
                                 a=state or "—", b=vbs or "—", c=locked or "—"))
                     info["build"] = p.get("ro.build.id") or p.get("ro.build.display.id")
+                    info["sys_build"] = p.get("ro.build.fingerprint") or info["build"]
                     info["battery"] = read_battery(self.run_capture(self.adb(
                         "shell", "cat /sys/class/power_supply/battery/capacity 2>/dev/null; dumpsys battery 2>/dev/null"
                     ), timeout=10).stdout or "")
@@ -6782,7 +7114,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         log_exc(logging.DEBUG)
                         size_mb = 0
                     summary = T("即將刷入：\n分割區：{p}\n檔案：{f}（{m:.1f} MB）", p=part, f=os.path.basename(patched_local), m=size_mb) + self.device_desc()
-                    body = summary + ("\n\n" + T("⚠ 有幾點要注意：\n{w}", w=warn) if warn else "") + "\n\n" + T("確定要刷入嗎？刷壞可用「🛟 救援」刷回原廠。")
+                    body = summary + ("\n\n" + T("⚠ 有幾點要注意：\n{w}", w=warn) if warn else "") + self.imei_backup_note() + "\n\n" + T("確定要刷入嗎？刷壞可用「🛟 救援」刷回原廠。")
                     if not self.ask_main(messagebox.askyesno, T("刷入修補檔前確認"), body):
                         self.tlog(T("⏹ 已取消刷入修補檔"))
                         return
@@ -6795,6 +7127,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     if self.flash_list([(part, patched_local)], T("刷入修補檔 → {p}", p=part)):
                         self.tprogress(100, T("✅ 修補檔刷入成功"))
                         self.tlog(T("🎉 修補檔刷入完成！正在執行 fastboot reboot 重啟進入系統..."))
+                        self.remember_root_build()
                         self.run_capture(self.fastboot("reboot"), timeout=15)
             except FileNotFoundError:
                 log_exc(logging.DEBUG)
@@ -6925,7 +7258,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def _as_root(self, prefix, cmd):
         return cmd if not prefix else f"su -c '{cmd}'"
 
-    def _do_backup(self, parts, open_folder=True):
+    def _do_backup(self, parts, open_folder=True, tag=""):
         self.tlog(T("\n=== 開始備份分割區：{p} ===", p=", ".join(parts)))
         prefix = self._root_prefix()
         if prefix is None:
@@ -6934,7 +7267,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.tlog(T("🔑 Root 權限：{m}", m=T("Recovery / adb root") if prefix == "" else "su"))
         suffix = (self.run_capture(self.adb("shell", "getprop ro.boot.slot_suffix"), timeout=15).stdout or "").strip()
         codename = self.device_info.get("codename") or "device"
-        folder = os.path.join(get_exe_dir(), "backups", f"{codename}_{suffix.lstrip('_') or 'noslot'}_{timestamp()}")
+        folder = os.path.join(get_exe_dir(), "backups", f"{tag}{codename}_{suffix.lstrip('_') or 'noslot'}_{timestamp()}")
         os.makedirs(folder, exist_ok=True)
         self._last_backup_folder = folder
 
@@ -11062,6 +11395,52 @@ EN = {
     '手機已連線。下一步：選要刷入的 ROM 刷機包（.zip）。': 'Phone connected. Next: choose the ROM package (.zip) to flash.',
     'ROM 已選好。下一步：按「② 重啟到 Recovery」，在手機選「Apply update → Apply from ADB」。': 'ROM chosen. Next: press "② Reboot to Recovery" and choose "Apply update → Apply from ADB" on the phone.',
     '手機已在 Sideload 畫面。最後一步：按「③ Sideload 刷入 ROM」。': 'The phone is on the Sideload screen. Last step: press "③ Sideload the ROM".',
+    '系統更新（OTA）會換掉 boot，Root 就會消失。兩種做法：\n\n方法 A（還沒重開機時，A/B 機型最快）：\n1. 系統更新下載安裝完，先不要按「重新啟動」\n2. 打開 Magisk → 安裝 → 選「安裝到未使用的槽位（OTA 後）」\n3. 完成後在 Magisk 按重新啟動，更新完 Root 還在\n\n方法 B（已經重開機、Root 不見了）：\n1. 下載「更新後這一版」的完整 ROM（版本要和手機現在一樣）\n2. 回到新手首頁「🔓 我要 Root」，選這個 ROM\n3. 照 ① ② ③ 重新修補並刷入 boot\n\n⚠ 用舊版 ROM 的 boot 刷到新系統，很容易一直重開。': 'A system update (OTA) replaces boot, so root is lost. Two ways to get it back:\n\nMethod A (before rebooting, fastest on A/B devices):\n1. Let the update download and install, but do not tap "Restart" yet\n2. Open Magisk → Install → "Install to inactive slot (after OTA)"\n3. Reboot from Magisk; root survives the update\n\nMethod B (already rebooted, root is gone):\n1. Download the full ROM of the new version (must match the phone exactly)\n2. Go to the Easy tab "🔓 I want Root" and pick that ROM\n3. Follow ① ② ③ to patch and flash boot again\n\n⚠ Flashing an old ROM\'s boot onto the new system often causes a bootloop.',
+    '🛡️ 備份基頻／IMEI': '🛡️ Back up modem / IMEI',
+    '💡 這支手機還沒備份過基頻／IMEI。刷壞時 IMEI 可能消失，建議先取消，在系統（需 Root）或 Recovery 按「🛡️ 備份基頻／IMEI」。': '💡 This phone has no modem / IMEI backup yet. A bad flash can wipe the IMEI; consider cancelling and pressing "🛡️ Back up modem / IMEI" in the system (rooted) or Recovery first.',
+    '系統更新後重新 Root': 'Re-root after a system update',
+    '📦 解壓線刷包到：{d}（檔案很大，請稍候）': '📦 Extracting the fastboot ROM to: {d} (large file, please wait)',
+    '解壓完成': 'Extraction finished',
+    '把基頻與 IMEI 相關分割區（modemst、fsg、persist、efs、nvram…）存到電腦。刷壞時 IMEI 消失，可以用「從備份還原」刷回': 'Save the modem and IMEI partitions (modemst, fsg, persist, efs, nvram…) to the PC. If the IMEI is lost, flash them back with "Restore from backup"',
+    '備份基頻／IMEI': 'Back up modem / IMEI',
+    '🔁 這支手機的系統版本變了，上次刷的 Root 可能已經消失。要重新 Root，請按新手首頁的「🔁 系統更新後重新 Root」。\n   上次：{a}\n   現在：{b}': '🔁 This phone\'s system version changed, so the root you flashed may be gone. To re-root, press "🔁 Re-root after a system update" on the Easy tab.\n   Before: {a}\n   Now: {b}',
+    '刷入線刷包': 'Flash fastboot ROM',
+    '選擇線刷包': 'Choose a fastboot ROM',
+    '📦 使用已解壓的資料夾：{d}': '📦 Using the already extracted folder: {d}',
+    '❌ 磁碟空間不足：解壓約需 {n:.1f} GB，剩 {r:.1f} GB': '❌ Not enough disk space: extraction needs about {n:.1f} GB, {r:.1f} GB left',
+    '要保留手機資料嗎？\n\n是：保留資料（只換系統）\n否：清除全部資料（換成不同 ROM、降級或救磚時建議）\n取消：先不要刷': "Keep the phone's data?\n\nYes: keep data (replace the system only)\nNo: wipe all data (recommended for a different ROM, downgrade or unbricking)\nCancel: don't flash now",
+    '過程中不要拔線，也不要碰手機。上鎖 Bootloader 的指令會自動略過。確定要刷入嗎？': 'Do not unplug or touch the phone during flashing. Bootloader lock commands are skipped automatically. Flash now?',
+    '\n=== 開始刷入線刷包（{n} 個步驟）===': '\n=== Flashing fastboot ROM ({n} steps) ===',
+    '✅ 線刷包刷入完成': '✅ Fastboot ROM flashed',
+    '🎉 線刷包刷入完成，手機正在重新開機。第一次開機比較久（5～10 分鐘）是正常的。': '🎉 Fastboot ROM flashed; the phone is rebooting. The first boot can take 5–10 minutes.',
+    '❌ 刷入線刷包發生錯誤：{e}': '❌ Fastboot ROM flashing error: {e}',
+    '手上的是「線刷包」（小米 .tgz、Pixel 原廠映像 .zip，裡面有 flash_all）？不用進 Recovery，在 Fastboot 直接刷：': 'Have a fastboot ROM (Xiaomi .tgz, Pixel factory image .zip with flash_all inside)? Flash it directly in Fastboot, no Recovery needed:',
+    '🧰 刷入線刷包': '🧰 Flash fastboot ROM',
+    '🛡️ 備份基頻／IMEI（刷機前建議）': '🛡️ Back up modem / IMEI (before flashing)',
+    '🔁 系統更新後重新 Root': '🔁 Re-root after a system update',
+    '用方法 B：選新版 ROM': 'Method B: pick the new ROM',
+    '線刷包': 'Fastboot ROM',
+    '解壓線刷包': 'Extracting fastboot ROM',
+    '❌ 找不到 flash_all 腳本，這不是線刷包（Fastboot ROM）。卡刷包請用「③ Sideload 刷入 ROM」。': '❌ No flash_all script found; this is not a fastboot ROM. For a recovery ROM use "③ Sideload the ROM".',
+    '⏹ 已取消刷入線刷包': '⏹ Fastboot ROM flashing cancelled',
+    '❌ 線刷包裡找不到可用的 flash_all 腳本': '❌ No usable flash_all script in the fastboot ROM',
+    '❌ 腳本裡沒有找到刷入指令：{s}': '❌ No flash commands found in the script: {s}',
+    '❌ 線刷包不完整，缺少檔案：\n{m}': '❌ The fastboot ROM is incomplete; missing files:\n{m}',
+    '刷入線刷包前確認': 'Confirm fastboot ROM flashing',
+    '刷入線刷包 {i}/{n}': 'Flashing fastboot ROM {i}/{n}',
+    '🛡️ 基頻／IMEI 已備份：{f}\n   請把這個資料夾另外存一份（雲端或隨身碟）。IMEI 消失時，到「裝置工具 → 從備份還原」選這個資料夾刷回。': '🛡️ Modem / IMEI backed up: {f}\n   Keep a second copy of this folder (cloud or USB drive). If the IMEI is lost, use "Device tools → Restore from backup" with this folder.',
+    '❌ 沒有偵測到 Fastboot 裝置。請手動進入 Fastboot（關機後按住 電源＋音量下）再試一次。': '❌ No Fastboot device found. Enter Fastboot manually (power off, then hold power + volume down) and try again.',
+    '機型不符': 'Model mismatch',
+    '這個線刷包是給「{a}」用的，但手機是「{b}」。\n刷錯機型很可能變磚，已停止。': 'This fastboot ROM is for "{a}", but the phone is "{b}".\nFlashing the wrong model can brick it, so flashing was stopped.',
+    '❌ 機型不符（線刷包 {a}／手機 {b}），已停止': '❌ Model mismatch (ROM {a} / phone {b}); stopped',
+    '❌ 這一步失敗，已停止：fastboot {c}\n   手機還在 Fastboot，可以排除問題後再刷一次。': '❌ This step failed, stopped: fastboot {c}\n   The phone is still in Fastboot; fix the problem and flash again.',
+    '即將用線刷包刷入：\n腳本：{s}\n機型：{p}\n步驟：刷入 {n} 個檔案，{d}': 'About to flash the fastboot ROM:\nScript: {s}\nModel: {p}\nSteps: flash {n} files, {d}',
+    '⏳ 等待手機重新進入 Fastboot...': '⏳ Waiting for the phone to return to Fastboot...',
+    '❌ 手機沒有回到 Fastboot，已停止。重新進入 Fastboot 後可以再刷一次。': '❌ The phone did not return to Fastboot; stopped. Enter Fastboot again and retry.',
+    '⚠️ 清除 {p} 失敗，繼續下一步（有些機型沒有這個分割區）': '⚠️ Erasing {p} failed; continuing (some devices lack this partition)',
+    '（腳本沒有寫機型）': '(not specified in the script)',
+    '保留資料': 'keep data',
+    '⚠ 會清除全部資料': '⚠ wipes all data',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",

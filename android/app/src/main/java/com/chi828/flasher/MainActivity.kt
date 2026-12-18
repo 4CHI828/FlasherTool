@@ -144,6 +144,8 @@ class MainActivity : AppCompatActivity() {
     private var easySteps: TextView? = null
     private var easyHint: TextView? = null
     private var easyBtn: MaterialButton? = null
+    private var easyModeBtns: List<MaterialButton> = emptyList()
+    private val easyRom: Boolean get() = prefs.getString("easy_mode", "root") == "rom"
     private lateinit var themeBtn: MaterialButton
 
     /** 標題列的小按鈕：不要預設的最小寬度，讓標題有空間 */
@@ -431,6 +433,15 @@ class MainActivity : AppCompatActivity() {
         })
         // 新手區：三步驟＋一顆大按鈕；無線連線等進階項目收進下面的「進階連線」
         col.addView(card {
+            // 先選要做什麼：Root（系統不變）或刷 ROM（整包換系統）
+            val rootB = button("🔓 我要 Root", "#2563EB") { prefs.edit().putString("easy_mode", "root").apply(); updateEasy() }
+            val romB = button("📦 我要刷 ROM", "#475569") { prefs.edit().putString("easy_mode", "rom").apply(); updateEasy() }
+            easyModeBtns = listOf(rootB, romB)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(rootB, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(0, 0, dp(4), 0) })
+                addView(romB, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(4), 0, 0, 0) })
+            })
             easySteps = TextView(this@MainActivity).apply { setTextColor(fg); textSize = 16f; setTypeface(typeface, Typeface.BOLD) }
             easyHint = TextView(this@MainActivity).apply { setTextColor(muted); textSize = 14f; setPadding(0, dp(4), 0, dp(6)) }
             addView(easySteps); addView(easyHint)
@@ -500,6 +511,7 @@ class MainActivity : AppCompatActivity() {
 
         col.addView(section("💾 備份對方分割區（需要 Root）"))
         col.addView(button("💾 選擇分割區並備份", "#0D9488") { backupParts() })
+        col.addView(button("🛡️ 備份基頻／IMEI（刷機前建議，需 Root）", "#0369A1") { backupImei() })
         col.addView(hint("對方手機開機進系統、已 Root（Magisk／KSU 要允許 Shell 的 Root 請求），備份檔存到這支手機的「下載/FlasherTool」。刷機前先備份 boot／init_boot，刷壞了可以刷回去。"))
 
         col.addView(button("🔍 驗證分割區（比對剛刷的鏡像）", "#0369A1") { verifyPartition() })
@@ -893,18 +905,46 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun easyAction() {
-        if (connectedHost == null) connectUsb() else tabsView?.getTabAt(1)?.select()
+        when {
+            connectedHost == null -> connectUsb()
+            !easyRom -> magiskPatch()
+            fastboot != null -> tabsView?.getTabAt(1)?.select()
+            adb.mode == "sideload" -> pickSideload("ROM")
+            else -> reboot("sideload", "Recovery 的 Sideload 模式")
+        }
     }
 
     private fun updateEasy() {
         val ok = connectedHost != null
-        val steps = if (ok) "✅ ① 連接　👉 ② 選檔　③ 刷入" else "👉 ① 連接　② 選檔　③ 刷入"
-        easySteps?.text = steps
-        easyHint?.text = if (ok) "已連線。下一步：到「刷機」選要刷的檔案（img、ROM zip 或 payload.bin）。"
-            else "先用 OTG 線接上對方手機，並在對方手機允許 USB 偵錯。"
+        val rom = easyRom
+        easyModeBtns.forEachIndexed { i, b ->
+            val on = (i == 1) == rom
+            b.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(if (on) "#2563EB" else "#475569"))
+        }
+        val (text, color, hint) = if (!rom) {
+            easySteps?.text = (if (ok) "✅ ① 連接　👉 ② Magisk 修補　③ 刷入" else "👉 ① 連接　② Magisk 修補　③ 刷入") +
+                "\n🔓 取得 Root：系統和資料都不變，只修補並刷入 boot"
+            if (!ok) Triple("🔌 ① 用 USB 線連接", "#2563EB", "先用 OTG 線接上對方手機，並在對方手機允許 USB 偵錯。")
+            else Triple("🩹 ② 用對方的 Magisk 修補並刷入", "#C2410C",
+                "已連線。下一步：選對方「目前裝的那版」ROM，推到對方用 Magisk 修補，修好會自動拉回並刷入（刷入前會再確認）。對方要開機進系統。")
+        } else {
+            val sideload = ok && fastboot == null && adb.mode == "sideload"
+            easySteps?.text = (when {
+                !ok -> "👉 ① 連接　② 進 Sideload　③ 刷入 ROM"
+                sideload -> "✅ ① 連接　✅ ② 進 Sideload　👉 ③ 刷入 ROM"
+                else -> "✅ ① 連接　👉 ② 進 Sideload　③ 刷入 ROM"
+            }) + "\n📦 刷 ROM：整包換系統，原本的 Root 會消失，有些 ROM 要清資料"
+            when {
+                !ok -> Triple("🔌 ① 用 USB 線連接", "#2563EB", "先用 OTG 線接上對方手機，並在對方手機允許 USB 偵錯。")
+                fastboot != null -> Triple("⚡ 前往刷機頁", "#475569", "對方在 Fastboot。請在對方手機用音量鍵選 Recovery 進入，再選「Apply update → Apply from ADB」，然後重新連線。")
+                sideload -> Triple("📦 ③ Sideload 刷入 ROM", "#DC2626", "對方已在 Sideload 畫面。最後一步：選 ROM 刷機包（.zip）刷入，刷入前會檢查電量。")
+                else -> Triple("↻ ② 重開到 Sideload 模式", "#2563EB", "已連線。下一步：讓對方重開到 Recovery 的 Sideload 模式（有些 Recovery 要再手動選「Apply from ADB」），重新連線後再刷入。")
+            }
+        }
+        easyHint?.text = hint
         easyBtn?.let {
-            it.text = if (ok) "⚡ ② 前往刷機（刷入會再確認）" else "🔌 ① 用 USB 線連接"
-            it.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(if (ok) "#DC2626" else "#2563EB"))
+            it.text = text
+            it.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor(color))
         }
     }
 
@@ -2528,6 +2568,17 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /** 基頻／IMEI 相關分割區：手機上沒有的會自動略過；刷壞時 IMEI 消失可以刷回 */
+    private fun backupImei() {
+        if (!requireConn()) return
+        val parts = listOf("modemst1", "modemst2", "fsg", "fsc", "persist", "efs", "sec_efs", "nvdata", "nvram",
+            "nvcfg", "protect1", "protect2", "proinfo", "oplusreserve1")
+        AlertDialog.Builder(this).setTitle("🛡️ 備份基頻／IMEI")
+            .setMessage("會把對方手機的基頻與 IMEI 相關分割區（modemst、fsg、persist、efs、nvram…）存到這支手機的「下載」資料夾，沒有的分割區會自動略過。\n\n刷壞時 IMEI 消失，可以用「刷入鏡像」把它們刷回。建議把備份另外存一份到雲端。\n\n需要對方已 Root（或在 Recovery）。")
+            .setPositiveButton("開始備份") { _, _ -> io.execute { doBackup(parts, "🛡️ 備份基頻／IMEI") } }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun backupParts() {

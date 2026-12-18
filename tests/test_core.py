@@ -11,6 +11,7 @@
 - 下載並核對 SHA-256（小米驅動用）
 - 錯誤日誌（被略過的錯誤要記下來、同一處重複時不洗版）
 - 自動選 boot／init_boot、偵測手機上修補好的檔案（v1.3.42）
+- 線刷包 flash_all 腳本解析（v1.3.45）
 """
 import bz2
 import hashlib
@@ -640,6 +641,47 @@ class ErrorLogTest(unittest.TestCase):
                         ef._errlog.removeHandler(h)
                         h.close()
                 ef._ERROR_LOG_FILE, ef.get_exe_dir, _sys.excepthook, threading.excepthook = old[:4]
+
+
+class FastbootRomScriptTest(unittest.TestCase):
+    """線刷包 flash_all 腳本解析：機型、刷入指令、略過上鎖、Pixel 的 -w update"""
+
+    def write(self, d, name, text):
+        p = os.path.join(d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(text)
+        return p
+
+    def test_xiaomi_bat(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.write(d, "flash_all.bat", "\n".join([
+                'fastboot %* getvar product 2>&1 | findstr /r /c:"^product: *raphael" || exit /B 1',
+                'fastboot %* erase boot_ab || @echo "Erase boot error" && exit /B 1',
+                r'fastboot %* flash boot_ab %~dp0images\boot.img || @echo "Flash boot error" && exit /B 1',
+                r'fastboot %* flash userdata %~dp0images\userdata.img',
+                "fastboot %* oem lock",
+                "fastboot %* flashing lock",
+                "fastboot %* set_active a",
+                "fastboot %* reboot",
+            ]))
+            cmds, product = ef.parse_flash_script(p, d)
+            self.assertEqual(product, "raphael")
+            self.assertIn(["flash", "boot_ab", os.path.join(d, "images", "boot.img")], cmds)
+            self.assertFalse(any("lock" in " ".join(c) for c in cmds))  # 絕不上鎖
+            self.assertEqual(cmds[-1], ["reboot"])
+            self.assertEqual(ef.fb_sub(cmds[0]), ("erase", "boot_ab"))
+
+    def test_pixel_sh(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.write(d, "flash-all.sh", "\n".join([
+                "#!/bin/sh", "fastboot flash bootloader bootloader-x.img", "fastboot reboot-bootloader",
+                "sleep 5", "fastboot -w update image-x.zip"]))
+            cmds, product = ef.parse_flash_script(p, d)
+            self.assertIsNone(product)
+            self.assertIn(["__wait__"], cmds)
+            self.assertEqual(cmds[-1], ["-w", "update", os.path.join(d, "image-x.zip")])
+            self.assertEqual(ef.fb_sub(cmds[-1])[0], "update")
+            self.assertEqual(ef.find_fastboot_rom_root(d), d)
 
 
 if __name__ == "__main__":
