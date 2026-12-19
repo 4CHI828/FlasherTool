@@ -643,6 +643,24 @@ class ErrorLogTest(unittest.TestCase):
                 ef._ERROR_LOG_FILE, ef.get_exe_dir, _sys.excepthook, threading.excepthook = old[:4]
 
 
+class LsParseTest(unittest.TestCase):
+    """檔案管理：解析手機 ls -lA 的輸出"""
+
+    def test_parse(self):
+        out = "\n".join([
+            "total 48",
+            "drwxrwx--x 2 root sdcard_rw 3452 2026-12-01 10:20 Download",
+            "-rw-rw---- 1 u0_a1 media_rw 1048576 2026-12-18 09:05 my photo.jpg",
+            "lrw-r--r-- 1 root root 21 2009-01-01 08:00 sdcard -> /storage/self/primary",
+            "ls: /sdcard/secret: Permission denied",
+        ])
+        items, errs = ef.parse_ls_la(out)
+        self.assertEqual([i["name"] for i in items], ["Download", "my photo.jpg", "sdcard"])
+        self.assertEqual([i["kind"] for i in items], ["dir", "file", "link"])
+        self.assertEqual(items[1]["size"], 1048576)
+        self.assertEqual(errs, ["ls: /sdcard/secret: Permission denied"])
+
+
 class FastbootRomScriptTest(unittest.TestCase):
     """線刷包 flash_all 腳本解析：機型、刷入指令、略過上鎖、Pixel 的 -w update"""
 
@@ -670,6 +688,13 @@ class FastbootRomScriptTest(unittest.TestCase):
             self.assertFalse(any("lock" in " ".join(c) for c in cmds))  # 絕不上鎖
             self.assertEqual(cmds[-1], ["reboot"])
             self.assertEqual(ef.fb_sub(cmds[0]), ("erase", "boot_ab"))
+
+    def test_anti_rollback_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.write(d, "flash_all.bat", "set CURRENT_ANTI_VER=3\nfastboot %* flash boot %~dp0images\\boot.img\n")
+            self.assertEqual(ef.parse_anti_ver(p), 3)
+            q = self.write(d, "flash-all.sh", "fastboot flash boot boot.img\n")
+            self.assertIsNone(ef.parse_anti_ver(q))
 
     def test_pixel_sh(self):
         with tempfile.TemporaryDirectory() as d:

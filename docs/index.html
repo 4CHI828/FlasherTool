@@ -326,10 +326,11 @@ footer{border-top:1px solid var(--line);padding:26px 20px;text-align:center;colo
     <img src="screenshot-easy-rom.png" alt="電腦版：新手首頁（我要刷 ROM）" loading="lazy">
     <img src="screenshot.png" alt="電腦版：刷機頁" loading="lazy">
     <img src="screenshot-tools.png" alt="電腦版：裝置工具" loading="lazy">
+    <img src="screenshot-files.png" alt="電腦版：檔案管理" loading="lazy">
     <img src="screenshot-apps.png" alt="電腦版：App 管理" loading="lazy">
     <img src="screenshot-sideload.png" alt="電腦版：Sideload" loading="lazy">
   </div>
-  <p class="cap">新手兩張是 v1.3.46 的實際畫面，刷機、裝置工具是 v1.3.42 的實際畫面（截圖時接的是模擬手機資料）；App 管理與 Sideload 兩張是舊版畫面，版面相同。</p>
+  <p class="cap">新手兩張是 v1.3.47 的實際畫面，刷機、裝置工具是 v1.3.42 的實際畫面（截圖時接的是模擬手機資料）；App 管理與 Sideload 兩張是舊版畫面，版面相同。</p>
 
   <h3>🚀 新手首頁</h3>
   <div class="grid">
@@ -338,7 +339,11 @@ footer{border-top:1px solid var(--line);padding:26px 20px;text-align:center;colo
     <div class="card"><h4>ROM 檔案與 Root 分割區 <span class="tag new">新</span></h4><p>選手機目前裝的那版 ROM（.zip 或 payload.bin），或按「📥 從手機提取目前 boot」。Root 分割區會自動選 boot 或 init_boot，旁邊寫出判斷依據；自己點過就不會再改。</p></div>
     <div class="card"><h4>三顆大按鈕</h4><p>Root：「① 連接手機」「② 取出 boot 並推到手機」「③ 刷入修補檔」。刷 ROM：「① 連接手機」「② 重啟到 Recovery」「③ Sideload 刷入 ROM」<span class="tag new">新</span>。Root 的按 ② 後手機自動打開 Magisk 等 App，修補好就自動拉回、問你要不要刷入 <span class="tag new">新</span>。</p></div>
     <div class="card"><h4>🧰 線刷包（Fastboot ROM） <span class="tag new">新</span></h4><p>「📦 我要刷 ROM」裡按「🧰 刷入線刷包」：支援小米 .tgz、Pixel 原廠映像 .zip。自動解壓、找出 flash_all，可選保留或清除資料；刷前比對機型，不符就停；上鎖 Bootloader 的指令一律略過。</p></div>
-    <div class="card"><h4>🛡️ 備份基頻／IMEI <span class="tag new">新</span></h4><p>把 modemst、fsg、persist、efs、nvram 等分割區存到電腦（需 Root 或 Recovery）。刷壞時 IMEI 消失，可以用「從備份還原」刷回。還沒備份過的手機，刷機確認視窗會提醒。</p></div>
+    <div class="card"><h4>🛡️ 小米防回滾保護 <span class="tag new">新</span></h4><p>刷線刷包前比對防回滾版本（Anti-Rollback），線刷包比手機舊就擋下，避免刷了直接變磚。</p></div>
+    <div class="card"><h4>📦 Fastboot 刷 payload.bin <span class="tag new">新</span></h4><p>只有 payload.bin 的完整 ROM（一加、Pixel 等）Recovery 刷不了時，自動解出所有分割區，進 fastbootd 逐一刷入；比對機型、擋下增量包，可選保留或清除資料。</p></div>
+    <div class="card"><h4>📁 檔案管理 <span class="tag new">新</span></h4><p>「📁 檔案」分頁：瀏覽手機檔案，下載、上傳、新資料夾、重新命名、刪除，也可以把電腦的檔案直接拖進來。</p></div>
+    <div class="card"><h4>🖥️ 螢幕投影 <span class="tag new">新</span></h4><p>狀態列「🖥️ 投影」：用 scrcpy 在電腦上看手機畫面並操作，可只看、關螢幕操作或錄影；第一次自動下載。</p></div>
+    <div class="card"><h4>🛡️ 備份基頻／IMEI</h4><p>把 modemst、fsg、persist、efs、nvram 等分割區存到電腦（需 Root 或 Recovery）。刷壞時 IMEI 消失，可以用「從備份還原」刷回。還沒備份過的手機，刷機確認視窗會提醒。</p></div>
     <div class="card"><h4>🔁 系統更新後重新 Root <span class="tag new">新</span></h4><p>說明兩種做法：OTA 後先別重開，在 Magisk「安裝到未使用的槽位」；或用新版 ROM 重新修補。刷過 Root 的手機系統版本變了，連上時會自動提醒。</p></div>
     <div class="card"><h4>救援與說明</h4><p>「🛟 一直重開？救援」「❓ 連不上？」「🧰 進階功能（完整刷機、工具、App）」。</p></div>
     <div class="card"><h4>顏色代表風險</h4><p>藍＝安全（只讀取）、紅＝會寫入手機、橘＝救援、灰＝說明或進階。</p></div>

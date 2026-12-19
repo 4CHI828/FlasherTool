@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.46"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.47"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -250,6 +250,16 @@ def parse_flash_script(path, root):
     return cmds, product
 
 
+def parse_anti_ver(path):
+    """小米線刷包的防回滾版本（腳本裡的 CURRENT_ANTI_VER=N）；沒有寫就回傳 None"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = re.search(r"CURRENT_ANTI_VER\s*=\s*(\d+)", f.read())
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
 def fb_sub(cmd):
     """fastboot 參數清單裡的子指令（略過 -w 之類的選項）與它後面的第一個參數"""
     rest = [t for t in cmd if not t.startswith("-")]
@@ -290,6 +300,15 @@ DIRECT_TOOLS = ("adb", "fastboot", "payload-dumper-go")
 HISTORY_LIMIT = 300
 FONT_SCALES = {"s": 0.9, "m": 1.0, "l": 1.2}  # 字體大小：小 / 中 / 大（整個介面一起縮放）
 LOG_MIN_H = 60  # 日誌區最小高度
+# 「裝置工具」「App 管理」分頁第一次點到才建立；只在這兩頁建立的屬性列在這裡，
+# 其他功能先用到時（例如狀態列的「無線」按鈕要用 wifi_host）會自動先把那一頁建好。
+# tests/check.py 會檢查這份清單有沒有漏掉。
+LAZY_TAB_ATTRS = {
+    "tools": {"_mi_win", "_section_openers", "btn_backup", "btn_record", "btn_restore", "btn_unlock_bl", "btn_wifi_scan",
+              "slot_title", "tools_scroll", "wifi_auto", "wifi_host", "wifi_keep", "wifi_results", "wifi_section"},
+    "apps": {"app_columns", "app_count", "app_tree", "cat_menu"},
+    "files": {"fm_path", "fm_items", "fm_tree", "fm_status"},
+}
 TABS_MIN_H = 150  # 拖大日誌區時，上方分頁至少保留的高度
 MONITOR_INTERVAL = 2.5
 
@@ -849,6 +868,29 @@ def parse_dumpsys_packages(text):
                     except ValueError:
                         log_exc(logging.DEBUG)
     return info
+
+
+LS_LINE = re.compile(r"^([dlcbps-])[rwxsStT-]{9}\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d\s+\d\d:\d\d)\s+(.+)$")
+
+
+def parse_ls_la(text):
+    """解析手機 `ls -lA` 的輸出：回傳 (項目清單, 錯誤訊息清單)。項目是 {name, kind(dir/file/link), size, date}"""
+    items, errs = [], []
+    for line in text.splitlines():
+        line = line.rstrip("\r")
+        m = LS_LINE.match(line)
+        if not m:
+            if line.strip() and not line.startswith("total"):
+                errs.append(line.strip())
+            continue
+        t, size, date, name = m.groups()
+        if t == "l" and " -> " in name:
+            name = name.split(" -> ", 1)[0]
+        if name in (".", ".."):
+            continue
+        kind = {"d": "dir", "l": "link"}.get(t, "file")
+        items.append({"name": name, "kind": kind, "size": int(size), "date": date})
+    return items, errs
 
 
 def human_size(n):
@@ -1724,11 +1766,15 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.update_rom_hint()
             except Exception:
                 log_exc()
-            self.build_tools_tab(self.tab_tools)
-            self.build_apps_tab(self.tab_apps)
-            if self.dnd_ok:
-                self.register_drop_targets(self.tab_tools)
-                self.register_drop_targets(self.tab_apps)
+            # 「裝置工具」「App 管理」等第一次點到（或其他功能用到）才建立，開啟後馬上就能操作
+            self._lazy_ready = True
+            try:
+                cur = self.tabs.get()
+                key = {T("🧰 裝置工具"): "tools", T("📦 App 管理"): "apps", T("📁 檔案"): "files"}.get(cur)
+                if key:
+                    self._build_lazy_tab(key)
+            except Exception:
+                log_exc()
         finally:
             for cb in getattr(self, "_ready_cbs", []):
                 try:
@@ -1737,8 +1783,51 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     log_exc()
             self._ready_cbs = []
 
+    def __getattr__(self, name):
+        # 還沒建立的分頁屬性被用到時，先建立那一頁（只處理 LAZY_TAB_ATTRS 列出的名稱，其他照 Tk 原本的行為）
+        d = self.__dict__
+        if d.get("_lazy_ready") and not name.startswith("__"):
+            for key, names in LAZY_TAB_ATTRS.items():
+                if name in names and not d.get("_built_" + key):
+                    self._build_lazy_tab(key)
+                    if name in d:
+                        return d[name]
+        return super().__getattr__(name)
+
+    def _build_lazy_tab(self, key):
+        if self.__dict__.get("_built_" + key):
+            return
+        self.__dict__["_built_" + key] = True
+        tab = {"tools": self.tab_tools, "apps": self.tab_apps, "files": self.tab_files}[key]
+        try:
+            if key == "tools":
+                self.build_tools_tab(tab)
+                self.update_slot_title()
+            elif key == "files":
+                self.build_files_tab(tab)
+            else:
+                self.build_apps_tab(tab)
+            if self.dnd_ok:
+                self.register_drop_targets(tab)
+            if self._busy:
+                self.sync_busy_ui()
+        except Exception:
+            log_exc()
+
     def on_tab_change(self):
         """切換分頁：記住目前分頁；切到 App 管理時，這支手機還沒載入過清單就自動載入"""
+        try:
+            cur = self.tabs.get()
+            if cur == T("🧰 裝置工具"):
+                self._build_lazy_tab("tools")
+            elif cur == T("📦 App 管理"):
+                self._build_lazy_tab("apps")
+            elif cur == T("📁 檔案"):
+                if self.__dict__.get("_built_files"):
+                    self.fm_refresh()
+                self._build_lazy_tab("files")
+        except Exception:
+            log_exc()
         try:
             names = list(self.tabs._tab_dict.keys())
             self.settings["last_tab2"] = names.index(self.tabs.get())
@@ -2380,6 +2469,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.tab_flash = self.tabs.add(T("⚡ 刷機"))
         self.tab_tools = self.tabs.add(T("🧰 裝置工具"))
         self.tab_apps = self.tabs.add(T("📦 App 管理"))
+        self.tab_files = self.tabs.add(T("📁 檔案"))
         try:  # 分頁標籤加寬、加高、字放大，三個分頁平均撐滿整排（用到 customtkinter 內部元件，失敗就維持預設外觀）
             seg = self.tabs._segmented_button
             seg.configure(height=36, font=ctk.CTkFont(size=14, weight="bold"))
@@ -2581,6 +2671,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.btn_wifi._keep_enabled = True
         self.btn_wifi.pack(side="left", padx=(0, 6))
         Tooltip(self.btn_wifi, T("用 IP 無線連線手機（跳到「裝置工具 → 無線 ADB」）"))
+        self.btn_scrcpy = ctk.CTkButton(
+            btns, text=T("🖥️ 投影"), width=70, height=26,
+            fg_color="#0F766E", hover_color="#115E59", command=self.start_scrcpy,
+        )
+        self.btn_scrcpy.pack(side="left", padx=(0, 6))
+        Tooltip(self.btn_scrcpy, T("在電腦上看手機畫面，用滑鼠鍵盤操作（scrcpy，第一次使用會自動下載）"))
         self.btn_dl_root = ctk.CTkButton(
             btns, text=T("⬇️ Root"), width=78, height=26,
             fg_color="#16A085", hover_color="#12876F", command=self.download_root_apk,
@@ -3508,6 +3604,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
 
     def apply_listbox_theme(self):
         """App 表格 (ttk.Treeview) 跟著深淺色與縮放比例調整"""
+        if not (self.__dict__.get("_built_apps") or self.__dict__.get("_built_files")):
+            return  # 表格（App 管理、檔案）還沒建立：建立時會自己套用
         dark = ctk.get_appearance_mode() == "Dark"
         try:
             scale = ctk.ScalingTracker.get_widget_scaling(self)
@@ -3529,7 +3627,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         font=(family, round(13 * FONT_SCALES[self.font_size]), "bold"), padding=(6, int(6 * scale)))
         style.map("Flasher.Treeview.Heading", background=[("active", "#4B5563" if dark else "#D1D5DB")])
         style.layout("Flasher.Treeview", [("Flasher.Treeview.treearea", {"sticky": "nswe"})])
-        if hasattr(self, "app_tree"):
+        if self.__dict__.get("_built_apps"):
             self.app_tree.tag_configure("disabled", foreground="#6B7280" if dark else "#9CA3AF")
             palette = CAT_COLORS_DARK if dark else CAT_COLORS_LIGHT
             for i, col in enumerate(palette):  # 每個分類一種顏色，整列文字依分類上色
@@ -3807,6 +3905,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         return False
 
     def handle_dropped_files(self, paths):
+        try:  # 在「📁 檔案」分頁拖進來：上傳到手機目前的資料夾
+            if self.tabs.get() == T("📁 檔案") and self.__dict__.get("_built_files"):
+                self.fm_upload(list(paths))
+                return
+        except Exception:
+            log_exc()
         paths, folders = self.expand_dropped(paths)
         apks = []
         results = []  # (檔名, 結果說明, 成功與否)
@@ -4275,7 +4379,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             f = ctk.CTkFrame(parent)
             f.grid(row=1, column=col, padx=6, pady=4, sticky="nsew")
             b = ctk.CTkButton(f, text=title, command=cmd, height=50, font=big, fg_color=color, hover_color=hover)
-            b.pack(fill="x", padx=8, pady=(8, 2))
+            b.pack(fill="x", padx=8, pady=(6, 2))
             ctk.CTkLabel(f, text=desc, justify="left", anchor="w", wraplength=220, text_color=C_MUTED).pack(
                 fill="x", padx=10, pady=(0, 6))
             if tip:
@@ -4320,12 +4424,16 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         card(mf, 2, "#DC2626", "#B91C1C", T("③ Sideload 刷入 ROM"), T("⚠ 整包換系統，原本的 Root 會消失。刷入前會檢查機型與電量。"),
              self.sideload_rom)
         fr = ctk.CTkFrame(mf)
-        fr.grid(row=2, column=0, columnspan=3, padx=6, pady=(8, 4), sticky="ew")
+        fr.grid(row=2, column=0, columnspan=3, padx=6, pady=(4, 2), sticky="ew")
         fr.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(fr, text=T("有「線刷包」（小米 .tgz、Pixel 原廠映像 .zip）？在 Fastboot 直接刷，不用進 Recovery："),
+        ctk.CTkLabel(fr, text=T("線刷包（小米 .tgz、Pixel 原廠映像）：在 Fastboot 直接刷，不用進 Recovery"),
                      anchor="w", justify="left", wraplength=600).grid(row=0, column=0, padx=12, pady=6, sticky="w")
-        ctk.CTkButton(fr, text=T("🧰 刷入線刷包"), width=170, height=40, fg_color="#DC2626", hover_color="#B91C1C",
-                      font=ctk.CTkFont(size=15, weight="bold"), command=self.flash_fastboot_rom).grid(row=0, column=1, padx=12, pady=8)
+        ctk.CTkButton(fr, text=T("🧰 刷入線刷包"), width=170, height=34, fg_color="#DC2626", hover_color="#B91C1C",
+                      font=ctk.CTkFont(size=15, weight="bold"), command=self.flash_fastboot_rom).grid(row=0, column=1, padx=12, pady=(6, 3))
+        ctk.CTkLabel(fr, text=T("只有 payload.bin 的完整 ROM（一加等），Recovery 刷不了時：在 fastbootd 直接刷"),
+                     anchor="w", justify="left", wraplength=600).grid(row=1, column=0, padx=12, pady=(3, 6), sticky="w")
+        ctk.CTkButton(fr, text=T("📦 Fastboot 刷 payload"), width=170, height=34, fg_color="#DC2626", hover_color="#B91C1C",
+                      font=ctk.CTkFont(size=15, weight="bold"), command=self.flash_payload_fastboot).grid(row=1, column=1, padx=12, pady=(3, 6))
 
         # 底下一排小按鈕：救援、說明、備份、OTA、進階（擠在同一排，視窗不高也不用捲動）
         f = ctk.CTkFrame(top, fg_color="transparent")
@@ -4565,6 +4673,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                             "這個線刷包是給「{a}」用的，但手機是「{b}」。\n刷錯機型很可能變磚，已停止。", a=product, b=dev_product))
                         self.tlog(T("❌ 機型不符（線刷包 {a}／手機 {b}），已停止", a=product, b=dev_product))
                         return
+                rom_anti = parse_anti_ver(os.path.join(root, script))
+                if rom_anti is not None:
+                    r = self.run_capture(self.fastboot("getvar", "anti"), timeout=20)
+                    m = re.search(r"anti:\s*(\d+)", (r.stdout or "") + (r.stderr or ""))
+                    dev_anti = int(m.group(1)) if m else 0
+                    self.tlog(T("🛡️ 防回滾版本：手機 {d}／線刷包 {r}", d=dev_anti, r=rom_anti))
+                    if dev_anti > rom_anti:
+                        self.ask_main(messagebox.showerror, T("防回滾保護"), T(
+                            "這個線刷包的防回滾版本（{r}）比手機目前的（{d}）舊。\n\n"
+                            "小米手機刷入防回滾版本較舊的 ROM 會直接變磚、只能送修，已停止。\n"
+                            "請改用防回滾版本 ≥ {d} 的 ROM（通常是比較新的版本）。", r=rom_anti, d=dev_anti))
+                        self.tlog(T("❌ 防回滾版本較舊（手機 {d}／線刷包 {r}），已停止，避免變磚", d=dev_anti, r=rom_anti))
+                        return
                 body = (T("即將用線刷包刷入：\n腳本：{s}\n機型：{p}\n步驟：刷入 {n} 個檔案，{d}",
                           s=script, p=product or T("（腳本沒有寫機型）"), n=len(flashes),
                           d=T("保留資料") if ans else T("⚠ 會清除全部資料"))
@@ -4602,6 +4723,514 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception as e:
             log_exc()
             self.tlog(T("❌ 刷入線刷包發生錯誤：{e}", e=e))
+
+    # ------------------------------------------------------------------ payload.bin 用 Fastboot 刷（不用 Recovery）
+    def flash_payload_fastboot(self):
+        if self.is_busy():
+            messagebox.showinfo(T("用 Fastboot 刷 payload.bin"), T("目前有程序在執行，請稍後再試。"))
+            return
+        cur = self.rom_path.get().strip()
+        f = cur if os.path.isfile(cur) and cur.lower().endswith((".zip", ".bin")) else ""
+        if not f or not messagebox.askyesno(T("用 Fastboot 刷 payload.bin"), T("要刷入目前選的 ROM 嗎？\n{f}\n\n選「否」可以改選其他檔案。", f=os.path.basename(f))):
+            f = filedialog.askopenfilename(title=T("選擇完整 ROM（含 payload.bin）"), initialdir=self.last_dir("rom"),
+                                           filetypes=[(T("ROM / payload"), "*.zip *.bin"), (T("所有檔案"), "*.*")])
+        if not f:
+            return
+        threading.Thread(target=self._payload_fastboot_task, args=(f,), daemon=True).start()
+
+    @staticmethod
+    def _rom_pre_devices(path):
+        """ROM zip 的 META-INF/com/android/metadata 裡寫的適用機型（pre-device），沒有就回傳空清單"""
+        try:
+            with zipfile.ZipFile(path) as z:
+                meta = z.read("META-INF/com/android/metadata").decode("utf-8", "replace")
+            m = re.search(r"^pre-device=(.+)$", meta, re.M)
+            return [x.strip() for x in m.group(1).split(",") if x.strip()] if m else []
+        except Exception:
+            return []
+
+    def _fb_var(self, name):
+        r = self.run_capture(self.fastboot("getvar", name), timeout=20)
+        m = re.search(rf"{re.escape(name)}:\s*(\S+)", (r.stdout or "") + (r.stderr or ""))
+        return m.group(1) if m else ""
+
+    def _payload_fastboot_task(self, f):
+        try:
+            with self.busy():
+                self.tlog(T("\n📦 讀取 payload：{f}", f=os.path.basename(f)))
+                fh, base, length = open_payload(f)
+                try:
+                    pl = parse_payload(fh, base, length)
+                finally:
+                    fh.close()
+                parts = pl["parts"]
+                if not parts:
+                    self.tlog(T("❌ payload 裡沒有分割區"))
+                    return
+                if any(p["incremental"] for p in parts):
+                    self.ask_main(messagebox.showerror, T("用 Fastboot 刷 payload.bin"), T(
+                        "這是「增量更新包」（只有差異），不能整包刷入。\n請下載「完整 ROM」（通常檔案比較大，名稱有 full）。"))
+                    self.tlog(T("❌ 增量更新包不能用 Fastboot 整包刷入"))
+                    return
+                bad = sorted({u for p in parts for u in p["unsupported"]})
+                if bad:
+                    self.tlog(T("❌ 這個 payload 用到目前不支援的格式：{k}", k="、".join(bad)))
+                    return
+                total = sum(p["size"] for p in parts)
+                # 機型比對（ROM zip 有寫的話）
+                pre = self._rom_pre_devices(f) if f.lower().endswith(".zip") else []
+                dev_code = (getattr(self, "device_info", {}) or {}).get("codename", "")
+                if self.dev_mode == "fastboot":
+                    dev_code = self._fb_var("product") or dev_code
+                if pre and dev_code and dev_code.lower() not in [x.lower() for x in pre]:
+                    self.ask_main(messagebox.showerror, T("機型不符"), T(
+                        "這個 ROM 是給「{a}」用的，但手機是「{b}」。\n刷錯機型很可能變磚，已停止。", a="、".join(pre), b=dev_code))
+                    self.tlog(T("❌ 機型不符（ROM {a}／手機 {b}），已停止", a="、".join(pre), b=dev_code))
+                    return
+                ans = self.ask_main(messagebox.askyesnocancel, T("用 Fastboot 刷 payload.bin"), T(
+                    "要保留手機資料嗎？\n\n是：保留資料（同一個 ROM 升級）\n否：清除全部資料（換成不同 ROM、降級或救磚時建議）\n取消：先不要刷"))
+                if ans is None:
+                    self.tlog(T("⏹ 已取消"))
+                    return
+                body = (T("即將用 Fastboot 刷入完整 ROM：\n檔案：{f}\n分割區：{n} 個，共 {s:.1f} GB\n資料：{d}",
+                          f=os.path.basename(f), n=len(parts), s=total / 1024**3,
+                          d=T("保留") if ans else T("⚠ 清除全部資料"))
+                        + (T("\n機型：{m}", m="、".join(pre)) if pre else T("\n⚠ 這個檔案沒有寫適用機型，請自己確認 ROM 是給這支手機的"))
+                        + self.device_desc() + self.imei_backup_note() + "\n\n"
+                        + T("會先在電腦解出所有分割區（需要約 {s:.1f} GB 空間），再讓手機進 fastbootd 逐一刷入。過程中不要拔線。確定要開始嗎？",
+                            s=total / 1024**3))
+                if not self.ask_main(messagebox.askyesno, T("刷入前確認"), body, icon="warning"):
+                    self.tlog(T("⏹ 已取消"))
+                    return
+                # 1) 解出所有分割區
+                folder = re.sub(r"\.(zip|bin)$", "", f, flags=re.I) + "_payload_imgs"
+                os.makedirs(folder, exist_ok=True)
+                try:
+                    free = shutil.disk_usage(folder).free
+                    need = sum(p["size"] for p in parts
+                               if not (os.path.isfile(os.path.join(folder, p["name"] + ".img"))
+                                       and os.path.getsize(os.path.join(folder, p["name"] + ".img")) == p["size"]))
+                    if free < need:
+                        self.tlog(T("❌ 磁碟空間不足：需要 {n:.1f} GB，剩 {r:.1f} GB", n=need / 1024**3, r=free / 1024**3))
+                        return
+                except Exception:
+                    log_exc(logging.DEBUG)
+                done_bytes = 0
+                for p in parts:
+                    out = os.path.join(folder, p["name"] + ".img")
+                    ok_mark = out + ".ok"
+                    if os.path.isfile(ok_mark) and os.path.isfile(out) and os.path.getsize(out) == p["size"]:
+                        done_bytes += p["size"]
+                        continue
+                    self.tlog(T("📤 解出 {p}（{s:.0f} MB）", p=p["name"], s=p["size"] / 1048576))
+                    start = done_bytes
+
+                    def prog(d, t, _s=start):
+                        self.tprogress(int((_s + d) * 100 / max(1, total)), T("解出分割區"))
+                    payload_extract(f, p["name"], out, progress=prog)
+                    with open(ok_mark, "w", encoding="utf-8") as m:
+                        m.write("ok")
+                    done_bytes += p["size"]
+                self.tlog(T("✅ 全部 {n} 個分割區已解出：{d}", n=len(parts), d=folder))
+                # 2) 進 Fastboot，動態分割區機型再進 fastbootd
+                if self.dev_mode != "fastboot":
+                    if self.dev_mode in ("adb", "recovery"):
+                        self.run_capture(self.adb("reboot", "bootloader"), timeout=15)
+                    if not self.wait_for_mode(("fastboot",), 60, T("⏳ 等待手機進入 Fastboot 模式 (最多 60 秒)...")):
+                        self.tlog(T("❌ 沒有偵測到 Fastboot 裝置。請手動進入 Fastboot（關機後按住 電源＋音量下）再試一次。"))
+                        return
+                dynamic = bool(self._fb_var("super-partition-name"))
+                if dynamic and self._fb_var("is-userspace") != "yes":
+                    self.tlog(T("🔄 這支手機使用動態分割區，切換到 fastbootd（使用者空間 Fastboot）..."))
+                    self.run_capture(self.fastboot("reboot", "fastboot"), timeout=20)
+                    time.sleep(5)
+                    if not self.wait_for_mode(("fastboot",), 90, T("⏳ 等待手機進入 fastbootd...")):
+                        self.tlog(T("❌ 手機沒有進入 fastbootd，已停止。"))
+                        return
+                # 3) 逐一刷入；fastbootd 刷不了的（部分韌體分割區）最後回 Bootloader 再刷一次
+                self.hist_start(T("用 Fastboot 刷 payload.bin"), [f])
+                failed = []
+                for i, p in enumerate(parts):
+                    if self._closing:
+                        return
+                    self.tprogress(int(i * 100 / len(parts)), T("刷入 {p}（{i}/{n}）", p=p["name"], i=i + 1, n=len(parts)))
+                    rc, _ = self.run_stream(self.fastboot("flash", p["name"], os.path.join(folder, p["name"] + ".img")))
+                    if rc != 0:
+                        failed.append(p)
+                if failed and dynamic:
+                    self.tlog(T("🔄 有 {n} 個分割區在 fastbootd 刷不進去，改回 Bootloader 再試：{p}",
+                                n=len(failed), p="、".join(p["name"] for p in failed)))
+                    self.run_capture(self.fastboot("reboot", "bootloader"), timeout=20)
+                    time.sleep(5)
+                    if self.wait_for_mode(("fastboot",), 90, T("⏳ 等待手機回到 Bootloader...")):
+                        retry, failed = failed, []
+                        for p in retry:
+                            rc, _ = self.run_stream(self.fastboot("flash", p["name"], os.path.join(folder, p["name"] + ".img")))
+                            if rc != 0:
+                                failed.append(p)
+                if failed:
+                    self.tlog(T("❌ 這些分割區刷入失敗：{p}\n   手機還在 Fastboot，先不要重開機。可以再刷一次，或改用 Recovery 的 Sideload。",
+                                p="、".join(p["name"] for p in failed)))
+                    return
+                if not ans:
+                    self.tlog(T("🧹 清除資料（fastboot -w）..."))
+                    self.run_stream(self.fastboot("-w"))
+                self.tprogress(100, T("✅ 刷入完成"))
+                self.run_capture(self.fastboot("reboot"), timeout=20)
+                self.tlog(T("🎉 完整 ROM 刷入完成，手機正在重新開機。第一次開機比較久（5～10 分鐘）是正常的。\n💡 解出的鏡像在 {d}，確認開機正常後可以刪除。", d=folder))
+        except PayloadError as e:
+            self.tlog(T("❌ {e}", e=e))
+        except Exception as e:
+            log_exc()
+            self.tlog(T("❌ 刷入發生錯誤：{e}", e=e))
+
+    # ------------------------------------------------------------------ 📁 手機檔案管理
+    FM_QUICK = (("📱 內部儲存", "/sdcard"), ("⬇️ Download", "/sdcard/Download"), ("📷 DCIM", "/sdcard/DCIM"),
+                ("🖼 Pictures", "/sdcard/Pictures"), ("🧪 /data/local/tmp", "/data/local/tmp"))
+
+    def build_files_tab(self, tab):
+        tab.grid_columnconfigure(0, weight=1)
+        tab.grid_rowconfigure(2, weight=1)
+        self.fm_path = ctk.StringVar(value=self.settings.get("fm_path", "/sdcard"))
+        self.fm_items = {}
+        bar = ctk.CTkFrame(tab, fg_color="transparent")
+        bar.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 2))
+        bar.grid_columnconfigure(2, weight=1)
+        ctk.CTkButton(bar, text="⬆", width=40, command=self.fm_up).grid(row=0, column=0, padx=(0, 4))
+        ctk.CTkButton(bar, text="🔄", width=40, command=self.fm_refresh).grid(row=0, column=1, padx=(0, 4))
+        ent = ctk.CTkEntry(bar, textvariable=self.fm_path)
+        ent.grid(row=0, column=2, sticky="ew")
+        ent.bind("<Return>", lambda _e: self.fm_refresh())
+        q = ctk.CTkFrame(tab, fg_color="transparent")
+        q.grid(row=1, column=0, sticky="ew", padx=6, pady=(2, 4))
+        for i, (label, path) in enumerate(self.FM_QUICK):
+            ctk.CTkButton(q, text=T(label), height=28, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                          command=lambda p=path: self.fm_go(p)).grid(row=0, column=i, padx=(0, 4))
+        box = ctk.CTkFrame(tab)
+        box.grid(row=2, column=0, sticky="nsew", padx=6, pady=2)
+        box.grid_columnconfigure(0, weight=1)
+        box.grid_rowconfigure(0, weight=1)
+        self.fm_tree = ttk.Treeview(box, columns=("size", "date"), style="Flasher.Treeview", selectmode="extended")
+        self.fm_tree.heading("#0", text=T("名稱"), anchor="w")
+        self.fm_tree.heading("size", text=T("大小"), anchor="e")
+        self.fm_tree.heading("date", text=T("修改時間"), anchor="w")
+        self.fm_tree.column("#0", width=380, anchor="w")
+        self.fm_tree.column("size", width=100, anchor="e", stretch=False)
+        self.fm_tree.column("date", width=165, anchor="w", stretch=False)
+        self.fm_tree.grid(row=0, column=0, sticky="nsew")
+        sb = ctk.CTkScrollbar(box, command=self.fm_tree.yview)
+        sb.grid(row=0, column=1, sticky="ns")
+        self.fm_tree.configure(yscrollcommand=sb.set)
+        self.fm_tree.bind("<Double-1>", self.fm_open)
+        self.fm_tree.bind("<Button-3>" if sys.platform != "darwin" else "<Button-2>", self.fm_menu)
+        self.fm_tree.bind("<Delete>", lambda _e: self.fm_delete())
+        acts = ctk.CTkFrame(tab, fg_color="transparent")
+        acts.grid(row=3, column=0, sticky="ew", padx=6, pady=(4, 6))
+        acts.grid_columnconfigure(tuple(range(5)), weight=1, uniform="fm")
+        for i, (txt, cmd, col, hov) in enumerate((
+                (T("⬇️ 下載到電腦"), self.fm_download, "#2563EB", "#1D4ED8"),
+                (T("⬆️ 上傳檔案"), self.fm_upload, "#16A085", "#12876F"),
+                (T("📁 新資料夾"), self.fm_mkdir, C_GRAY_BTN, C_GRAY_HOVER),
+                (T("✏️ 重新命名"), self.fm_rename, C_GRAY_BTN, C_GRAY_HOVER),
+                (T("🗑️ 刪除"), self.fm_delete, "#DC2626", "#B91C1C"))):
+            ctk.CTkButton(acts, text=txt, height=34, fg_color=col, hover_color=hov, command=cmd).grid(
+                row=0, column=i, padx=3, sticky="ew")
+        self.fm_status = ctk.CTkLabel(tab, text=T("💡 雙擊資料夾進入；雙擊檔案會下載並打開；也可以把電腦的檔案直接拖進來上傳"),
+                                      text_color=C_MUTED, anchor="w")
+        self.fm_status.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
+        self.apply_listbox_theme()
+        self.after(100, self.fm_refresh)
+
+    def _fm_ready(self):
+        if self.dev_mode not in ("adb", "recovery"):
+            self.fm_status.configure(text=T("⚠️ 手機要開機進系統（或在 Recovery）才能管理檔案"))
+            return False
+        return True
+
+    @staticmethod
+    def _fm_join(base, name):
+        return (base.rstrip("/") + "/" + name) if base != "/" else "/" + name
+
+    def fm_go(self, path):
+        self.fm_path.set(path)
+        self.fm_refresh()
+
+    def fm_up(self):
+        p = self.fm_path.get().rstrip("/")
+        self.fm_go(p.rsplit("/", 1)[0] or "/")
+
+    def fm_refresh(self):
+        if not self._fm_ready():
+            return
+        path = self.fm_path.get().strip() or "/sdcard"
+        self.settings["fm_path"] = path
+
+        def task():
+            r = self.run_capture(self.adb("shell", "ls -lA " + shlex.quote(path.rstrip("/") + "/")), timeout=30)
+            items, errs = parse_ls_la((r.stdout or "") + "\n" + (r.stderr or ""))
+            self.ui(lambda: self._fm_fill(path, items, errs))
+        threading.Thread(target=task, daemon=True).start()
+
+    def _fm_fill(self, path, items, errs):
+        self.fm_tree.delete(*self.fm_tree.get_children())
+        self.fm_items = {}
+        items.sort(key=lambda x: (x["kind"] != "dir", x["name"].lower()))
+        for it in items:
+            icon = "📁 " if it["kind"] == "dir" else ("🔗 " if it["kind"] == "link" else "📄 ")
+            size = "" if it["kind"] != "file" else human_size(it["size"])
+            iid = self.fm_tree.insert("", "end", text=icon + it["name"], values=(size, it["date"]))
+            self.fm_items[iid] = it
+        msg = T("📂 {p}：{n} 個項目", p=path, n=len(items))
+        if errs and not items:
+            msg = T("⚠️ 讀不到這個資料夾：{e}", e=errs[0])
+        self.fm_status.configure(text=msg)
+
+    def _fm_selected(self):
+        return [self.fm_items[i] for i in self.fm_tree.selection() if i in self.fm_items]
+
+    def fm_open(self, _e=None):
+        sel = self._fm_selected()
+        if not sel:
+            return
+        it = sel[0]
+        path = self._fm_join(self.fm_path.get(), it["name"])
+        if it["kind"] in ("dir", "link"):
+            self.fm_go(path)
+            return
+        dest = os.path.join(get_exe_dir(), "phone_files")
+        os.makedirs(dest, exist_ok=True)
+        self._fm_pull([path], dest, open_after=os.path.join(dest, it["name"]))
+
+    def fm_download(self):
+        sel = self._fm_selected()
+        if not sel:
+            messagebox.showinfo(T("下載到電腦"), T("請先在清單選擇要下載的檔案或資料夾（可以按住 Ctrl 多選）。"))
+            return
+        dest = filedialog.askdirectory(title=T("存到電腦的哪個資料夾？"), initialdir=self.last_dir("fm_dl"))
+        if not dest:
+            return
+        try:
+            self.remember_dir("fm_dl", os.path.join(dest, "x"))
+        except Exception:
+            log_exc(logging.DEBUG)
+        self._fm_pull([self._fm_join(self.fm_path.get(), it["name"]) for it in sel], dest)
+
+    def _fm_pull(self, remotes, dest, open_after=None):
+        if not self._fm_ready():
+            return
+
+        def task():
+            try:
+                with self.busy():
+                    for r in remotes:
+                        self.tlog(T("⬇️ 下載 {p}", p=r))
+                        rc, _ = self.run_stream(self.adb("pull", r, dest))
+                        if rc != 0:
+                            self.tlog(T("❌ 下載失敗：{p}", p=r))
+                            return
+                    self.tlog(T("✅ 已下載到：{d}", d=dest))
+                if open_after and os.path.exists(open_after):
+                    open_path(open_after)
+                elif not open_after:
+                    open_path(dest)
+            except Exception as e:
+                log_exc()
+                self.tlog(T("❌ 下載發生錯誤：{e}", e=e))
+        threading.Thread(target=task, daemon=True).start()
+
+    def fm_upload(self, files=None):
+        if not self._fm_ready():
+            return
+        files = files or list(filedialog.askopenfilenames(title=T("選擇要上傳到手機的檔案"), initialdir=self.last_dir("fm_up")))
+        if not files:
+            return
+        try:
+            self.remember_dir("fm_up", files[0])
+        except Exception:
+            log_exc(logging.DEBUG)
+        target = self.fm_path.get().rstrip("/") + "/"
+
+        def task():
+            try:
+                with self.busy():
+                    for f in files:
+                        self.tlog(T("⬆️ 上傳 {f} → {t}", f=os.path.basename(f), t=target))
+                        rc, _ = self.run_stream(self.adb("push", f, target))
+                        if rc != 0:
+                            self.tlog(T("❌ 上傳失敗：{f}", f=f))
+                            break
+                    else:
+                        self.tlog(T("✅ 上傳完成（{n} 個）", n=len(files)))
+            except Exception as e:
+                log_exc()
+                self.tlog(T("❌ 上傳發生錯誤：{e}", e=e))
+            self.ui(self.fm_refresh)
+        threading.Thread(target=task, daemon=True).start()
+
+    def _fm_shell(self, cmd, done_msg):
+        def task():
+            r = self.run_capture(self.adb("shell", cmd), timeout=60)
+            err = ((r.stderr or "") + (r.stdout or "")).strip()
+            if r.returncode != 0 or err:
+                self.tlog(T("❌ 失敗：{e}", e=err or r.returncode))
+            else:
+                self.tlog(done_msg)
+            self.ui(self.fm_refresh)
+        threading.Thread(target=task, daemon=True).start()
+
+    def fm_mkdir(self):
+        if not self._fm_ready():
+            return
+        name = ctk.CTkInputDialog(title=T("新資料夾"), text=T("資料夾名稱：")).get_input()
+        if not name or "/" in name:
+            return
+        p = self._fm_join(self.fm_path.get(), name.strip())
+        self._fm_shell("mkdir -p " + shlex.quote(p), T("📁 已建立：{p}", p=p))
+
+    def fm_rename(self):
+        sel = self._fm_selected()
+        if len(sel) != 1 or not self._fm_ready():
+            messagebox.showinfo(T("重新命名"), T("請選擇一個要重新命名的項目。"))
+            return
+        old = sel[0]["name"]
+        dlg = ctk.CTkInputDialog(title=T("重新命名"), text=T("新名稱（原本：{n}）：", n=old))
+        new = (dlg.get_input() or "").strip()
+        if not new or new == old or "/" in new:
+            return
+        base = self.fm_path.get()
+        self._fm_shell("mv " + shlex.quote(self._fm_join(base, old)) + " " + shlex.quote(self._fm_join(base, new)),
+                       T("✏️ 已重新命名：{a} → {b}", a=old, b=new))
+
+    def fm_delete(self):
+        sel = self._fm_selected()
+        if not sel or not self._fm_ready():
+            return
+        names = "\n".join("• " + it["name"] for it in sel[:12]) + ("\n…" if len(sel) > 12 else "")
+        if not messagebox.askyesno(T("刪除"), T("確定要從手機刪除這 {n} 個項目嗎？資料夾會連同裡面的檔案一起刪除，刪了救不回來。\n\n{l}",
+                                                n=len(sel), l=names), icon="warning"):
+            return
+        base = self.fm_path.get()
+        cmd = "rm -rf " + " ".join(shlex.quote(self._fm_join(base, it["name"])) for it in sel)
+        self._fm_shell(cmd, T("🗑️ 已刪除 {n} 個項目", n=len(sel)))
+
+    def fm_menu(self, event):
+        row = self.fm_tree.identify_row(event.y)
+        if row and row not in self.fm_tree.selection():
+            self.fm_tree.selection_set(row)
+        one = len(self.fm_tree.selection()) == 1
+        some = bool(self.fm_tree.selection())
+        self._popup(event, [
+            (T("開啟"), self.fm_open, one),
+            (T("⬇️ 下載到電腦"), self.fm_download, some),
+            (T("⬆️ 上傳檔案"), self.fm_upload, True),
+            None,
+            (T("📁 新資料夾"), self.fm_mkdir, True),
+            (T("✏️ 重新命名"), self.fm_rename, one),
+            (T("🗑️ 刪除"), self.fm_delete, some),
+            None,
+            (T("複製路徑"), lambda: (self.clipboard_clear(), self.clipboard_append(
+                "\n".join(self._fm_join(self.fm_path.get(), it["name"]) for it in self._fm_selected()))), some),
+            (T("🔄 重新整理"), self.fm_refresh, True),
+        ])
+
+    # ------------------------------------------------------------------ 🖥️ 螢幕投影與控制（scrcpy）
+    SCRCPY_MODES = (
+        ("一般：看畫面＋用滑鼠鍵盤操作", []),
+        ("只看不操作", ["--no-control"]),
+        ("關掉手機螢幕操作（省電、手機螢幕壞掉時）", ["--turn-screen-off", "--stay-awake"]),
+        ("錄影存檔（同時顯示畫面）", None),
+    )
+
+    def find_scrcpy(self):
+        folder = os.path.join(get_exe_dir(), "scrcpy")
+        if IS_WIN and os.path.isdir(folder):
+            for dirpath, _d, files in os.walk(folder):
+                if "scrcpy.exe" in files:
+                    return os.path.join(dirpath, "scrcpy.exe")
+        return shutil.which("scrcpy")
+
+    def start_scrcpy(self):
+        if not self.require_mode(("adb",), T("螢幕投影")):
+            return
+        exe = self.find_scrcpy()
+        if not exe:
+            if not IS_WIN:
+                messagebox.showinfo(T("螢幕投影"), T("請先安裝 scrcpy（例如 sudo apt install scrcpy 或 brew install scrcpy），再按一次。"))
+                return
+            if not messagebox.askyesno(T("螢幕投影"), T("第一次使用要下載 scrcpy（開源投影工具，約 10 MB，從 GitHub 官方 Releases 下載）。要下載嗎？")):
+                return
+            threading.Thread(target=self._download_scrcpy, daemon=True).start()
+            return
+        idx = self._ask_choice(T("螢幕投影"), T("要用哪一種方式？"), [(T(n), "") for n, _a in self.SCRCPY_MODES])
+        if idx is None:
+            return
+        extra = self.SCRCPY_MODES[idx][1]
+        if extra is None:
+            out = filedialog.asksaveasfilename(title=T("錄影存到哪裡？"), defaultextension=".mp4",
+                                               initialfile=f"screen_{timestamp()}.mp4", filetypes=[("MP4", "*.mp4")])
+            if not out:
+                return
+            extra = ["--record", out]
+        args = [exe, "--window-title", T("手機畫面 - 刷機小幫手")] + extra
+        if self.dev_serial:
+            args[1:1] = ["-s", self.dev_serial]
+        env = self._clean_env()
+        adb = self.get_tool_cmd("adb")
+        if os.path.isfile(adb):
+            env["ADB"] = adb  # 跟本程式用同一個 adb，避免兩個版本互相搶連線
+        try:
+            proc = subprocess.Popen(args, cwd=os.path.dirname(exe) or None, env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                    **self.popen_kwargs())
+        except Exception as e:
+            log_exc()
+            self.log(T("❌ 無法啟動 scrcpy：{e}", e=e))
+            return
+        self.log(T("🖥️ 已開啟手機畫面視窗（關掉視窗就結束）"))
+
+        def watch():
+            out = proc.communicate()[0] or ""
+            if proc.returncode not in (0, None):
+                tail = "\n".join(out.strip().splitlines()[-6:])
+                self.tlog(T("❌ scrcpy 結束（返回碼 {rc}）：\n{t}", rc=proc.returncode, t=tail))
+        threading.Thread(target=watch, daemon=True).start()
+
+    def _download_scrcpy(self):
+        try:
+            with self.busy():
+                req = urllib.request.Request("https://api.github.com/repos/Genymobile/scrcpy/releases/latest",
+                                             headers={"Accept": "application/vnd.github+json", "User-Agent": "FlasherTool"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.load(resp)
+                asset = next((a for a in data.get("assets", [])
+                              if a["name"].startswith("scrcpy-win64-") and a["name"].endswith(".zip")), None)
+                if not asset:
+                    self.tlog(T("❌ 找不到 Windows 版 scrcpy，請到 {u} 手動下載。", u=data.get("html_url", "GitHub")))
+                    return
+                folder = os.path.join(get_exe_dir(), "scrcpy")
+                os.makedirs(folder, exist_ok=True)
+                zpath = os.path.join(folder, asset["name"])
+                self.tlog(T("🌐 下載 {n}（{s:.1f} MB）", n=asset["name"], s=asset.get("size", 0) / 1048576))
+                urllib.request.urlretrieve(asset["browser_download_url"], zpath,
+                                           reporthook=self._make_reporthook(T("下載 scrcpy")))
+                expected = (asset.get("digest") or "").removeprefix("sha256:").lower()
+                if expected and file_sha256(zpath) != expected:
+                    os.remove(zpath)
+                    self.tlog(T("❌ SHA-256 校驗不符，檔案可能損毀，已刪除，請重新下載"))
+                    return
+                with zipfile.ZipFile(zpath) as z:
+                    real = os.path.realpath(folder)
+                    for it in z.infolist():
+                        t = os.path.realpath(os.path.join(folder, it.filename))
+                        if t.startswith(real + os.sep):
+                            z.extract(it, folder)
+                os.remove(zpath)
+                self.tprogress(100, T("✅ 下載完成"))
+                self.tlog(T("✅ scrcpy 已安裝：{d}", d=folder))
+            self.ui(self.start_scrcpy)
+        except Exception as e:
+            log_exc()
+            self.tlog(T("❌ 下載 scrcpy 失敗：{e}", e=e))
 
     def easy_rom_to_recovery(self):
         """刷 ROM 的 ②：重啟到 Recovery 並說明怎麼進 Sideload 畫面"""
@@ -4785,11 +5414,20 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 text = f"{self.info_titles[key]} {text}"
             lbl.configure(text=text)
         self.auto_root_partition()
-        slot = info.get("slot")
-        self.slot_title.configure(
-            text=T("🔀 槽位管理（需 Fastboot 模式）") + (T("　目前：{s} 槽", s=slot.upper()) if slot else "")
-        )
+        self._slot_now = info.get("slot")
+        self.update_slot_title()
         self.update_rom_hint()
+
+    def update_slot_title(self):
+        """裝置工具的槽位標題；那一頁還沒建立就等建立時再更新"""
+        if not self.__dict__.get("_built_tools"):
+            return
+        slot = getattr(self, "_slot_now", None)
+        try:
+            self.slot_title.configure(
+                text=T("🔀 槽位管理（需 Fastboot 模式）") + (T("　目前：{s} 槽", s=slot.upper()) if slot else ""))
+        except Exception:
+            log_exc()
 
     def refresh_device_info(self):
         mode, serial = self.dev_mode, self.dev_serial
@@ -11540,7 +12178,110 @@ EN = {
     '完整刷機、裝置工具、App 管理': 'Full flashing, device tools, app manager',
     '📦 整包換系統：原本的 Root 會消失，有些 ROM 要清資料；要連 Root 一起刷用「⚡ 刷機」的一鍵流程。': '📦 Replace the whole system: existing root is lost and some ROMs need a data wipe. To flash root too, use the one-click flow on ⚡ Flash.',
     '🔓 取得 Root：手機系統和資料都不變，只修補並刷入 boot。要換系統請選「📦 我要刷 ROM」。': '🔓 Get root: the system and data stay; only boot is patched and flashed. To change the system, pick "📦 I want to flash a ROM".',
-    '有「線刷包」（小米 .tgz、Pixel 原廠映像 .zip）？在 Fastboot 直接刷，不用進 Recovery：': 'Have a fastboot ROM (Xiaomi .tgz, Pixel factory .zip)? Flash it in Fastboot, no Recovery needed:',
+    '線刷包（小米 .tgz、Pixel 原廠映像）：在 Fastboot 直接刷，不用進 Recovery': 'Fastboot ROM (Xiaomi .tgz, Pixel factory image): flash in Fastboot, no Recovery needed',
+    '📂 {p}：{n} 個項目': '📂 {p}: {n} items',
+    '📁 檔案': '📁 Files',
+    '在電腦上看手機畫面，用滑鼠鍵盤操作（scrcpy，第一次使用會自動下載）': 'Show and control the phone screen on the PC (scrcpy, downloaded automatically the first time)',
+    '⚠️ 讀不到這個資料夾：{e}': '⚠️ Cannot read this folder: {e}',
+    '📁 已建立：{p}': '📁 Created: {p}',
+    '✏️ 已重新命名：{a} → {b}': '✏️ Renamed: {a} → {b}',
+    '🗑️ 已刪除 {n} 個項目': '🗑️ Deleted {n} items',
+    '螢幕投影': 'Screen mirroring',
+    '要用哪一種方式？': 'Which mode?',
+    '🖥️ 已開啟手機畫面視窗（關掉視窗就結束）': '🖥️ Phone screen window opened (close it to stop)',
+    '🖥️ 投影': '🖥️ Mirror',
+    '用 Fastboot 刷 payload.bin': 'Flash payload.bin with Fastboot',
+    '名稱': 'Name',
+    '大小': 'Size',
+    '修改時間': 'Modified',
+    '💡 雙擊資料夾進入；雙擊檔案會下載並打開；也可以把電腦的檔案直接拖進來上傳': '💡 Double-click a folder to open it; double-click a file to download and open it; drag files from the PC here to upload',
+    '下載到電腦': 'Download to PC',
+    '請先在清單選擇要下載的檔案或資料夾（可以按住 Ctrl 多選）。': 'Select the files or folders to download first (hold Ctrl to select several).',
+    '存到電腦的哪個資料夾？': 'Save to which folder on the PC?',
+    '重新命名': 'Rename',
+    '請選擇一個要重新命名的項目。': 'Select one item to rename.',
+    '新名稱（原本：{n}）：': 'New name (was: {n}):',
+    '刪除': 'Delete',
+    '確定要從手機刪除這 {n} 個項目嗎？資料夾會連同裡面的檔案一起刪除，刪了救不回來。\n\n{l}': 'Delete these {n} items from the phone? Folders are deleted with everything inside, and this cannot be undone.\n\n{l}',
+    '手機畫面 - 刷機小幫手': 'Phone screen - FlasherTool',
+    '要刷入目前選的 ROM 嗎？\n{f}\n\n選「否」可以改選其他檔案。': 'Flash the currently selected ROM?\n{f}\n\nChoose "No" to pick another file.',
+    '選擇完整 ROM（含 payload.bin）': 'Choose a full ROM (with payload.bin)',
+    '\n📦 讀取 payload：{f}': '\n📦 Reading payload: {f}',
+    '要保留手機資料嗎？\n\n是：保留資料（同一個 ROM 升級）\n否：清除全部資料（換成不同 ROM、降級或救磚時建議）\n取消：先不要刷': "Keep the phone's data?\n\nYes: keep data (upgrading the same ROM)\nNo: wipe all data (recommended for a different ROM, downgrade or unbricking)\nCancel: don't flash now",
+    '會先在電腦解出所有分割區（需要約 {s:.1f} GB 空間），再讓手機進 fastbootd 逐一刷入。過程中不要拔線。確定要開始嗎？': 'All partitions are extracted on the PC first (about {s:.1f} GB of space), then the phone enters fastbootd and each one is flashed. Do not unplug during flashing. Start now?',
+    '✅ 全部 {n} 個分割區已解出：{d}': '✅ All {n} partitions extracted: {d}',
+    '✅ 刷入完成': '✅ Flashing finished',
+    '🎉 完整 ROM 刷入完成，手機正在重新開機。第一次開機比較久（5～10 分鐘）是正常的。\n💡 解出的鏡像在 {d}，確認開機正常後可以刪除。': '🎉 Full ROM flashed; the phone is rebooting. The first boot can take 5–10 minutes.\n💡 The extracted images are in {d}; delete them once the phone boots fine.',
+    '❌ 刷入發生錯誤：{e}': '❌ Flashing error: {e}',
+    '⬇️ 下載到電腦': '⬇️ Download to PC',
+    '⬆️ 上傳檔案': '⬆️ Upload files',
+    '📁 新資料夾': '📁 New folder',
+    '✏️ 重新命名': '✏️ Rename',
+    '🗑️ 刪除': '🗑️ Delete',
+    '⚠️ 手機要開機進系統（或在 Recovery）才能管理檔案': '⚠️ The phone must be booted into the system (or Recovery) to manage files',
+    '❌ 失敗：{e}': '❌ Failed: {e}',
+    '開啟': 'Open',
+    '複製路徑': 'Copy path',
+    '請先安裝 scrcpy（例如 sudo apt install scrcpy 或 brew install scrcpy），再按一次。': 'Install scrcpy first (e.g. sudo apt install scrcpy or brew install scrcpy), then press again.',
+    '第一次使用要下載 scrcpy（開源投影工具，約 10 MB，從 GitHub 官方 Releases 下載）。要下載嗎？': 'The first use needs scrcpy (open-source mirroring tool, about 10 MB, from the official GitHub Releases). Download it now?',
+    '錄影存到哪裡？': 'Save the recording where?',
+    '❌ 無法啟動 scrcpy：{e}': '❌ Cannot start scrcpy: {e}',
+    '❌ scrcpy 結束（返回碼 {rc}）：\n{t}': '❌ scrcpy exited (code {rc}):\n{t}',
+    '🌐 下載 {n}（{s:.1f} MB）': '🌐 Downloading {n} ({s:.1f} MB)',
+    '✅ scrcpy 已安裝：{d}': '✅ scrcpy installed: {d}',
+    '❌ 下載 scrcpy 失敗：{e}': '❌ scrcpy download failed: {e}',
+    '只有 payload.bin 的完整 ROM（一加等），Recovery 刷不了時：在 fastbootd 直接刷': 'Full ROM with only payload.bin (OnePlus etc.) that Recovery cannot flash: flash it in fastbootd',
+    '📦 Fastboot 刷 payload': '📦 Fastboot payload',
+    '🛡️ 防回滾版本：手機 {d}／線刷包 {r}': '🛡️ Anti-rollback version: phone {d} / ROM {r}',
+    '❌ payload 裡沒有分割區': '❌ No partitions in the payload',
+    '這是「增量更新包」（只有差異），不能整包刷入。\n請下載「完整 ROM」（通常檔案比較大，名稱有 full）。': 'This is an incremental update (differences only) and cannot be flashed as a whole.\nDownload the full ROM (usually larger, often with "full" in its name).',
+    '❌ 增量更新包不能用 Fastboot 整包刷入': '❌ Incremental updates cannot be flashed with Fastboot',
+    '❌ 這個 payload 用到目前不支援的格式：{k}': '❌ This payload uses an unsupported format: {k}',
+    '這個 ROM 是給「{a}」用的，但手機是「{b}」。\n刷錯機型很可能變磚，已停止。': 'This ROM is for "{a}", but the phone is "{b}".\nFlashing the wrong model can brick it, so flashing was stopped.',
+    '❌ 機型不符（ROM {a}／手機 {b}），已停止': '❌ Model mismatch (ROM {a} / phone {b}); stopped',
+    '⏹ 已取消': '⏹ Cancelled',
+    '刷入前確認': 'Confirm before flashing',
+    '📤 解出 {p}（{s:.0f} MB）': '📤 Extracting {p} ({s:.0f} MB)',
+    '🔄 這支手機使用動態分割區，切換到 fastbootd（使用者空間 Fastboot）...': '🔄 This phone uses dynamic partitions; switching to fastbootd (userspace Fastboot)...',
+    '刷入 {p}（{i}/{n}）': 'Flashing {p} ({i}/{n})',
+    '🔄 有 {n} 個分割區在 fastbootd 刷不進去，改回 Bootloader 再試：{p}': '🔄 {n} partitions could not be flashed in fastbootd; retrying in the bootloader: {p}',
+    '⏳ 等待手機回到 Bootloader...': '⏳ Waiting for the phone to return to the bootloader...',
+    '❌ 這些分割區刷入失敗：{p}\n   手機還在 Fastboot，先不要重開機。可以再刷一次，或改用 Recovery 的 Sideload。': "❌ These partitions failed to flash: {p}\n   The phone is still in Fastboot; don't reboot yet. Flash again, or use Recovery sideload instead.",
+    '🧹 清除資料（fastboot -w）...': '🧹 Wiping data (fastboot -w)...',
+    '✅ 已下載到：{d}': '✅ Downloaded to: {d}',
+    '❌ 下載發生錯誤：{e}': '❌ Download error: {e}',
+    '選擇要上傳到手機的檔案': 'Choose files to upload to the phone',
+    '❌ 上傳發生錯誤：{e}': '❌ Upload error: {e}',
+    '新資料夾': 'New folder',
+    '資料夾名稱：': 'Folder name:',
+    '❌ 找不到 Windows 版 scrcpy，請到 {u} 手動下載。': '❌ No Windows scrcpy found; download it manually from {u}.',
+    '防回滾保護': 'Anti-rollback protection',
+    '這個線刷包的防回滾版本（{r}）比手機目前的（{d}）舊。\n\n小米手機刷入防回滾版本較舊的 ROM 會直接變磚、只能送修，已停止。\n請改用防回滾版本 ≥ {d} 的 ROM（通常是比較新的版本）。': "This ROM's anti-rollback version ({r}) is older than the phone's ({d}).\n\nFlashing it on a Xiaomi phone hard-bricks the device (service center repair only), so flashing was stopped.\nUse a ROM with anti-rollback version ≥ {d} (usually a newer release).",
+    '❌ 防回滾版本較舊（手機 {d}／線刷包 {r}），已停止，避免變磚': '❌ Older anti-rollback version (phone {d} / ROM {r}); stopped to avoid a brick',
+    '❌ 磁碟空間不足：需要 {n:.1f} GB，剩 {r:.1f} GB': '❌ Not enough disk space: {n:.1f} GB needed, {r:.1f} GB left',
+    '解出分割區': 'Extracting partitions',
+    '⏳ 等待手機進入 fastbootd...': '⏳ Waiting for the phone to enter fastbootd...',
+    '❌ 手機沒有進入 fastbootd，已停止。': '❌ The phone did not enter fastbootd; stopped.',
+    '⬇️ 下載 {p}': '⬇️ Downloading {p}',
+    '⬆️ 上傳 {f} → {t}': '⬆️ Uploading {f} → {t}',
+    '✅ 上傳完成（{n} 個）': '✅ Upload finished ({n} files)',
+    '下載 scrcpy': 'Downloading scrcpy',
+    '❌ 下載失敗：{p}': '❌ Download failed: {p}',
+    '❌ 上傳失敗：{f}': '❌ Upload failed: {f}',
+    '即將用 Fastboot 刷入完整 ROM：\n檔案：{f}\n分割區：{n} 個，共 {s:.1f} GB\n資料：{d}': 'About to flash the full ROM with Fastboot:\nFile: {f}\nPartitions: {n}, {s:.1f} GB total\nData: {d}',
+    '\n機型：{m}': '\nModel: {m}',
+    '\n⚠ 這個檔案沒有寫適用機型，請自己確認 ROM 是給這支手機的': "\n⚠ This file doesn't name its target model; make sure the ROM is for this phone",
+    '保留': 'keep',
+    '⚠ 清除全部資料': '⚠ wipe all data',
+    '📱 內部儲存': '📱 Internal storage',
+    '⬇️ Download': '⬇️ Download',
+    '📷 DCIM': '📷 DCIM',
+    '🖼 Pictures': '🖼 Pictures',
+    '🧪 /data/local/tmp': '🧪 /data/local/tmp',
+    '一般：看畫面＋用滑鼠鍵盤操作': 'Normal: view and control with mouse and keyboard',
+    '只看不操作': 'View only',
+    '關掉手機螢幕操作（省電、手機螢幕壞掉時）': 'Phone screen off (saves power, broken screens)',
+    '錄影存檔（同時顯示畫面）': 'Record to a file (while showing the screen)',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",

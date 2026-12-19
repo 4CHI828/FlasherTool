@@ -15,7 +15,7 @@
 - **🔓 我要 Root（系統不變）**：① 連接手機 → ② 取出 boot 並推到手機 → ③ 刷入修補檔。只修補 boot，手機系統和資料都不變。
 - **📦 我要刷 ROM（換系統）**：① 連接手機 → ② 選 ROM、重啟到 Recovery → ③ Sideload 刷入 ROM。整包換系統，原本的 Root 會消失。
 
-還有：**🧰 刷入線刷包**（小米 .tgz、Pixel 原廠映像，自動比對機型、絕不上鎖 Bootloader）、**🛡️ 備份基頻／IMEI**、**🔁 系統更新後重新 Root**。
+還有：**🧰 刷入線刷包**（小米 .tgz、Pixel 原廠映像，自動比對機型與防回滾版本、絕不上鎖 Bootloader）、**📦 Fastboot 刷 payload.bin**、**📁 檔案管理**、**🖥️ 螢幕投影（scrcpy）**、**🛡️ 備份基頻／IMEI**、**🔁 系統更新後重新 Root**。
 
 Root 模式中，Root 分割區會自動選 boot 或 init_boot；按 ② 後手機會自動打開 Magisk／KernelSU／APatch，修補好就自動拉回並問你要不要刷入。藍色＝安全、紅色＝會寫入手機、橘色＝救援；進階功能都在其他分頁。
 
