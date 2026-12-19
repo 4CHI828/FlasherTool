@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.45"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.46"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -1102,8 +1102,7 @@ def ms_date(ms):
 
 # 預設開啟畫面用「佔螢幕的比例」表示，任何解析度／縮放比例的螢幕都照同樣比例開啟。
 # 基準：4096×2160 螢幕上的 1330×1648 視窗（約寬 32%、高 76%），日誌區佔視窗高度約 34%（942 中的 317）
-DEFAULT_RATIO = (1330 / 4096, 1648 / 2160)
-DEFAULT_LOG_RATIO = 317 / 942
+DEFAULT_LOG_RATIO = 0.125  # 日誌區預設約佔視窗高度 1/8，新手首頁才放得下不用捲動
 LOW_BATTERY = 30  # 電量低於這個 % 時，刷機前先警告
 
 
@@ -1334,6 +1333,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.title(f"{APP_TITLE}  v{APP_VERSION}")
         self.set_window_icon()
         self.fit_to_screen()
+        self._install_context_menus()
         self._res_job = None
         self.bind("<Configure>", self._on_root_configure, add="+")
         self.bind("<F5>", lambda e: self.refresh_device_info(), add="+")
@@ -1541,6 +1541,89 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         sh = int(self.winfo_screenheight() / scale)
         return sw, sh, scale
 
+    def _install_context_menus(self):
+        """所有輸入框（命令列、路徑欄…）與日誌都可以按右鍵：剪下／複製／貼上／全選"""
+        btns = ("<Button-3>", "<Button-2>") if sys.platform == "darwin" else ("<Button-3>",)
+        for b in btns:
+            self.bind_class("Entry", b, self._entry_context_menu, add="+")
+            self.bind_class("Text", b, self._text_context_menu, add="+")
+
+    def _popup(self, event, items):
+        menu = tk.Menu(self, tearoff=0, font=self.menu_font(), activeborderwidth=6)
+        for item in items:
+            if item is None:
+                menu.add_separator()
+            else:
+                label, cmd, ok = item
+                menu.add_command(label=label, command=cmd, state="normal" if ok else "disabled")
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _clipboard_text(self):
+        try:
+            return self.clipboard_get()
+        except Exception:
+            return ""
+
+    def _entry_context_menu(self, event):
+        w = event.widget
+        try:
+            w.focus_set()
+            sel = bool(w.selection_present())
+            editable = str(w.cget("state")) == "normal"
+        except Exception:
+            return
+
+        def select_all():
+            w.select_range(0, "end")
+            w.icursor("end")
+
+        def clear():
+            w.delete(0, "end")
+        self._popup(event, [
+            (T("✂ 剪下"), lambda: w.event_generate("<<Cut>>"), sel and editable),
+            (T("📋 複製"), lambda: w.event_generate("<<Copy>>"), sel),
+            (T("📥 貼上"), lambda: w.event_generate("<<Paste>>"), editable and bool(self._clipboard_text())),
+            None,
+            (T("全選"), select_all, True),
+            (T("清除"), clear, editable),
+        ])
+        return "break"
+
+    def _text_context_menu(self, event):
+        w = event.widget
+        try:
+            sel = bool(w.tag_ranges("sel"))
+        except Exception:
+            return
+
+        def copy_all():
+            self.clipboard_clear()
+            self.clipboard_append(w.get("1.0", "end-1c"))
+
+        def select_all():
+            w.tag_add("sel", "1.0", "end-1c")
+
+        def to_cmd():
+            try:
+                txt = w.get("sel.first", "sel.last").strip().splitlines()[0]
+                self.cmd_entry.delete(0, "end")
+                self.cmd_entry.insert(0, txt)
+                self.cmd_entry.focus_set()
+            except Exception:
+                log_exc(logging.DEBUG)
+        items = [
+            (T("📋 複製"), lambda: w.event_generate("<<Copy>>"), sel),
+            (T("全選"), select_all, True),
+            (T("複製全部"), copy_all, True),
+        ]
+        if hasattr(self, "cmd_entry"):
+            items.append((T("放到命令列"), to_cmd, sel))
+        self._popup(event, items)
+        return "break"
+
     def fit_to_screen(self):
         """依螢幕解析度與縮放比例決定視窗大小，保證不超出螢幕"""
         sw, sh, scale = self.screen_area()
@@ -1548,6 +1631,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         avail_h = max(400, sh - 90)  # 預留工作列與標題列
         self.compact = avail_h < 800  # 筆電小螢幕：縮小日誌區與分頁預設高度
         w, h = self.default_size()  # 預設視窗大小（寬 x 高，螢幕放不下會自動縮小）
+        if self.settings.get("layout_v", 0) < 2:  # v1.3.46 新的預設大小：舊版存的視窗大小與日誌高度只重設一次
+            for k in ("geometry", "geo_screen", "pos", "log_height", "maximized"):
+                self.settings.pop(k, None)
+            self.settings["layout_v"] = 2
         m = re.match(r"^(\d+)x(\d+)$", str(self.settings.get("geometry") or ""))
         self._screen_changed = False
         if m:  # 上次關閉時的大小：照原樣還原，只要不超過整個螢幕就好（不再套用預設值那種保守的上限）
@@ -1578,7 +1665,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         if self.settings.get("maximized"):
             self.after(100, self.maximize)
 
-    RES_PRESETS = [(920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
+    RES_PRESETS = [(850, 1040), (920, 1100), (1280, 900), (1280, 800), (1100, 760), (960, 640)]
 
     def set_window_size(self, w, h):
         """一鍵調整視窗大小：超出螢幕就縮小，並置中"""
@@ -1603,8 +1690,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
     def default_size(self):
         """依目前螢幕大小算出預設視窗（geometry() 單位），太小的螢幕至少 760×560，也不超出螢幕"""
         sw, sh, _scale = self.screen_area()
-        w = min(max(760, round(sw * DEFAULT_RATIO[0])), max(480, sw - 24))
-        h = min(max(560, round(sh * DEFAULT_RATIO[1])), max(400, sh - 60))
+        w = min(850, max(480, sw - 24))  # 寬 850：新手首頁三欄剛好，命令列也完整
+        h = min(max(560, 1040), max(400, sh - 60))  # 高：最多 1040，螢幕不夠就貼齊可用高度
         return w, h
 
     @staticmethod
@@ -4187,10 +4274,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         def card(parent, col, color, hover, title, desc, cmd, tip=None):
             f = ctk.CTkFrame(parent)
             f.grid(row=1, column=col, padx=6, pady=4, sticky="nsew")
-            b = ctk.CTkButton(f, text=title, command=cmd, height=64, font=big, fg_color=color, hover_color=hover)
-            b.pack(fill="x", padx=10, pady=(10, 4))
-            ctk.CTkLabel(f, text=desc, justify="left", anchor="w", wraplength=230, text_color=C_MUTED).pack(
-                fill="x", padx=12, pady=(0, 10))
+            b = ctk.CTkButton(f, text=title, command=cmd, height=50, font=big, fg_color=color, hover_color=hover)
+            b.pack(fill="x", padx=8, pady=(8, 2))
+            ctk.CTkLabel(f, text=desc, justify="left", anchor="w", wraplength=220, text_color=C_MUTED).pack(
+                fill="x", padx=10, pady=(0, 6))
             if tip:
                 Tooltip(b, tip)
             return b
@@ -4235,28 +4322,27 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         fr = ctk.CTkFrame(mf)
         fr.grid(row=2, column=0, columnspan=3, padx=6, pady=(8, 4), sticky="ew")
         fr.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(fr, text=T("手上的是「線刷包」（小米 .tgz、Pixel 原廠映像 .zip，裡面有 flash_all）？不用進 Recovery，在 Fastboot 直接刷："),
-                     anchor="w", justify="left", wraplength=560).grid(row=0, column=0, padx=12, pady=8, sticky="w")
+        ctk.CTkLabel(fr, text=T("有「線刷包」（小米 .tgz、Pixel 原廠映像 .zip）？在 Fastboot 直接刷，不用進 Recovery："),
+                     anchor="w", justify="left", wraplength=600).grid(row=0, column=0, padx=12, pady=6, sticky="w")
         ctk.CTkButton(fr, text=T("🧰 刷入線刷包"), width=170, height=40, fg_color="#DC2626", hover_color="#B91C1C",
                       font=ctk.CTkFont(size=15, weight="bold"), command=self.flash_fastboot_rom).grid(row=0, column=1, padx=12, pady=8)
 
+        # 底下一排小按鈕：救援、說明、備份、OTA、進階（擠在同一排，視窗不高也不用捲動）
         f = ctk.CTkFrame(top, fg_color="transparent")
-        f.grid(row=5, column=0, columnspan=3, sticky="ew", padx=6, pady=(10, 4))
-        f.grid_columnconfigure((0, 1, 2), weight=1, uniform="x")
-        ctk.CTkButton(f, text=T("🛟 一直重開？救援"), height=44, fg_color="#B45309", hover_color="#92400E",
-                      font=ctk.CTkFont(size=15, weight="bold"), command=self.rescue_boot).grid(row=0, column=0, padx=4, sticky="ew")
-        ctk.CTkButton(f, text=T("❓ 連不上？"), height=44, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
-                      font=ctk.CTkFont(size=15), command=self.show_connect_help).grid(row=0, column=1, padx=4, sticky="ew")
-        ctk.CTkButton(f, text=T("🧰 進階功能（完整刷機、工具、App）"), height=44, fg_color=C_GRAY_BTN,
-                      hover_color=C_GRAY_HOVER, font=ctk.CTkFont(size=15),
-                      command=lambda: self.goto_tab("⚡ 刷機")).grid(row=0, column=2, padx=4, sticky="ew")
-        ctk.CTkButton(f, text=T("🛡️ 備份基頻／IMEI（刷機前建議）"), height=40, fg_color="#0369A1", hover_color="#075985",
-                      font=ctk.CTkFont(size=14), command=self.backup_imei).grid(row=1, column=0, padx=4, pady=(8, 0), sticky="ew")
-        ctk.CTkButton(f, text=T("🔁 系統更新後重新 Root"), height=40, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
-                      font=ctk.CTkFont(size=14), command=self.show_ota_reroot).grid(row=1, column=1, padx=4, pady=(8, 0), sticky="ew")
-        ctk.CTkLabel(top, text=T("顏色說明：藍＝安全（只讀取、不改手機）　紅＝會寫入手機　橘＝救援　灰＝說明或進階"),
-                     font=ctk.CTkFont(size=13), text_color=C_MUTED, anchor="w").grid(
-            row=6, column=0, columnspan=3, padx=12, pady=(8, 4), sticky="w")
+        f.grid(row=5, column=0, columnspan=3, sticky="ew", padx=6, pady=(8, 4))
+        f.grid_columnconfigure(tuple(range(5)), weight=1, uniform="x")
+        small = ctk.CTkFont(size=14)
+        for i, (txt, cmd, col, hov, tip) in enumerate((
+                (T("🛟 一直重開？救援"), self.rescue_boot, "#B45309", "#92400E", T("手機開不了機：刷回原廠 boot")),
+                (T("❓ 連不上？"), self.show_connect_help, C_GRAY_BTN, C_GRAY_HOVER, T("偵測不到手機時的檢查清單")),
+                (T("🛡️ 備份 IMEI"), self.backup_imei, "#0369A1", "#075985",
+                 T("刷機前建議：備份基頻與 IMEI 相關分割區（需 Root 或 Recovery）")),
+                (T("🔁 更新後重新 Root"), self.show_ota_reroot, C_GRAY_BTN, C_GRAY_HOVER, T("系統更新（OTA）後 Root 不見了怎麼辦")),
+                (T("🧰 進階功能"), lambda: self.goto_tab("⚡ 刷機"), C_GRAY_BTN, C_GRAY_HOVER, T("完整刷機、裝置工具、App 管理")))):
+            bt = ctk.CTkButton(f, text=txt, height=38, fg_color=col, hover_color=hov, font=small, command=cmd)
+            bt.grid(row=0, column=i, padx=3, sticky="ew")
+            Tooltip(bt, tip)
+        Tooltip(self._easy_steps[0][0], T("顏色說明：藍＝安全（只讀取、不改手機）　紅＝會寫入手機　橘＝救援　灰＝說明或進階"))
         self._switch_easy_mode(save=False)
         if not self.settings.get("easy_seen"):
             self.after(1200, self.easy_first_run)
@@ -4275,10 +4361,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 (T("連接手機"), T("取得並修補 boot"), T("刷入修補檔"))
         for item, name in zip(self._easy_steps, names):
             item[1] = name
-        self._easy_title.configure(text=T(
-            "📦 刷 ROM：整包換系統（升級、降級或換成其他 ROM），原本的 Root 會消失，有些 ROM 需要清除資料。"
-            "要連 Recovery、Root 一起刷，請用「⚡ 刷機」分頁的一鍵流程。") if rom else T(
-            "🔓 刷 Root：取得 Root 權限，手機系統與資料都不變，只修補並刷入 boot。要換系統請切到「📦 我要刷 ROM」。"))
+        self._easy_title.configure(text=T("📦 整包換系統：原本的 Root 會消失，有些 ROM 要清資料；要連 Root 一起刷用「⚡ 刷機」的一鍵流程。") if rom else T("🔓 取得 Root：手機系統和資料都不變，只修補並刷入 boot。要換系統請選「📦 我要刷 ROM」。"))
         if save:
             self.settings["easy_mode"] = "rom" if rom else "root"
             self.save_settings()
@@ -11441,6 +11524,23 @@ EN = {
     '（腳本沒有寫機型）': '(not specified in the script)',
     '保留資料': 'keep data',
     '⚠ 會清除全部資料': '⚠ wipes all data',
+    '全選': 'Select all',
+    '複製全部': 'Copy all',
+    '✂ 剪下': '✂ Cut',
+    '📥 貼上': '📥 Paste',
+    '清除': 'Clear',
+    '放到命令列': 'Put in command line',
+    '手機開不了機：刷回原廠 boot': "Phone won't boot: flash the stock boot back",
+    '偵測不到手機時的檢查清單': 'Checklist when the phone is not detected',
+    '🛡️ 備份 IMEI': '🛡️ Back up IMEI',
+    '刷機前建議：備份基頻與 IMEI 相關分割區（需 Root 或 Recovery）': 'Recommended before flashing: back up the modem and IMEI partitions (root or Recovery needed)',
+    '🔁 更新後重新 Root': '🔁 Re-root after update',
+    '系統更新（OTA）後 Root 不見了怎麼辦': 'What to do when root is gone after a system update (OTA)',
+    '🧰 進階功能': '🧰 Advanced',
+    '完整刷機、裝置工具、App 管理': 'Full flashing, device tools, app manager',
+    '📦 整包換系統：原本的 Root 會消失，有些 ROM 要清資料；要連 Root 一起刷用「⚡ 刷機」的一鍵流程。': '📦 Replace the whole system: existing root is lost and some ROMs need a data wipe. To flash root too, use the one-click flow on ⚡ Flash.',
+    '🔓 取得 Root：手機系統和資料都不變，只修補並刷入 boot。要換系統請選「📦 我要刷 ROM」。': '🔓 Get root: the system and data stay; only boot is patched and flashed. To change the system, pick "📦 I want to flash a ROM".',
+    '有「線刷包」（小米 .tgz、Pixel 原廠映像 .zip）？在 Fastboot 直接刷，不用進 Recovery：': 'Have a fastboot ROM (Xiaomi .tgz, Pixel factory .zip)? Flash it in Fastboot, no Recovery needed:',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
