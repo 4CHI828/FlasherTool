@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.48"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.49"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -5883,6 +5883,10 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 if buffer:
                     handle_segment("".join(buffer), ch == "\r")
                     buffer.clear()
+                elif ch == "\n":
+                    # \r\n 是一般換行（Windows 版 adb shell 的輸出都是這樣），不是進度列覆寫：
+                    # 不清掉這個旗標的話，下一行會蓋掉上一行，多行輸出只剩最後一行
+                    last_was_cr[0] = False
             else:
                 buffer.append(ch)
         return state
