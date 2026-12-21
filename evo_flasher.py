@@ -25,6 +25,7 @@ import time
 import tkinter as tk
 import urllib.request
 import webbrowser
+import uuid
 import zipfile
 import zlib
 from collections import deque
@@ -4966,8 +4967,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.settings["fm_path"] = path
 
         def task():
-            r = self.run_capture(self.adb("shell", "ls -lA " + shlex.quote(path.rstrip("/") + "/")), timeout=30)
-            items, errs = parse_ls_la((r.stdout or "") + "\n" + (r.stderr or ""))
+            _rc, out = self.adb_shell_script("ls -lA " + shlex.quote(path.rstrip("/") + "/"), timeout=30)
+            items, errs = parse_ls_la(out)
             self.ui(lambda: self._fm_fill(path, items, errs))
         threading.Thread(target=task, daemon=True).start()
 
@@ -5025,8 +5026,39 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                     bad = []
                     for r in remotes:
                         self.tlog(T("⬇️ 下載 {p}", p=r))
-                        rc, _ = self.run_stream(self.adb("pull", r, dest))
-                        local = os.path.join(dest, r.rstrip("/").rsplit("/", 1)[-1])
+                        name = r.rstrip("/").rsplit("/", 1)[-1]
+                        local = os.path.join(dest, name)
+                        if r.isascii():
+                            rc, _ = self.run_stream(self.adb("pull", r, dest))
+                        else:
+                            # 中文等路徑：在手機上暫時改成英文名字（同一個資料夾，瞬間完成），下載完再改回來
+                            parent = r.rstrip("/").rsplit("/", 1)[0] or "/"
+                            tmp_name = ".flasher_dl_" + uuid.uuid4().hex[:8]
+                            tmp = self._fm_join(parent, tmp_name)
+                            mrc, err = self.adb_shell_script("mv " + shlex.quote(r) + " " + shlex.quote(tmp), timeout=60)
+                            if mrc != 0:
+                                self.tlog(T("❌ 下載失敗：{p}（{e}）", p=r, e=err or mrc))
+                                bad.append(r)
+                                continue
+                            try:
+                                if tmp.isascii():
+                                    rc, _ = self.run_stream(self.adb("pull", tmp, os.path.join(dest, tmp_name)))
+                                else:  # 上層資料夾也是中文：一樣先搬到英文的暫存位置
+                                    tmp2 = "/sdcard/" + tmp_name
+                                    self.adb_shell_script("mv " + shlex.quote(tmp) + " " + shlex.quote(tmp2), timeout=60)
+                                    try:
+                                        rc, _ = self.run_stream(self.adb("pull", tmp2, os.path.join(dest, tmp_name)))
+                                    finally:
+                                        self.adb_shell_script("mv " + shlex.quote(tmp2) + " " + shlex.quote(tmp), timeout=60)
+                            finally:
+                                brc, err = self.adb_shell_script("mv " + shlex.quote(tmp) + " " + shlex.quote(r), timeout=60)
+                                if brc != 0:
+                                    self.tlog(T("⚠️ 沒能把手機上的檔名改回來，請手動改回：{a} → {b}", a=tmp, b=name))
+                            got = os.path.join(dest, tmp_name)
+                            if os.path.exists(got):
+                                if os.path.exists(local):
+                                    local = os.path.join(dest, f"{os.path.splitext(name)[0]}_{timestamp()}{os.path.splitext(name)[1]}")
+                                os.replace(got, local)
                         if rc != 0 and not os.path.exists(local):
                             self.tlog(T("❌ 下載失敗：{p}", p=r))
                             bad.append(r)
@@ -5062,9 +5094,24 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 with self.busy():
                     ok, bad = 0, []
                     for f in files:
-                        self.tlog(T("⬆️ 上傳 {f} → {t}", f=os.path.basename(f), t=target))
-                        rc, _ = self.run_stream(self.adb("push", f, target))
-                        if rc != 0 and self._fm_remote_size(target + os.path.basename(f)) == self._local_size(f):
+                        name = os.path.basename(f.rstrip("/\\"))
+                        self.tlog(T("⬆️ 上傳 {f} → {t}", f=name, t=target))
+                        if name.isascii():
+                            rc, _ = self.run_stream(self.adb("push", f, target))
+                        else:
+                            # 中文等檔名：先用英文暫存名傳上去，再在手機上改回原本的名字
+                            tmp = target + ".flasher_up_" + uuid.uuid4().hex[:8]
+                            rc, _ = self.run_stream(self.adb("push", f, tmp))
+                            if rc == 0 or self._fm_remote_size(tmp) == self._local_size(f):
+                                mrc, err = self.adb_shell_script(
+                                    "mv -f " + shlex.quote(tmp) + " " + shlex.quote(target + name), timeout=60)
+                                if mrc != 0:
+                                    self.tlog(T("❌ 檔案已傳到手機，但改名失敗：{e}", e=err or mrc))
+                                    self.adb_shell_script("rm -rf " + shlex.quote(tmp), timeout=60)
+                                rc = mrc
+                            else:
+                                self.adb_shell_script("rm -rf " + shlex.quote(tmp), timeout=60)
+                        if rc != 0 and self._fm_remote_size(target + name) == self._local_size(f):
                             # Windows 上的 adb 有時檔案已經傳完（例如中文檔名）卻回傳錯誤碼：核對手機上的大小，一樣就算成功
                             self.tlog(T("💡 adb 回報了錯誤碼，但手機上的檔案大小核對正確，視為成功"))
                             rc = 0
@@ -5090,22 +5137,40 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except OSError:
             return None
 
+    def adb_shell_script(self, script, timeout=60):
+        """用標準輸入把指令（UTF-8）送給手機的 sh 執行，回傳 (返回碼, 輸出文字)。
+        中文等非英文的路徑不經過 adb 的命令列參數，Windows 上不會變成亂碼或找不到檔案。"""
+        marker = "__FLASHER_RC__"
+        proc = subprocess.Popen(self.adb("shell"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, **self.popen_kwargs())
+        try:
+            data = (script + f"\necho {marker}$?\nexit\n").encode("utf-8")
+            out, _ = proc.communicate(data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.kill_proc(proc)
+            return -1, T("逾時")
+        text = out.decode("utf-8", "replace").replace("\r\n", "\n")
+        m = re.search(marker + r"(\d+)\s*$", text)
+        rc = int(m.group(1)) if m else (proc.returncode or 1)
+        if m:
+            text = text[:m.start()]
+        return rc, text.strip()
+
     def _fm_remote_size(self, remote):
         """手機上檔案的大小（位元組）；讀不到回傳 None"""
         try:
-            r = self.run_capture(self.adb("shell", "stat -c %s " + shlex.quote(remote)), timeout=20)
-            out = (r.stdout or "").strip()
-            return int(out) if out.isdigit() else None
+            rc, out = self.adb_shell_script("stat -c %s " + shlex.quote(remote), timeout=20)
+            out = out.strip()
+            return int(out) if rc == 0 and out.isdigit() else None
         except Exception:
             log_exc(logging.DEBUG)
             return None
 
     def _fm_shell(self, cmd, done_msg):
         def task():
-            r = self.run_capture(self.adb("shell", cmd), timeout=60)
-            err = ((r.stderr or "") + (r.stdout or "")).strip()
-            if r.returncode != 0 or err:
-                self.tlog(T("❌ 失敗：{e}", e=err or r.returncode))
+            rc, err = self.adb_shell_script(cmd, timeout=120)
+            if rc != 0 or err:
+                self.tlog(T("❌ 失敗：{e}", e=err or rc))
             else:
                 self.tlog(done_msg)
             self.ui(self.fm_refresh)
@@ -12323,6 +12388,10 @@ EN = {
     '⚠️ 部分下載完成（{n} 個失敗），存在：{d}': '⚠️ Partly downloaded ({n} failed), saved in: {d}',
     '💡 adb 回報了錯誤碼，但手機上的檔案大小核對正確，視為成功': '💡 adb reported an error code, but the file size on the phone matches, so it counts as uploaded',
     '⚠️ 上傳完成 {ok} 個，失敗 {n} 個': '⚠️ Uploaded {ok}, failed {n}',
+    '逾時': 'Timed out',
+    '❌ 下載失敗：{p}（{e}）': '❌ Download failed: {p} ({e})',
+    '⚠️ 沒能把手機上的檔名改回來，請手動改回：{a} → {b}': "⚠️ Couldn't rename the file on the phone back; please rename it manually: {a} → {b}",
+    '❌ 檔案已傳到手機，但改名失敗：{e}': '❌ The file reached the phone, but renaming it failed: {e}',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
