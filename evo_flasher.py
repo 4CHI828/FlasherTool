@@ -136,7 +136,7 @@ except Exception:  # pragma: no cover
     HAS_DND = False
 
 APP_TITLE = "刷機小幫手-奇奇828"
-APP_VERSION = "1.3.47"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
+APP_VERSION = "1.3.48"  # 發新版時要跟 GitHub 標籤 (v1.2.0) 一致
 GITHUB_REPO = "4CHI828/FlasherTool"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
@@ -5022,13 +5022,20 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         def task():
             try:
                 with self.busy():
+                    bad = []
                     for r in remotes:
                         self.tlog(T("⬇️ 下載 {p}", p=r))
                         rc, _ = self.run_stream(self.adb("pull", r, dest))
-                        if rc != 0:
+                        local = os.path.join(dest, r.rstrip("/").rsplit("/", 1)[-1])
+                        if rc != 0 and not os.path.exists(local):
                             self.tlog(T("❌ 下載失敗：{p}", p=r))
-                            return
-                    self.tlog(T("✅ 已下載到：{d}", d=dest))
+                            bad.append(r)
+                        elif rc != 0:
+                            self.tlog(T("💡 adb 回報了錯誤碼，但檔案已經在電腦上：{f}", f=local))
+                    if bad and len(bad) == len(remotes):
+                        return
+                    self.tlog(T("✅ 已下載到：{d}", d=dest) if not bad else
+                              T("⚠️ 部分下載完成（{n} 個失敗），存在：{d}", n=len(bad), d=dest))
                 if open_after and os.path.exists(open_after):
                     open_path(open_after)
                 elif not open_after:
@@ -5053,12 +5060,21 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         def task():
             try:
                 with self.busy():
+                    ok, bad = 0, []
                     for f in files:
                         self.tlog(T("⬆️ 上傳 {f} → {t}", f=os.path.basename(f), t=target))
                         rc, _ = self.run_stream(self.adb("push", f, target))
+                        if rc != 0 and self._fm_remote_size(target + os.path.basename(f)) == self._local_size(f):
+                            # Windows 上的 adb 有時檔案已經傳完（例如中文檔名）卻回傳錯誤碼：核對手機上的大小，一樣就算成功
+                            self.tlog(T("💡 adb 回報了錯誤碼，但手機上的檔案大小核對正確，視為成功"))
+                            rc = 0
                         if rc != 0:
                             self.tlog(T("❌ 上傳失敗：{f}", f=f))
-                            break
+                            bad.append(f)
+                        else:
+                            ok += 1
+                    if bad:
+                        self.tlog(T("⚠️ 上傳完成 {ok} 個，失敗 {n} 個", ok=ok, n=len(bad)))
                     else:
                         self.tlog(T("✅ 上傳完成（{n} 個）", n=len(files)))
             except Exception as e:
@@ -5066,6 +5082,23 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.tlog(T("❌ 上傳發生錯誤：{e}", e=e))
             self.ui(self.fm_refresh)
         threading.Thread(target=task, daemon=True).start()
+
+    @staticmethod
+    def _local_size(path):
+        try:
+            return os.path.getsize(path) if os.path.isfile(path) else None
+        except OSError:
+            return None
+
+    def _fm_remote_size(self, remote):
+        """手機上檔案的大小（位元組）；讀不到回傳 None"""
+        try:
+            r = self.run_capture(self.adb("shell", "stat -c %s " + shlex.quote(remote)), timeout=20)
+            out = (r.stdout or "").strip()
+            return int(out) if out.isdigit() else None
+        except Exception:
+            log_exc(logging.DEBUG)
+            return None
 
     def _fm_shell(self, cmd, done_msg):
         def task():
@@ -12282,6 +12315,10 @@ EN = {
     '只看不操作': 'View only',
     '關掉手機螢幕操作（省電、手機螢幕壞掉時）': 'Phone screen off (saves power, broken screens)',
     '錄影存檔（同時顯示畫面）': 'Record to a file (while showing the screen)',
+    '💡 adb 回報了錯誤碼，但檔案已經在電腦上：{f}': '💡 adb reported an error code, but the file is on the PC: {f}',
+    '⚠️ 部分下載完成（{n} 個失敗），存在：{d}': '⚠️ Partly downloaded ({n} failed), saved in: {d}',
+    '💡 adb 回報了錯誤碼，但手機上的檔案大小核對正確，視為成功': '💡 adb reported an error code, but the file size on the phone matches, so it counts as uploaded',
+    '⚠️ 上傳完成 {ok} 個，失敗 {n} 個': '⚠️ Uploaded {ok}, failed {n}',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
