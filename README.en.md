@@ -4,7 +4,7 @@
 
 A universal Android flashing and root tool: a **Windows app** (Python + customtkinter) plus an **Android app** that lets one phone flash another. Works with A/B and non-A/B devices.
 
-Latest: **Windows v1.3.42** · **Android v0.8.0**
+Latest: **Windows v1.3.42** · **Android v0.8.1**
 
 **[⬇️ Download FlasherTool.exe (v1.3.42)](https://github.com/4CHI828/FlasherTool/releases/latest)** · **[📖 Guide website](https://4chi828.github.io/FlasherTool/en.html)**
 
@@ -15,7 +15,7 @@ At the top of the Easy tab, first choose what you want:
 - **🔓 I want Root (keep system)**: ① Connect → ② Extract boot and push to phone → ③ Flash patched boot. Only boot is patched; system and data stay.
 - **📦 I want to flash a ROM (new system)**: ① Connect → ② Pick the ROM, reboot to Recovery → ③ Sideload it. Existing root is lost.
 
-Also: **🧰 Flash fastboot ROM** (Xiaomi .tgz, Pixel factory images; model and anti-rollback checks, never locks the bootloader), **📦 Fastboot payload.bin flashing**, **📁 File manager**, **🖥️ Screen mirroring (scrcpy)**, **🛡️ Back up modem / IMEI**, **🔁 Re-root after a system update**.
+Also: **🧰 Flash fastboot ROM** (Xiaomi .tgz, Pixel factory images; model and anti-rollback checks, never locks the bootloader), **📦 Fastboot payload.bin flashing**, **📁 File manager** (sort, search, drag out, progress), **🖥️ Screen mirroring (scrcpy, with audio)**, **🧹 Xiaomi / HyperOS debloat** (no root, restorable), **🧾 One-click problem report**, **🛡️ Back up modem / IMEI**, **🔁 Re-root after a system update**.
 
 In Root mode, the root partition (boot or init_boot) is picked for you; after ② the phone opens Magisk / KernelSU / APatch and the patched file is pulled back automatically. Blue = safe, red = writes to the phone, orange = rescue; advanced features live in the other tabs.
 
