@@ -498,6 +498,8 @@ class MainActivity : AppCompatActivity() {
             button("Fastbootd", "#6B7280") { reboot("fastboot", "Fastbootd") },
         ))
         col.addView(button("Sideload 模式", "#6B7280") { reboot("sideload", "Recovery 的 Sideload 模式") })
+        col.addView(section("📁 檔案"))
+        col.addView(button("📁 管理對方手機的檔案", "#0F766E") { showFileManager() })
         col.addView(hint("重新啟動後連線會中斷。Bootloader／Recovery 模式沒有 Wi-Fi，請改用 OTG 線：到「連線」頁按「🔌 用 USB 線連接」，再到「⚡ 刷機」分頁操作。"))
 
         col.addView(section("📸 截圖"))
@@ -1182,6 +1184,180 @@ class MainActivity : AppCompatActivity() {
             if (c != null) sb.setSpan(android.text.style.ForegroundColorSpan(Color.parseColor(c)), start, sb.length, 0)
         }
         return sb
+    }
+
+    // ------------------------------------------------------------------ 📁 對方手機的檔案管理
+    private data class FmItem(val name: String, val dir: Boolean, val size: Long, val date: String)
+
+    private var fmPath = "/sdcard"
+    private var fmDialog: android.app.Dialog? = null
+    private var fmList: android.widget.ListView? = null
+    private var fmPathView: TextView? = null
+    private var fmItems: List<FmItem> = emptyList()
+
+    /** 單引號包起來給 sh 用（中文檔名也沒問題：adb 協定直接傳 UTF-8） */
+    private fun sq(s: String) = "'" + s.replace("'", "'\\''") + "'"
+    private fun fmJoin(name: String) = if (fmPath == "/") "/$name" else fmPath.trimEnd('/') + "/" + name
+
+    private val fmUploadPicker = registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (!uris.isNullOrEmpty()) fmUpload(uris)
+    }
+
+    private fun showFileManager() {
+        if (!requireConn()) return
+        val root = column()
+        fmPathView = TextView(this).apply { setTextColor(fg); textSize = 15f; setTypeface(typeface, Typeface.BOLD) }
+        root.addView(fmPathView)
+        root.addView(row(
+            button("⬆ 上一層", "#475569") { fmGo(fmPath.trimEnd('/').substringBeforeLast('/', "").ifEmpty { "/" }) },
+            button("🔄", "#475569") { fmRefresh() },
+        ))
+        root.addView(row(
+            button("📱 內部", "#334155") { fmGo("/sdcard") },
+            button("⬇️ 下載", "#334155") { fmGo("/sdcard/Download") },
+            button("📷 相機", "#334155") { fmGo("/sdcard/DCIM") },
+        ))
+        root.addView(row(
+            button("⬆️ 上傳到這裡", "#16A085") { fmUploadPicker.launch(arrayOf("*/*")) },
+            button("📁 新資料夾", "#475569") { fmMkdir() },
+        ))
+        root.addView(hint("點資料夾進入；點檔案可以下載到這支手機、改名或刪除。下載的檔案在這支手機的「下載/FlasherTool」。"))
+        val list = android.widget.ListView(this)
+        fmList = list
+        list.setOnItemClickListener { _, _, pos, _ ->
+            val it = fmItems.getOrNull(pos) ?: return@setOnItemClickListener
+            if (it.dir) fmGo(fmJoin(it.name)) else fmFileMenu(it)
+        }
+        list.setOnItemLongClickListener { _, _, pos, _ -> fmItems.getOrNull(pos)?.let { fmFileMenu(it) }; true }
+        root.addView(list, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(button("關閉", "#475569") { fmDialog?.dismiss() })
+        val d = android.app.Dialog(this, android.R.style.Theme_DeviceDefault_NoActionBar)
+        d.setContentView(root)
+        d.setOnDismissListener { fmDialog = null; fmList = null }
+        fmDialog = d
+        d.show()
+        fmRefresh()
+    }
+
+    private fun fmGo(path: String) { fmPath = path; fmRefresh() }
+
+    private fun fmRefresh() {
+        fmPathView?.text = "📂 $fmPath"
+        io.execute {
+            val out = try { adb.shell("ls -lA ${sq(fmPath.trimEnd('/') + "/")} 2>&1") } catch (e: Exception) { ErrorLog.w(e); "error: ${e.message}" }
+            val re = Regex("^([dlcbps-])[rwxsStT-]{9}\\S*\\s+\\d+\\s+\\S+\\s+\\S+\\s+(\\d+)\\s+(\\d{4}-\\d\\d-\\d\\d\\s+\\d\\d:\\d\\d)\\s+(.+)$")
+            val items = mutableListOf<FmItem>()
+            var err: String? = null
+            for (raw in out.lines()) {
+                val line = raw.trimEnd('\r')
+                val m = re.find(line)
+                if (m == null) { if (line.isNotBlank() && !line.startsWith("total")) err = err ?: line.trim(); continue }
+                val (t, size, date, nameRaw) = m.destructured
+                val name = if (t == "l") nameRaw.substringBefore(" -> ") else nameRaw
+                items += FmItem(name, t == "d" || t == "l", size.toLongOrNull() ?: 0L, date)
+            }
+            val sorted = items.sortedWith(compareBy<FmItem>({ !it.dir }, { it.name.lowercase() }))
+            runOnUiThread {
+                fmItems = sorted
+                val labels = sorted.map { (if (it.dir) "📁 " else "📄 ") + it.name + if (it.dir) "" else "　${fmtSize(it.size)}" }
+                fmList?.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+                fmPathView?.text = "📂 $fmPath（${sorted.size} 個）" + if (sorted.isEmpty() && err != null) "\n⚠️ $err" else ""
+            }
+        }
+    }
+
+    private fun fmFileMenu(it: FmItem) {
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (!it.dir) actions += "⬇️ 下載到這支手機" to { fmDownload(it) }
+        actions += "✏️ 重新命名" to { fmRename(it) }
+        actions += "🗑️ 刪除" to { fmDelete(it) }
+        actions += "📋 複製路徑" to {
+            (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                .setPrimaryClip(android.content.ClipData.newPlainText("path", fmJoin(it.name)))
+            toast("已複製路徑")
+        }
+        AlertDialog.Builder(this).setTitle(it.name).setItems(actions.map { a -> a.first }.toTypedArray()) { _, i -> actions[i].second() }.show()
+    }
+
+    private fun fmDownload(it: FmItem) {
+        val remote = fmJoin(it.name)
+        io.execute {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, it.name)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FlasherTool")
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: throw java.io.IOException("無法建立檔案")
+                val n = contentResolver.openOutputStream(uri)!!.use { out ->
+                    adb.execTo("cat ${sq(remote)}", out) { d -> setProgress("下載 ${it.name}", d, it.size) }
+                }
+                if (n == it.size) {
+                    progFinish("✅ 已下載到 下載/FlasherTool/${it.name}", bytes = n)
+                    log("✅ 已下載 ${it.name} 到這支手機的「下載/FlasherTool」")
+                } else {
+                    progFinish("❌ 下載不完整", ok = false)
+                    log("❌ 下載 ${it.name} 不完整（$n／${it.size}）")
+                }
+            } catch (e: Exception) {
+                ErrorLog.w(e)
+                progFinish("❌ 下載失敗", ok = false)
+                log("❌ 下載 ${it.name} 失敗：${e.message}")
+            }
+        }
+    }
+
+    private fun fmUpload(uris: List<android.net.Uri>) {
+        val dir = fmPath
+        io.execute {
+            var ok = 0
+            for (u in uris) {
+                val name = uriName(u)
+                val size = uriSize(u)
+                val dest = (if (dir == "/") "" else dir.trimEnd('/')) + "/" + name
+                try {
+                    contentResolver.openInputStream(u)!!.use { inp ->
+                        adb.execIn("sh -c ${sq("head -c $size > ${sq(dest)}")}", inp, size) { d -> setProgress("上傳 $name", d, size) }
+                    }
+                    val sz = adb.shell("stat -c %s ${sq(dest)}").trim().toLongOrNull()
+                    if (sz == size) { ok++; log("⬆️ 已上傳 $name → $dir") } else log("❌ $name 上傳後大小不符（$sz／$size）")
+                } catch (e: Exception) {
+                    ErrorLog.w(e)
+                    log("❌ 上傳 $name 失敗：${e.message}")
+                }
+            }
+            progFinish(if (ok == uris.size) "✅ 上傳完成（$ok 個）" else "⚠️ 上傳 $ok／${uris.size} 個", ok = ok == uris.size)
+            runOnUiThread { fmRefresh() }
+        }
+    }
+
+    private fun fmInput(title: String, init: String, done: (String) -> Unit) {
+        val e = android.widget.EditText(this).apply { setText(init); setSelection(init.length) }
+        AlertDialog.Builder(this).setTitle(title).setView(e)
+            .setPositiveButton("確定") { _, _ -> e.text.toString().trim().takeIf { it.isNotEmpty() && !it.contains('/') }?.let(done) }
+            .setNegativeButton("取消", null).show()
+    }
+
+    private fun fmShell(cmd: String, okMsg: String) {
+        io.execute {
+            val out = try { adb.shell("$cmd 2>&1; echo __RC=\$?") } catch (e: Exception) { ErrorLog.w(e); "__RC=1 ${e.message}" }
+            val rc = Regex("__RC=(\\d+)").find(out)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val msg = out.substringBefore("__RC=").trim()
+            if (rc == 0) log(okMsg) else log("❌ 失敗：${msg.ifEmpty { rc.toString() }}")
+            runOnUiThread { fmRefresh() }
+        }
+    }
+
+    private fun fmMkdir() = fmInput("新資料夾名稱", "") { n -> fmShell("mkdir -p ${sq(fmJoin(n))}", "📁 已建立 ${fmJoin(n)}") }
+
+    private fun fmRename(it: FmItem) = fmInput("重新命名", it.name) { n ->
+        if (n != it.name) fmShell("mv ${sq(fmJoin(it.name))} ${sq(fmJoin(n))}", "✏️ ${it.name} → $n")
+    }
+
+    private fun fmDelete(it: FmItem) {
+        AlertDialog.Builder(this).setTitle("刪除")
+            .setMessage("確定要刪除對方手機上的「${it.name}」嗎？" + (if (it.dir) "\n資料夾裡的檔案會一起刪除。" else "") + "\n刪了救不回來。")
+            .setPositiveButton("刪除") { _, _ -> fmShell("rm -rf ${sq(fmJoin(it.name))}", "🗑️ 已刪除 ${it.name}") }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun saveText(prefix: String, text: String) {

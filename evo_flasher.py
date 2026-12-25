@@ -308,7 +308,7 @@ LAZY_TAB_ATTRS = {
     "tools": {"_mi_win", "_section_openers", "btn_backup", "btn_record", "btn_restore", "btn_unlock_bl", "btn_wifi_scan",
               "slot_title", "tools_scroll", "wifi_auto", "wifi_host", "wifi_keep", "wifi_results", "wifi_section"},
     "apps": {"app_columns", "app_count", "app_tree", "cat_menu"},
-    "files": {"fm_path", "fm_items", "fm_tree", "fm_status"},
+    "files": {"fm_path", "fm_items", "fm_tree", "fm_status", "fm_filter", "fm_sort"},
 }
 TABS_MIN_H = 150  # 拖大日誌區時，上方分頁至少保留的高度
 MONITOR_INTERVAL = 2.5
@@ -870,6 +870,33 @@ def parse_dumpsys_packages(text):
                         log_exc(logging.DEBUG)
     return info
 
+
+# 小米／HyperOS 預載 App：(套件, 名稱, 說明, rec=建議移除 / opt=可選)。只列移除後系統不會壞、可以用 install-existing 裝回來的
+XIAOMI_DEBLOAT = [
+    ("com.miui.analytics", "小米分析", "使用資料統計上傳", "rec"),
+    ("com.miui.msa.global", "MSA 系統廣告", "系統 App 裡的廣告推播", "rec"),
+    ("com.miui.systemAdSolution", "廣告服務", "開機與 App 內的廣告", "rec"),
+    ("com.miui.daemon", "MIUI Daemon", "背景收集使用資料", "rec"),
+    ("com.miui.bugreport", "問題回饋", "錯誤回報上傳", "rec"),
+    ("com.miui.miservice", "服務與意見回饋", "客服與回饋頁面", "rec"),
+    ("com.miui.hybrid", "快應用服務框架", "免安裝小程式，常跳通知", "rec"),
+    ("com.miui.hybrid.accessory", "快應用附件", "快應用的附加元件", "rec"),
+    ("com.miui.yellowpage", "黃頁", "號碼黃頁與廣告", "rec"),
+    ("com.facebook.appmanager", "Facebook App Manager", "預載的 Facebook 更新服務", "rec"),
+    ("com.facebook.services", "Facebook Services", "預載的 Facebook 背景服務", "rec"),
+    ("com.facebook.system", "Facebook App Installer", "預載的 Facebook 安裝器", "rec"),
+    ("com.netflix.partner.activation", "Netflix 啟用服務", "預載的 Netflix 合作程式", "rec"),
+    ("com.miui.android.fashiongallery", "鎖定畫面畫報", "鎖屏換圖與廣告內容", "opt"),
+    ("com.mi.android.globalminusscreen", "負一屏（App Vault）", "主畫面最左邊的資訊頁", "opt"),
+    ("com.mi.globalbrowser", "小米瀏覽器", "有用 Chrome 等其他瀏覽器再移除", "opt"),
+    ("com.android.browser", "小米瀏覽器（中國版）", "有用其他瀏覽器再移除", "opt"),
+    ("com.miui.videoplayer", "小米影片", "內建影片播放器", "opt"),
+    ("com.miui.player", "小米音樂", "內建音樂播放器", "opt"),
+    ("com.xiaomi.mipicks", "GetApps 應用商店", "用 Google Play 就可以移除", "opt"),
+    ("com.xiaomi.glgm", "小米遊戲", "遊戲中心", "opt"),
+    ("com.miui.compass", "指南針", "不用可以移除", "opt"),
+    ("com.mi.health", "小米運動健康", "沒有小米手環／手錶再移除", "opt"),
+]
 
 LS_LINE = re.compile(r"^([dlcbps-])[rwxsStT-]{9}\S*\s+\d+\s+\S+\s+\S+\s+(\d+)\s+(\d{4}-\d\d-\d\d\s+\d\d:\d\d)\s+(.+)$")
 
@@ -1906,6 +1933,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             (T("❓ 連不上？檢查步驟"), "help connect 連不上", self.show_connect_help),
             (T("🗒 刷機紀錄"), "history 紀錄", self.show_history),
             (T("🧾 匯出診斷報告"), "diag 診斷 報告", self.export_diagnostics),
+            (T("🧾 問題回報（自動存檔＋複製摘要）"), "report 回報 問題", self.quick_report),
+            (T("🧹 小米／HyperOS 精簡"), "debloat xiaomi 精簡 廣告", self.show_debloat),
             (T("📂 開啟錯誤日誌"), "error log 錯誤 日誌", self.open_error_log),
             (T("📤 匯出設定"), "export settings 設定", self.export_settings),
             (T("📥 匯入設定"), "import settings 設定", self.import_settings),
@@ -2541,6 +2570,8 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ctk.CTkButton(log_head, text=T("💾 匯出日誌"), width=96, command=self.export_log, **small).grid(
             row=1, column=6, padx=4)
         ctk.CTkButton(log_head, text=T("🧹 清空"), width=70, command=self.clear_log, **small).grid(row=1, column=7)
+        ctk.CTkButton(log_head, text=T("🧾 問題回報"), width=96, command=self.quick_report, **small).grid(
+            row=1, column=9, padx=(4, 0))
         self.log_errors_only = False
         self.btn_log_filter = ctk.CTkButton(log_head, text=T("🔍 只看錯誤"), width=96, command=self.toggle_log_filter, **small)
         self.btn_log_filter.grid(row=1, column=8, padx=(4, 0))
@@ -3596,12 +3627,14 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         bottom.grid_columnconfigure(0, weight=1)
         self.app_count = ctk.CTkLabel(bottom, text=T("按「重新整理清單」載入手機上的 App"), text_color=C_MUTED, anchor="w")
         self.app_count.grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(bottom, text=T("🧹 小米精簡"), width=110, command=self.show_debloat,
+                      fg_color="#EA580C", hover_color="#C2410C").grid(row=0, column=1, padx=4)
         ctk.CTkButton(bottom, text=T("🗂 整理桌面"), width=110, command=self.arrange_home_screen,
-                      fg_color="#7C3AED", hover_color="#6D28D9").grid(row=0, column=1, padx=4)
+                      fg_color="#7C3AED", hover_color="#6D28D9").grid(row=0, column=2, padx=4)
         ctk.CTkButton(bottom, text=T("💾 備份所選 APK"), width=130, command=self.backup_selected_apps,
-                      fg_color="#0284C7", hover_color="#0369A1").grid(row=0, column=2, padx=4)
+                      fg_color="#0284C7", hover_color="#0369A1").grid(row=0, column=3, padx=4)
         ctk.CTkButton(bottom, text=T("🗑 移除所選"), width=110, command=self.uninstall_selected_apps,
-                      fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=3, padx=(22, 0))  # 跟其他按鈕拉開距離，避免誤按危險的「移除」
+                      fg_color="#DC2626", hover_color="#B91C1C").grid(row=0, column=4, padx=(22, 0))  # 跟其他按鈕拉開距離，避免誤按危險的「移除」
 
     def apply_listbox_theme(self):
         """App 表格 (ttk.Treeview) 跟著深淺色與縮放比例調整"""
@@ -4902,6 +4935,12 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ent = ctk.CTkEntry(bar, textvariable=self.fm_path)
         ent.grid(row=0, column=2, sticky="ew")
         ent.bind("<Return>", lambda _e: self.fm_refresh())
+        self.fm_filter = ctk.StringVar()
+        ctk.CTkEntry(bar, textvariable=self.fm_filter, width=150, placeholder_text=T("🔍 搜尋這個資料夾")).grid(
+            row=0, column=3, padx=(6, 0))
+        self.fm_filter.trace_add("write", lambda *_: self._fm_render())
+        self.fm_sort = ("name", False)
+        self._fm_all = []
         q = ctk.CTkFrame(tab, fg_color="transparent")
         q.grid(row=1, column=0, sticky="ew", padx=6, pady=(2, 4))
         for i, (label, path) in enumerate(self.FM_QUICK):
@@ -4912,9 +4951,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         box.grid_columnconfigure(0, weight=1)
         box.grid_rowconfigure(0, weight=1)
         self.fm_tree = ttk.Treeview(box, columns=("size", "date"), style="Flasher.Treeview", selectmode="extended")
-        self.fm_tree.heading("#0", text=T("名稱"), anchor="w")
-        self.fm_tree.heading("size", text=T("大小"), anchor="e")
-        self.fm_tree.heading("date", text=T("修改時間"), anchor="w")
+        self.fm_tree.heading("#0", text=T("名稱"), anchor="w", command=lambda: self._fm_sort_by("name"))
+        self.fm_tree.heading("size", text=T("大小"), anchor="e", command=lambda: self._fm_sort_by("size"))
+        self.fm_tree.heading("date", text=T("修改時間"), anchor="w", command=lambda: self._fm_sort_by("date"))
         self.fm_tree.column("#0", width=380, anchor="w")
         self.fm_tree.column("size", width=100, anchor="e", stretch=False)
         self.fm_tree.column("date", width=165, anchor="w", stretch=False)
@@ -4925,6 +4964,7 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.fm_tree.bind("<Double-1>", self.fm_open)
         self.fm_tree.bind("<Button-3>" if sys.platform != "darwin" else "<Button-2>", self.fm_menu)
         self.fm_tree.bind("<Delete>", lambda _e: self.fm_delete())
+        self._fm_enable_drag_out()
         acts = ctk.CTkFrame(tab, fg_color="transparent")
         acts.grid(row=3, column=0, sticky="ew", padx=6, pady=(4, 6))
         acts.grid_columnconfigure(tuple(range(5)), weight=1, uniform="fm")
@@ -4941,6 +4981,52 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         self.fm_status.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 4))
         self.apply_listbox_theme()
         self.after(100, self.fm_refresh)
+
+    def _fm_enable_drag_out(self):
+        """從清單拖到桌面／檔案總管：先把檔案下載到暫存資料夾，再交給系統（只限 200 MB 以內的檔案）"""
+        if not self.dnd_ok:
+            return
+        try:
+            from tkinterdnd2 import DND_FILES, COPY
+            self.fm_tree.drag_source_register(1, DND_FILES)
+            self.fm_tree.dnd_bind("<<DragInitCmd>>", lambda e: self._fm_drag_init(e, DND_FILES, COPY))
+        except Exception:
+            log_exc(logging.DEBUG)
+
+    def _fm_drag_init(self, _event, dnd_files, copy):
+        sel = [it for it in self._fm_selected() if it["kind"] == "file"]
+        if not sel or not self._fm_ready():
+            return None
+        if sum(it["size"] for it in sel) > 200 * 1048576:
+            self.fm_status.configure(text=T("⚠️ 檔案超過 200 MB，請用「⬇️ 下載到電腦」"))
+            return None
+        cache = os.path.join(tempfile.gettempdir(), "flasher_drag", uuid.uuid4().hex[:8])
+        os.makedirs(cache, exist_ok=True)
+        paths = []
+        self.fm_status.configure(text=T("⏳ 準備拖出的檔案..."))
+        self.update_idletasks()
+        for it in sel:
+            remote = self._fm_join(self.fm_path.get(), it["name"])
+            local = os.path.join(cache, it["name"])
+            if remote.isascii():
+                r = self.run_capture(self.adb("pull", remote, local), timeout=300)
+                ok = r.returncode == 0 or os.path.isfile(local)
+            else:
+                tmp = self._fm_join(self.fm_path.get(), ".flasher_dl_" + uuid.uuid4().hex[:8])
+                ok = False
+                if self.adb_shell_script("mv " + shlex.quote(remote) + " " + shlex.quote(tmp), timeout=30)[0] == 0:
+                    try:
+                        if tmp.isascii():
+                            self.run_capture(self.adb("pull", tmp, local), timeout=300)
+                            ok = os.path.isfile(local)
+                    finally:
+                        self.adb_shell_script("mv " + shlex.quote(tmp) + " " + shlex.quote(remote), timeout=30)
+            if ok:
+                paths.append(local)
+        self.fm_status.configure(text=T("📂 拖到想放的地方就會複製過去"))
+        if not paths:
+            return None
+        return (copy, dnd_files, tuple(paths))
 
     def _fm_ready(self):
         if self.dev_mode not in ("adb", "recovery"):
@@ -4973,16 +5059,41 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         threading.Thread(target=task, daemon=True).start()
 
     def _fm_fill(self, path, items, errs):
+        self._fm_all = items
+        self._fm_errs = errs
+        self._fm_shown_path = path
+        self._fm_render()
+
+    def _fm_sort_by(self, key):
+        cur, desc = self.fm_sort
+        self.fm_sort = (key, not desc if cur == key else key != "name")  # 大小、時間第一次點是由大到小／由新到舊
+        self._fm_render()
+
+    def _fm_render(self):
+        if not self.__dict__.get("fm_tree"):
+            return
+        items = list(getattr(self, "_fm_all", []))
+        q = self.fm_filter.get().strip().lower()
+        if q:
+            items = [it for it in items if q in it["name"].lower()]
+        key, desc = self.fm_sort
+        keyf = {"name": lambda x: x["name"].lower(), "size": lambda x: x["size"], "date": lambda x: x["date"]}[key]
+        items.sort(key=keyf, reverse=desc)
+        items.sort(key=lambda x: x["kind"] == "file")  # 資料夾永遠排在前面（穩定排序，保留上面的順序）
+        arrow = " ▼" if desc else " ▲"
+        for col, k, label in (("#0", "name", "名稱"), ("size", "size", "大小"), ("date", "date", "修改時間")):
+            self.fm_tree.heading(col, text=T(label) + (arrow if k == key else ""))
         self.fm_tree.delete(*self.fm_tree.get_children())
         self.fm_items = {}
-        items.sort(key=lambda x: (x["kind"] != "dir", x["name"].lower()))
+        path = getattr(self, "_fm_shown_path", self.fm_path.get())
+        errs = getattr(self, "_fm_errs", [])
         for it in items:
             icon = "📁 " if it["kind"] == "dir" else ("🔗 " if it["kind"] == "link" else "📄 ")
             size = "" if it["kind"] != "file" else human_size(it["size"])
             iid = self.fm_tree.insert("", "end", text=icon + it["name"], values=(size, it["date"]))
             self.fm_items[iid] = it
-        msg = T("📂 {p}：{n} 個項目", p=path, n=len(items))
-        if errs and not items:
+        msg = T("📂 {p}：{n} 個項目", p=path, n=len(items)) + (T("（搜尋「{q}」，共 {t} 個）", q=q, t=len(self._fm_all)) if q else "")
+        if errs and not self._fm_all:
             msg = T("⚠️ 讀不到這個資料夾：{e}", e=errs[0])
         self.fm_status.configure(text=msg)
 
@@ -5029,7 +5140,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         name = r.rstrip("/").rsplit("/", 1)[-1]
                         local = os.path.join(dest, name)
                         if r.isascii():
-                            rc, _ = self.run_stream(self.adb("pull", r, dest))
+                            total = self._fm_remote_size(r)
+                            rc, _ = self._fm_with_progress(lambda: self.run_stream(self.adb("pull", r, dest)),
+                                                           local, lambda: self._local_size(local), T("下載"), total=total)
                         else:
                             # 中文等路徑：在手機上暫時改成英文名字（同一個資料夾，瞬間完成），下載完再改回來
                             parent = r.rstrip("/").rsplit("/", 1)[0] or "/"
@@ -5097,11 +5210,13 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                         name = os.path.basename(f.rstrip("/\\"))
                         self.tlog(T("⬆️ 上傳 {f} → {t}", f=name, t=target))
                         if name.isascii():
-                            rc, _ = self.run_stream(self.adb("push", f, target))
+                            rc, _ = self._fm_with_progress(lambda: self.run_stream(self.adb("push", f, target)),
+                                                           f, lambda: self._fm_remote_size(target + name), T("上傳"))
                         else:
                             # 中文等檔名：先用英文暫存名傳上去，再在手機上改回原本的名字
                             tmp = target + ".flasher_up_" + uuid.uuid4().hex[:8]
-                            rc, _ = self.run_stream(self.adb("push", f, tmp))
+                            rc, _ = self._fm_with_progress(lambda: self.run_stream(self.adb("push", f, tmp)),
+                                                           f, lambda: self._fm_remote_size(tmp), T("上傳"))
                             if rc == 0 or self._fm_remote_size(tmp) == self._local_size(f):
                                 mrc, err = self.adb_shell_script(
                                     "mv -f " + shlex.quote(tmp) + " " + shlex.quote(target + name), timeout=60)
@@ -5129,6 +5244,35 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 self.tlog(T("❌ 上傳發生錯誤：{e}", e=e))
             self.ui(self.fm_refresh)
         threading.Thread(target=task, daemon=True).start()
+
+    def _fm_with_progress(self, run, local, get_size, label, total=None):
+        """一邊執行 adb push/pull，一邊每秒查已傳的大小，顯示進度、速度與剩餘時間（資料夾不顯示百分比）"""
+        total = total if total is not None else self._local_size(local)
+        if not total:
+            return run()
+        stop = threading.Event()
+        name = os.path.basename(str(local).rstrip("/\\"))
+        t0 = time.time()
+
+        def poll():
+            while not stop.wait(1.0):
+                try:
+                    done = get_size() or 0
+                except Exception:
+                    done = 0
+                el = max(0.1, time.time() - t0)
+                speed = done / el
+                left = (total - done) / speed if speed > 0 else 0
+                self.tprogress(min(99, int(done * 100 / total)),
+                               T("{l} {n}：{d:.1f}/{t:.1f} MB · {s:.1f} MB/s · 剩 {r:.0f} 秒", l=label, n=name,
+                                 d=done / 1048576, t=total / 1048576, s=speed / 1048576, r=left))
+        th = threading.Thread(target=poll, daemon=True)
+        th.start()
+        try:
+            return run()
+        finally:
+            stop.set()
+            self.tprogress(100, T("{l}完成", l=label))
 
     @staticmethod
     def _local_size(path):
@@ -5239,6 +5383,66 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         ("錄影存檔（同時顯示畫面）", None),
     )
 
+    def _scrcpy_options(self):
+        """投影設定視窗：方式、聲音、畫面大小、畫質；選擇會記住。回傳 (方式索引, 額外參數) 或 None"""
+        saved = self.settings.get("scrcpy_opts") or {}
+        win = ctk.CTkToplevel(self)
+        win.title(T("螢幕投影"))
+        win.transient(self)
+        win.grab_set()
+        modes = [T(n) for n, _a in self.SCRCPY_MODES]
+        sizes = [T("原始大小"), "1920", "1280", "1024", "800"]
+        rates = [T("自動"), "16M", "8M", "4M", "2M"]
+        v_mode = ctk.StringVar(value=modes[min(saved.get("mode", 0), len(modes) - 1)])
+        v_audio = ctk.BooleanVar(value=saved.get("audio", True))
+        v_size = ctk.StringVar(value=saved.get("size", sizes[0]) if saved.get("size", sizes[0]) in sizes else sizes[0])
+        v_rate = ctk.StringVar(value=saved.get("rate", rates[0]) if saved.get("rate", rates[0]) in rates else rates[0])
+        v_awake = ctk.BooleanVar(value=saved.get("awake", True))
+        v_top = ctk.BooleanVar(value=saved.get("top", False))
+        frm = ctk.CTkFrame(win, fg_color="transparent")
+        frm.pack(padx=18, pady=14, fill="both")
+        rows = ((T("方式"), ctk.CTkOptionMenu(frm, values=modes, variable=v_mode, width=330)),
+                (T("畫面大小（長邊）"), ctk.CTkOptionMenu(frm, values=sizes, variable=v_size, width=140)),
+                (T("畫質（位元率）"), ctk.CTkOptionMenu(frm, values=rates, variable=v_rate, width=140)))
+        for i, (lab, w) in enumerate(rows):
+            ctk.CTkLabel(frm, text=lab, anchor="w").grid(row=i, column=0, sticky="w", pady=4, padx=(0, 10))
+            w.grid(row=i, column=1, sticky="w", pady=4)
+        ctk.CTkCheckBox(frm, text=T("把手機的聲音也傳到電腦（Android 11 以上）"), variable=v_audio).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        ctk.CTkCheckBox(frm, text=T("投影時手機不休眠"), variable=v_awake).grid(row=4, column=0, columnspan=2, sticky="w", pady=2)
+        ctk.CTkCheckBox(frm, text=T("視窗保持在最上層"), variable=v_top).grid(row=5, column=0, columnspan=2, sticky="w", pady=2)
+        ctk.CTkLabel(frm, text=T("💡 畫面卡頓時，把畫面大小調小、畫質調低。"), text_color=C_MUTED).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        result = {}
+
+        def ok():
+            result["v"] = True
+            win.destroy()
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=18, pady=(0, 14))
+        ctk.CTkButton(bar, text=T("🖥️ 開始投影"), command=ok).pack(side="left")
+        ctk.CTkButton(bar, text=T("取消"), width=80, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=win.destroy).pack(side="left", padx=8)
+        self.wait_window(win)
+        if not result:
+            return None
+        idx = modes.index(v_mode.get())
+        self.settings["scrcpy_opts"] = {"mode": idx, "audio": v_audio.get(), "size": v_size.get(), "rate": v_rate.get(),
+                                        "awake": v_awake.get(), "top": v_top.get()}
+        self.save_settings()
+        extra = []
+        if not v_audio.get():
+            extra.append("--no-audio")
+        if v_size.get().isdigit():
+            extra += ["--max-size", v_size.get()]
+        if v_rate.get() != rates[0]:
+            extra += ["--video-bit-rate", v_rate.get()]
+        if v_awake.get() and "--stay-awake" not in (self.SCRCPY_MODES[idx][1] or []):
+            extra.append("--stay-awake")
+        if v_top.get():
+            extra.append("--always-on-top")
+        return idx, extra
+
     def find_scrcpy(self):
         folder = os.path.join(get_exe_dir(), "scrcpy")
         if IS_WIN and os.path.isdir(folder):
@@ -5259,16 +5463,19 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 return
             threading.Thread(target=self._download_scrcpy, daemon=True).start()
             return
-        idx = self._ask_choice(T("螢幕投影"), T("要用哪一種方式？"), [(T(n), "") for n, _a in self.SCRCPY_MODES])
-        if idx is None:
+        opts = self._scrcpy_options()
+        if opts is None:
             return
+        idx, extra_opts = opts
         extra = self.SCRCPY_MODES[idx][1]
+        if extra is not None:
+            extra = list(extra) + extra_opts
         if extra is None:
             out = filedialog.asksaveasfilename(title=T("錄影存到哪裡？"), defaultextension=".mp4",
                                                initialfile=f"screen_{timestamp()}.mp4", filetypes=[("MP4", "*.mp4")])
             if not out:
                 return
-            extra = ["--record", out]
+            extra = ["--record", out] + extra_opts
         args = [exe, "--window-title", T("手機畫面 - 刷機小幫手")] + extra
         if self.dev_serial:
             args[1:1] = ["-s", self.dev_serial]
@@ -5329,6 +5536,126 @@ class FlasherApp(ctk.CTk, *_DnDBase):
         except Exception as e:
             log_exc()
             self.tlog(T("❌ 下載 scrcpy 失敗：{e}", e=e))
+
+    # ------------------------------------------------------------------ 🧹 小米／HyperOS 一鍵精簡（不用 Root，可以恢復）
+    def show_debloat(self):
+        if not self.require_mode(("adb",), T("小米／HyperOS 精簡")):
+            return
+
+        def task():
+            rc, out = self.adb_shell_script("pm list packages", timeout=60)
+            installed = {ln.split(":", 1)[1].strip() for ln in out.splitlines() if ln.startswith("package:")}
+            rc2, out2 = self.adb_shell_script("pm list packages -u", timeout=60)
+            all_pkgs = {ln.split(":", 1)[1].strip() for ln in out2.splitlines() if ln.startswith("package:")}
+            self.ui(lambda: self._debloat_dialog(installed, all_pkgs))
+        threading.Thread(target=task, daemon=True).start()
+
+    def _debloat_dialog(self, installed, all_pkgs):
+        removed_before = set((self.settings.get("debloated") or {}).get(self.dev_serial or "", []))
+        present = [d for d in XIAOMI_DEBLOAT if d[0] in installed]
+        restorable = sorted((removed_before | {d[0] for d in XIAOMI_DEBLOAT}) & (all_pkgs - installed))
+        win = ctk.CTkToplevel(self)
+        win.title(T("小米／HyperOS 精簡"))
+        win.transient(self)
+        win.geometry("620x620")
+        ctk.CTkLabel(win, text=T("勾選要移除的預載 App（只移除這個使用者，不用 Root；系統檔案還在，隨時可以一鍵恢復）。\n「建議」是廣告、分析、回饋這類；「可選」是你可能還在用的 App，確認不用再勾。"),
+                     justify="left", anchor="w", wraplength=580).pack(fill="x", padx=14, pady=(12, 6))
+        box = ctk.CTkScrollableFrame(win)
+        box.pack(fill="both", expand=True, padx=14, pady=4)
+        vars_ = []
+        if not present:
+            ctk.CTkLabel(box, text=T("這支手機上沒有清單裡的預載 App（可能已經精簡過，或不是小米／HyperOS）。"),
+                         text_color=C_MUTED, wraplength=540, justify="left").pack(anchor="w", pady=8)
+        for pkg, name, desc, level in present:
+            v = ctk.BooleanVar(value=(level == "rec"))
+            tag = T("建議") if level == "rec" else T("可選")
+            cb = ctk.CTkCheckBox(box, text=f"[{tag}] {T(name)} — {T(desc)}", variable=v)
+            cb.pack(anchor="w", pady=(4, 0))
+            ctk.CTkLabel(box, text=pkg, text_color=C_MUTED, font=ctk.CTkFont(size=11)).pack(anchor="w", padx=(28, 0))
+            vars_.append((pkg, name, v))
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=14, pady=(6, 12))
+
+        def do_remove():
+            pkgs = [(p, n) for p, n, v in vars_ if v.get()]
+            if not pkgs:
+                return
+            names = "\n".join("• " + T(n) for _p, n in pkgs[:15]) + ("\n…" if len(pkgs) > 15 else "")
+            if not messagebox.askyesno(T("小米／HyperOS 精簡"), T("要移除這 {n} 個預載 App 嗎？之後可以在這裡按「恢復」裝回來。\n\n{l}", n=len(pkgs), l=names), parent=win):
+                return
+            win.destroy()
+            self._debloat_run([p for p, _n in pkgs], remove=True)
+
+        def do_restore():
+            if not restorable:
+                messagebox.showinfo(T("小米／HyperOS 精簡"), T("沒有需要恢復的 App。"), parent=win)
+                return
+            if not messagebox.askyesno(T("小米／HyperOS 精簡"), T("要把這 {n} 個被移除的預載 App 裝回來嗎？\n\n{l}",
+                                                               n=len(restorable), l="\n".join("• " + p for p in restorable[:15])), parent=win):
+                return
+            win.destroy()
+            self._debloat_run(restorable, remove=False)
+        ctk.CTkButton(bar, text=T("🧹 移除勾選的"), fg_color="#DC2626", hover_color="#B91C1C", command=do_remove).pack(side="left")
+        ctk.CTkButton(bar, text=T("↩ 恢復（{n}）", n=len(restorable)), fg_color="#2563EB", hover_color="#1D4ED8",
+                      command=do_restore).pack(side="left", padx=8)
+        ctk.CTkButton(bar, text=T("關閉"), width=80, fg_color=C_GRAY_BTN, hover_color=C_GRAY_HOVER,
+                      command=win.destroy).pack(side="right")
+
+    def _debloat_run(self, pkgs, remove=True):
+        serial = self.dev_serial or ""
+
+        def task():
+            ok, bad = [], []
+            try:
+                with self.busy():
+                    for i, p in enumerate(pkgs):
+                        self.tprogress(int(i * 100 / len(pkgs)), T("精簡中") if remove else T("恢復中"))
+                        cmd = ("pm uninstall -k --user 0 " if remove else "cmd package install-existing ") + shlex.quote(p)
+                        rc, out = self.adb_shell_script(cmd, timeout=60)
+                        if rc == 0 and ("Success" in out or "installed for user" in out or not remove):
+                            ok.append(p)
+                            self.tlog(("🧹 " if remove else "↩ ") + p)
+                        else:
+                            bad.append(p)
+                            self.tlog(T("⚠️ {p}：{e}", p=p, e=out or rc))
+                    self.tprogress(100, T("✅ 完成"))
+                rec = set((self.settings.get("debloated") or {}).get(serial, []))
+                rec = (rec | set(ok)) if remove else (rec - set(ok))
+                self.settings.setdefault("debloated", {})[serial] = sorted(rec)
+                self.save_settings()
+                self.tlog(T("✅ 已移除 {n} 個預載 App；有問題隨時可以在「🧹 小米精簡」按「恢復」。", n=len(ok)) if remove
+                          else T("✅ 已恢復 {n} 個 App。", n=len(ok)))
+                if bad:
+                    self.tlog(T("⚠️ {n} 個沒有成功（有些系統 App 不允許移除）：{l}", n=len(bad), l="、".join(bad)))
+                if self.__dict__.get("_built_apps"):
+                    self.ui(self.refresh_packages)
+            except Exception as e:
+                log_exc()
+                self.tlog(T("❌ 發生錯誤：{e}", e=e))
+        threading.Thread(target=task, daemon=True).start()
+
+    # ------------------------------------------------------------------ 🧾 一鍵產生問題回報
+    def quick_report(self):
+        """不用選位置：直接存到程式資料夾的 reports，打開資料夾，並把摘要複製到剪貼簿"""
+        folder = os.path.join(get_exe_dir(), "reports")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"flasher_report_{timestamp()}.zip")
+        di = self.device_info or {}
+        summary = "\n".join([
+            f"{APP_TITLE} v{APP_VERSION}",
+            f"Windows/OS: {platform.platform()}",
+            f"手機: {di.get('model', '-')} ({di.get('codename', '-')}) Android {di.get('android', '-')}  模式: {self.dev_mode}",
+            "最近的日誌：",
+            *self.log_box.get("1.0", "end").rstrip().splitlines()[-25:],
+        ])
+        self._write_diag_zip(path, extra={"summary.txt": summary})
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(summary)
+        except Exception:
+            log_exc(logging.DEBUG)
+        self.log(T("🧾 問題回報已產生：{p}\n   摘要（版本、手機、最近 25 行日誌）已複製，可以直接貼給我；需要完整資料再附上這個 zip。", p=path))
+        open_path(folder)
 
     def easy_rom_to_recovery(self):
         """刷 ROM 的 ②：重啟到 Recovery 並說明怎麼進 Sideload 畫面"""
@@ -5419,11 +5746,28 @@ class FlasherApp(ctk.CTk, *_DnDBase):
             "", "== detect debug ==", *[str(x) for x in (getattr(self, "detect_debug", None) or [])],
         ]
         # 設定檔只放跟問題有關的部分（不含檔案路徑以外的個人資料）
+        self._write_diag_zip(path, info=info)
+
+    def _write_diag_zip(self, path, info=None, extra=None):
+        if info is None:
+            info = [f"{APP_TITLE} v{APP_VERSION}", f"time: {datetime.now():%Y-%m-%d %H:%M:%S}",
+                    f"os: {platform.platform()}  python: {platform.python_version()}  frozen: {getattr(sys, 'frozen', False)}",
+                    f"window: {self.wm_geometry()}",
+                    f"mode: {self.dev_mode}  serial: {self.dev_serial}",
+                    f"device_info: {json.dumps(self.device_info or {}, ensure_ascii=False)}",
+                    "", "== detect debug ==", *[str(x) for x in (getattr(self, "detect_debug", None) or [])]]
+            try:
+                info += ["", "== adb version ==",
+                         (self.run_capture([self.get_tool_cmd("adb"), "version"], timeout=10).stdout or "").strip()]
+            except Exception as e:
+                info += ["", f"adb version error: {e}"]
         keep = ("theme", "lang", "font_size", "geometry", "pos", "maximized", "log_height", "platform_tools_dir", "paths")
         cfg = {k: self.settings.get(k) for k in keep if k in self.settings}
         try:
             with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("info.txt", "\n".join(info) + "\n")
+                for name, text in (extra or {}).items():
+                    zf.writestr(name, text)
                 zf.writestr("settings.json", json.dumps(cfg, ensure_ascii=False, indent=2))
                 zf.writestr("log.txt", self.log_box.get("1.0", "end"))
                 if os.path.isfile(self.history_path()):
@@ -5432,8 +5776,9 @@ class FlasherApp(ctk.CTk, *_DnDBase):
                 for i, name in enumerate([err] + [f"{err}.{n}" for n in range(1, ERROR_LOG_BACKUPS + 1)]):
                     if os.path.isfile(name):
                         zf.write(name, ERROR_LOG_NAME + (f".{i}" if i else ""))
-            self.log(T("🧾 診斷報告已匯出：{p}", p=path))
-            open_path(os.path.dirname(path))
+            if not extra:
+                self.log(T("🧾 診斷報告已匯出：{p}", p=path))
+                open_path(os.path.dirname(path))
         except Exception as e:
             log_exc()
             self.log(T("❌ 匯出失敗：{e}", e=e))
@@ -12392,6 +12737,88 @@ EN = {
     '❌ 下載失敗：{p}（{e}）': '❌ Download failed: {p} ({e})',
     '⚠️ 沒能把手機上的檔名改回來，請手動改回：{a} → {b}': "⚠️ Couldn't rename the file on the phone back; please rename it manually: {a} → {b}",
     '❌ 檔案已傳到手機，但改名失敗：{e}': '❌ The file reached the phone, but renaming it failed: {e}',
+    '原始大小': 'Original size',
+    '自動': 'Auto',
+    '小米／HyperOS 精簡': 'Xiaomi / HyperOS debloat',
+    '🧾 問題回報已產生：{p}\n   摘要（版本、手機、最近 25 行日誌）已複製，可以直接貼給我；需要完整資料再附上這個 zip。': '🧾 Problem report created: {p}\n   A summary (versions, phone, last 25 log lines) was copied to the clipboard; attach the zip if full details are needed.',
+    '🧾 問題回報（自動存檔＋複製摘要）': '🧾 Problem report (auto-save + copy summary)',
+    '🧹 小米／HyperOS 精簡': '🧹 Xiaomi / HyperOS debloat',
+    '⏳ 準備拖出的檔案...': '⏳ Preparing files to drag out...',
+    '📂 拖到想放的地方就會複製過去': '📂 Drop where you want the copy',
+    '（搜尋「{q}」，共 {t} 個）': ' (search "{q}", {t} total)',
+    '{l}完成': '{l} finished',
+    '方式': 'Mode',
+    '畫面大小（長邊）': 'Screen size (long edge)',
+    '畫質（位元率）': 'Quality (bit rate)',
+    '建議': 'Recommended',
+    '可選': 'Optional',
+    '⚠️ 檔案超過 200 MB，請用「⬇️ 下載到電腦」': '⚠️ Over 200 MB; use "⬇️ Download to PC"',
+    '{l} {n}：{d:.1f}/{t:.1f} MB · {s:.1f} MB/s · 剩 {r:.0f} 秒': '{l} {n}: {d:.1f}/{t:.1f} MB · {s:.1f} MB/s · {r:.0f} s left',
+    '要移除這 {n} 個預載 App 嗎？之後可以在這裡按「恢復」裝回來。\n\n{l}': 'Remove these {n} preinstalled apps? You can bring them back here with "Restore".\n\n{l}',
+    '沒有需要恢復的 App。': 'Nothing to restore.',
+    '要把這 {n} 個被移除的預載 App 裝回來嗎？\n\n{l}': 'Reinstall these {n} removed preinstalled apps?\n\n{l}',
+    '🧾 問題回報': '🧾 Report',
+    '🧹 小米精簡': '🧹 Debloat',
+    '🔍 搜尋這個資料夾': '🔍 Search this folder',
+    '把手機的聲音也傳到電腦（Android 11 以上）': 'Forward phone audio to the PC (Android 11+)',
+    '投影時手機不休眠': 'Keep the phone awake while mirroring',
+    '視窗保持在最上層': 'Keep the window on top',
+    '💡 畫面卡頓時，把畫面大小調小、畫質調低。': '💡 If it stutters, lower the size and quality.',
+    '🖥️ 開始投影': '🖥️ Start mirroring',
+    '勾選要移除的預載 App（只移除這個使用者，不用 Root；系統檔案還在，隨時可以一鍵恢復）。\n「建議」是廣告、分析、回饋這類；「可選」是你可能還在用的 App，確認不用再勾。': 'Tick the preinstalled apps to remove (for this user only, no root needed; the system files stay, so you can restore them anytime).\n"Recommended" are ads, analytics and feedback; "Optional" are apps you may still use — tick only if you don\'t.',
+    '🧹 移除勾選的': '🧹 Remove ticked',
+    '↩ 恢復（{n}）': '↩ Restore ({n})',
+    '✅ 已移除 {n} 個預載 App；有問題隨時可以在「🧹 小米精簡」按「恢復」。': '✅ Removed {n} preinstalled apps; use "Restore" in "🧹 Debloat" anytime.',
+    '✅ 已恢復 {n} 個 App。': '✅ Restored {n} apps.',
+    '⚠️ {n} 個沒有成功（有些系統 App 不允許移除）：{l}': '⚠️ {n} failed (some system apps cannot be removed): {l}',
+    '❌ 發生錯誤：{e}': '❌ Error: {e}',
+    '這支手機上沒有清單裡的預載 App（可能已經精簡過，或不是小米／HyperOS）。': 'None of the listed preinstalled apps are on this phone (already debloated, or not Xiaomi / HyperOS).',
+    '上傳': 'Upload',
+    '精簡中': 'Debloating',
+    '恢復中': 'Restoring',
+    '⚠️ {p}：{e}': '⚠️ {p}: {e}',
+    '小米分析': 'Xiaomi Analytics',
+    '使用資料統計上傳': 'Uploads usage statistics',
+    'MSA 系統廣告': 'MSA system ads',
+    '系統 App 裡的廣告推播': 'Ads inside system apps',
+    '廣告服務': 'Ad service',
+    '開機與 App 內的廣告': 'Splash and in-app ads',
+    '背景收集使用資料': 'Collects usage data in the background',
+    '問題回饋': 'Bug report',
+    '錯誤回報上傳': 'Uploads error reports',
+    '服務與意見回饋': 'Services & feedback',
+    '客服與回饋頁面': 'Support and feedback pages',
+    '快應用服務框架': 'Quick apps framework',
+    '免安裝小程式，常跳通知': 'Instant mini apps, frequent notifications',
+    '快應用附件': 'Quick apps accessory',
+    '快應用的附加元件': 'Add-on for quick apps',
+    '黃頁': 'Yellow pages',
+    '號碼黃頁與廣告': 'Caller yellow pages and ads',
+    '預載的 Facebook 更新服務': 'Preinstalled Facebook updater',
+    '預載的 Facebook 背景服務': 'Preinstalled Facebook background service',
+    '預載的 Facebook 安裝器': 'Preinstalled Facebook installer',
+    'Netflix 啟用服務': 'Netflix activation',
+    '預載的 Netflix 合作程式': 'Preinstalled Netflix partner app',
+    '鎖定畫面畫報': 'Lock screen wallpaper carousel',
+    '鎖屏換圖與廣告內容': 'Lock screen images and ad content',
+    '負一屏（App Vault）': 'App Vault (left screen)',
+    '主畫面最左邊的資訊頁': 'Info page left of the home screen',
+    '小米瀏覽器': 'Mi Browser',
+    '有用 Chrome 等其他瀏覽器再移除': 'Remove if you use Chrome or another browser',
+    '小米瀏覽器（中國版）': 'Mi Browser (China)',
+    '有用其他瀏覽器再移除': 'Remove if you use another browser',
+    '小米影片': 'Mi Video',
+    '內建影片播放器': 'Built-in video player',
+    '小米音樂': 'Mi Music',
+    '內建音樂播放器': 'Built-in music player',
+    'GetApps 應用商店': 'GetApps store',
+    '用 Google Play 就可以移除': 'Remove if you use Google Play',
+    '小米遊戲': 'Mi Games',
+    '遊戲中心': 'Game center',
+    '指南針': 'Compass',
+    '不用可以移除': 'Remove if unused',
+    '小米運動健康': 'Mi Fitness',
+    '沒有小米手環／手錶再移除': 'Remove if you have no Mi Band / watch',
     "⚡ 刷機": "⚡ Flash",
     "🧰 裝置工具": "🧰 Device tools",
     "📦 App 管理": "📦 Apps",
